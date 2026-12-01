@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/shared/app_prompts.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
@@ -27,15 +28,19 @@ Future<RoomPromptChoice> showRoomPrompt(
   required LiveRoom room,
   AppPrompts? prompts,
   bool shared = false,
-}) async =>
-    await (prompts ?? AppPrompts.instance).show<RoomPromptChoice>(AppPromptKind.share, () async {
-      if (!context.mounted) return RoomPromptChoice.dismiss;
-      return await showAppDialog<RoomPromptChoice>(
-        context: context,
-        builder: (_) => RoomPromptDialog(room: room, shared: shared),
-      );
-    }) ??
-    RoomPromptChoice.dismiss;
+}) async {
+  if (!isRoomVisible(room)) return RoomPromptChoice.dismiss;
+  final choice = await (prompts ?? AppPrompts.instance).show<RoomPromptChoice>(AppPromptKind.share, () async {
+    if (!context.mounted || !isRoomVisible(room)) return RoomPromptChoice.dismiss;
+    return await showAppDialog<RoomPromptChoice>(
+      context: context,
+      builder: (_) => RoomPromptDialog(room: room, shared: shared),
+    );
+  });
+  return choice == RoomPromptChoice.enter && !isRoomVisible(room)
+      ? RoomPromptChoice.dismiss
+      : choice ?? RoomPromptChoice.dismiss;
+}
 
 /// The dialog of [showRoomPrompt]: "打开分享的直播间", "从剪贴板识别到分享口令",
 /// the avatar, the room's title and "主播 · 平台 · 房间号 …", then "取消" and

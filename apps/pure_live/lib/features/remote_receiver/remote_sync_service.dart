@@ -11,6 +11,7 @@ import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/platform_services.dart';
 import 'package:pure_live/platform/system_access.dart';
 import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/shared/backup/backup_data.dart';
 import 'package:pure_live/shared/backup/sync_parts.dart';
 import 'package:pure_live/shared/net/lan_address.dart';
 
@@ -87,6 +88,7 @@ class RemoteSyncService extends ChangeNotifier {
   /// replace native discovery transports in tests.
   new(
     this.store, {
+    this.backupService,
     List<String>? Function()? localIps,
     this.requestTimeout = const Duration(minutes: 2),
     MdnsPeers? mdns,
@@ -98,6 +100,11 @@ class RemoteSyncService extends ChangeNotifier {
 
   /// Settings and backups.
   final LiveStore store;
+
+  /// The private-aware backup service, or the store-only default.
+  final BackupService? backupService;
+
+  BackupService get _backups => backupService ?? backupServiceFor(store);
 
   /// How long a send or receive waits (the other device asks its user first).
   final Duration requestTimeout;
@@ -349,13 +356,13 @@ class RemoteSyncService extends ChangeNotifier {
     }
     if (!allowed) return await _reply(response, 403, 'Rejected on the device');
     if (settings == null) {
-      final exported = await BackupService(store).exportAll(includeSensitiveData: includeAccounts);
+      final exported = await _backups.exportAll(includeSensitiveData: includeAccounts);
       return await _reply(response, 200, 'ok', exported);
     }
     syncing = true;
     _changed();
     try {
-      await BackupService(store).restoreAll(onlySyncParts(settings, parts));
+      await _backups.restoreAll(onlySyncParts(settings, parts));
       return await _reply(response, 200, 'ok', true);
     } on Object {
       return await _reply(response, 500, 'apply settings failed');
@@ -376,7 +383,7 @@ class RemoteSyncService extends ChangeNotifier {
 
   /// What a send carries: this device's settings in 3.x's backup layout,
   /// with account cookies and WebDAV servers only with [includeAccounts].
-  Future<Map<String, Object?>> outgoing() => BackupService(store).exportAll(includeSensitiveData: includeAccounts);
+  Future<Map<String, Object?>> outgoing() => _backups.exportAll(includeSensitiveData: includeAccounts);
 
   /// Whether the device at `ip:port` takes parts on their own (its status
   /// says [RemoteSyncProtocol.partsKey]); false for 3.x, upstream pure_live
@@ -434,7 +441,7 @@ class RemoteSyncService extends ChangeNotifier {
   /// Applies settings [fetch] read, only [parts] of them when given (the
   /// rest stays as it is); true on success.
   Future<bool> apply(Map<String, Object?> settings, {Set<SyncPart>? parts}) => _busy(() async {
-    await BackupService(store).restoreAll(onlySyncParts(settings, parts));
+    await _backups.restoreAll(onlySyncParts(settings, parts));
     return true;
   });
 

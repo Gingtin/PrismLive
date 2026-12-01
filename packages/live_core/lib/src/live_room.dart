@@ -189,6 +189,7 @@ final class LiveRoom {
     Map<String, String> httpHeaders = const {},
     this.lastWatchedAt,
     List<String> tagIds = const [],
+    this.isPrivate = false,
   }) : roomId = roomId?.trim() ?? '',
        platform = platform?.trim().toLowerCase() ?? 'unknown',
        title = stripInvisiblePlaceholders(title),
@@ -264,6 +265,7 @@ final class LiveRoom {
       httpHeaders: headers is Map ? HttpHeaderPolicy.normalize(headers) : const {},
       lastWatchedAt: watched is num ? watched.toInt() : null,
       tagIds: tags is List ? [for (final tag in tags) '$tag'] : const [],
+      isPrivate: json['isPrivate'] == true || json['isNsfw'] == true,
     );
   }
 
@@ -364,6 +366,9 @@ final class LiveRoom {
 
   /// Tags of a followed room (local only).
   final List<String> tagIds;
+
+  /// Whether this is user-added private content, excluded while locked.
+  final bool isPrivate;
 
   /// `platform:roomId`, the identity used by follows, tags and merges; see
   /// [identityKeyFor]. [roomId] itself keeps the spelling it was created
@@ -654,6 +659,7 @@ final class LiveRoom {
       httpHeaders: incoming.platform == 'iptv' ? incoming.httpHeaders : httpHeaders,
       lastWatchedAt: incoming.lastWatchedAt ?? lastWatchedAt,
       tagIds: tagIds,
+      isPrivate: isPrivate || incoming.isPrivate,
     );
   }
 
@@ -682,6 +688,7 @@ final class LiveRoom {
       avatar: avatar.trim().isEmpty ? detail.avatar : avatar,
       cover: cover.trim().isEmpty ? detail.cover : cover,
       keyframe: (keyframe ?? '').isEmpty ? detail.keyframe : keyframe,
+      isPrivate: isPrivate || detail.isPrivate,
     );
   }
 
@@ -716,6 +723,7 @@ final class LiveRoom {
     Map<String, String>? httpHeaders,
     int? lastWatchedAt,
     List<String>? tagIds,
+    bool? isPrivate,
   }) => LiveRoom(
     roomId: roomId,
     platform: platform,
@@ -748,6 +756,7 @@ final class LiveRoom {
     httpHeaders: httpHeaders ?? this.httpHeaders,
     lastWatchedAt: lastWatchedAt ?? this.lastWatchedAt,
     tagIds: tagIds ?? this.tagIds,
+    isPrivate: isPrivate ?? this.isPrivate,
   );
 
   /// The JSON 3.x reads and writes. `status` and `isRecord` are derived from
@@ -794,6 +803,7 @@ final class LiveRoom {
     'catchUpCorrectionHours': catchUp.correctionHours,
     'httpHeaders': httpHeaders,
     'lastWatchedAt': lastWatchedAt,
+    if (isPrivate) 'isPrivate': true,
   };
 
   static LiveStatus _statusFromJson(Map<String, Object?> json) {

@@ -5,7 +5,6 @@ import 'package:live_core/live_core.dart';
 import 'package:pure_live/app/intake/system_intake.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/routes/app_navigator.dart';
-import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_observer.dart';
 import 'package:pure_live/routes/route_path.dart';
 import 'package:pure_live/shared/remote/application_remote.dart';
@@ -85,13 +84,11 @@ void installPlaybackRemote(AppServices services) {
     if (link == null || !authorized()) return false;
     final context = await appNavigatorReady();
     if (context == null || !context.mounted || !authorized()) return false;
-    final room = LiveRoom(platform: link.platform, roomId: link.roomId);
-    final follows = await services.store.follows.all();
-    if (!authorized()) return false;
-    final args = LiveRoomArgs(
-      room: room,
-      playlist: [room, ...follows.where((other) => other.identityKey != room.identityKey)],
-    );
+    final args = await AppNavigator.resolveLiveRoomArguments(LiveRoom(platform: link.platform, roomId: link.roomId), [
+      LiveRoom(platform: link.platform, roomId: link.roomId),
+      ...await services.store.follows.all(),
+    ]);
+    if (args == null || !authorized()) return false;
     final open = liveRouteObserver.topPage.value?.name == RoutePath.kLivePlay
         ? AppNavigator.offAndToNamed<void>(RoutePath.kLivePlay, arguments: args)
         : AppNavigator.toNamed<void>(RoutePath.kLivePlay, arguments: args);

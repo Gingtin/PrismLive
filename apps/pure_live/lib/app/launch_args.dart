@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:live_core/live_core.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 
 /// The command line of a desktop window (3.x `WindowsMultiInstanceLauncher`).
 ///
@@ -79,24 +80,26 @@ final class LaunchArgs {
   /// `--open-room=…` for [room]: the card fields only, never the platform's
   /// response objects.
   static String encodeRoomArgument(LiveRoom room) {
+    final visible = isRoomVisible(room);
     final payload = <String, Object?>{
       'roomId': room.roomId,
-      'userId': room.userId,
-      'title': room.title,
-      'nick': room.nick,
-      'avatar': room.avatar,
-      'cover': room.cover,
-      'area': room.area,
-      'watching': room.watching,
+      'userId': visible ? room.userId : '',
+      'title': visible ? room.title : '',
+      'nick': visible ? room.nick : '',
+      'avatar': visible ? room.avatar : '',
+      'cover': visible ? room.cover : '',
+      'area': visible ? room.area : '',
+      'watching': visible ? room.watching : '',
       'audienceMetricType': room.effectiveAudienceMetricType.name,
-      'popularity': room.popularity,
-      'onlineViewers': room.onlineViewers,
-      'totalViewers': room.totalViewers,
-      'followers': room.followers,
+      'popularity': visible ? room.popularity : '',
+      'onlineViewers': visible ? room.onlineViewers : '',
+      'totalViewers': visible ? room.totalViewers : '',
+      'followers': visible ? room.followers : '',
       'platform': room.platform,
       'liveStatus': room.effectiveLiveStatus.index,
       'isRecord': room.isRecord,
       'status': room.isLiveNow,
+      'isPrivate': isPrivateRoom(room),
     };
     return '$roomPrefix${base64Url.encode(utf8.encode(jsonEncode(payload))).replaceAll('=', '')}';
   }
@@ -112,5 +115,6 @@ final class LaunchArgs {
 /// [room] opens right away. The window shares this one's data (U.13 c14),
 /// so nothing is handed over.
 Future<void> startWindowProcess({LiveRoom? room}) async {
+  if (room != null && !isRoomVisible(room)) return;
   await Process.start(Platform.resolvedExecutable, LaunchArgs.build(room: room), mode: ProcessStartMode.detached);
 }

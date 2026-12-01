@@ -762,7 +762,7 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
     return Column(
       children: [
         _toolbar(icons: false),
-        if (_controller.savedRooms.isNotEmpty) _restoreBar(),
+        if (_controller.savedRoomCount > 0) _restoreBar(),
         SizedBox(height: height, child: _wall()),
         Expanded(
           child: Stack(
@@ -785,7 +785,7 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
   /// c3: a landscape phone: the cells as tall as the page, the rest of the
   /// width for the column (the controls, or the picker while picking).
   Widget _landscapeBody(BoxConstraints box) {
-    final restore = _controller.savedRooms.isNotEmpty;
+    final restore = _controller.savedRoomCount > 0;
     var wallWidth = box.maxWidth;
     if (!_folded) {
       final geometry = WallGeometry.of(
@@ -818,7 +818,7 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
   Widget _wideBody() => Column(
     children: [
       _toolbar(icons: true),
-      if (_controller.savedRooms.isNotEmpty) _restoreBar(),
+      if (_controller.savedRoomCount > 0) _restoreBar(),
       Expanded(
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -964,7 +964,7 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
   }
 
   Widget _restoreBar() {
-    final count = _controller.savedRooms.whereType<LiveRoom>().length;
+    final count = _controller.savedRoomCount;
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     return Padding(

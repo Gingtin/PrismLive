@@ -8,6 +8,8 @@ import 'package:live_ui/live_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
@@ -22,6 +24,8 @@ import 'package:pure_live/shared/record/saved_file.dart';
 /// panel in a sheet where there is no room page around [context] (a lone
 /// record button).
 void showRecordPanel(BuildContext context, {required LiveRoom Function() room}) {
+  final selectedRoom = room();
+  if (!isRoomVisible(selectedRoom)) return;
   final panels = RoomPanelScope.maybeOf(context);
   if (panels != null) {
     panels.open(RoomPanelKind.record);
@@ -29,7 +33,6 @@ void showRecordPanel(BuildContext context, {required LiveRoom Function() room}) 
   }
   // A detached panel stays bound to the room selected at the tap, even if
   // its multi-view cell is replaced or automatically switches afterwards.
-  final selectedRoom = room();
   unawaited(
     showRoomPanelSheet(
       context,
@@ -46,7 +49,7 @@ void showRecordPanel(BuildContext context, {required LiveRoom Function() room}) 
 /// five actions, all of which are here: 立即启动录制 → "开始录制"/"现在就录",
 /// 停止录制 → "停止录制", 添加/取消监控 → "开播自动录", 进入录制中心 →
 /// "录制中心 ›".
-class RoomRecordPanel extends StatelessWidget {
+class RoomRecordPanel extends StatefulWidget {
   /// Creates the panel.
   const new({required this.room, required this.onClose, this.qualities, this.dragToClose = false, this.now, super.key});
 
@@ -67,20 +70,48 @@ class RoomRecordPanel extends StatelessWidget {
   final DateTime Function()? now;
 
   @override
-  Widget build(BuildContext context) => RoomSidePanel(
-    key: const ValueKey('live-play-record-panel'),
-    title: i18n('record'),
-    onClose: onClose,
-    dragToClose: dragToClose,
-    actions: [
-      PanelLink(
-        key: const ValueKey('record-panel-centre'),
-        text: i18n('record_center'),
-        onPressed: () => unawaited(AppNavigator.toNamed<void>(RoutePath.kRecordPage)),
-      ),
-    ],
-    child: RecordPanelBody(room: room, qualities: qualities, now: now),
-  );
+  State<RoomRecordPanel> createState() => _RoomRecordPanelState();
+}
+
+class _RoomRecordPanelState extends State<RoomRecordPanel> {
+  @override
+  void initState() {
+    super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
+  }
+
+  @override
+  void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
+    super.dispose();
+  }
+
+  void _privateModeChanged() {
+    if (!mounted || isRoomVisible(widget.room())) return;
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !isRoomVisible(widget.room())) widget.onClose();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!isRoomVisible(widget.room())) return const SizedBox.shrink();
+    return RoomSidePanel(
+      key: const ValueKey('live-play-record-panel'),
+      title: i18n('record'),
+      onClose: widget.onClose,
+      dragToClose: widget.dragToClose,
+      actions: [
+        PanelLink(
+          key: const ValueKey('record-panel-centre'),
+          text: i18n('record_center'),
+          onPressed: () => unawaited(AppNavigator.toNamed<void>(RoutePath.kRecordPage)),
+        ),
+      ],
+      child: RecordPanelBody(room: widget.room, qualities: widget.qualities, now: widget.now),
+    );
+  }
 }
 
 /// The whole failure of the last recording, in the panel (B09 c8).
@@ -234,7 +265,7 @@ class _RecordPanelBodyState extends ConsumerState<RecordPanelBody> {
   Future<void> _act(Future<void> Function(AppRecording recording, Recorder recorder) action) async {
     final recording = _recording;
     final recorder = recording?.recorder;
-    if (recording == null || recorder == null || _acting) return;
+    if (recording == null || recorder == null || _acting || !isRoomVisible(widget.room())) return;
     setState(() => _acting = true);
     try {
       await action(recording, recorder);
@@ -249,7 +280,7 @@ class _RecordPanelBodyState extends ConsumerState<RecordPanelBody> {
   /// "开始录制", "再录一次": a new session now (F3: the panel stays and the
   /// card turns into the clock).
   Future<void> _start() => _act((recording, recorder) async {
-    if (!await recording.ensureStorageAccess()) return;
+    if (!await recording.ensureStorageAccess() || !isRoomVisible(widget.room())) return;
     final room = widget.room();
     final task = recording.taskFor(room);
     recording.keepAlive?.allowUserRetry();
@@ -264,6 +295,7 @@ class _RecordPanelBodyState extends ConsumerState<RecordPanelBody> {
   Future<void> _startTask() => _act((recording, recorder) async {
     final task = recording.taskFor(widget.room());
     if (task == null || recordBusy(task) || !await recording.ensureStorageAccess()) return;
+    if (!isRoomVisible(widget.room())) return;
     await recording.startTask(task);
   });
 
@@ -288,6 +320,7 @@ class _RecordPanelBodyState extends ConsumerState<RecordPanelBody> {
   );
 
   void _pickQuality(String quality) {
+    if (!isRoomVisible(widget.room())) return;
     final task = _task;
     if (task == null) {
       setState(() => _quality = quality);
@@ -297,6 +330,7 @@ class _RecordPanelBodyState extends ConsumerState<RecordPanelBody> {
   }
 
   void _pickDanmaku(bool on) {
+    if (!isRoomVisible(widget.room())) return;
     final task = _task;
     if (task == null) {
       setState(() => _danmaku = on);
@@ -345,7 +379,17 @@ class _RecordPanelBodyState extends ConsumerState<RecordPanelBody> {
               onLimit: () => unawaited(openRecordLimit()),
               // "播放" with the system's player; hidden while there is no file.
               onPlay: switch (_saved(view.output)) {
-                final path? => () => unawaited(playRecording(path)),
+                final path? => () => unawaited(
+                  playRecording(
+                    path,
+                    isPrivate:
+                        isPrivateRoom(widget.room()) ||
+                        switch (_task) {
+                          final task? => recordTaskIsPrivate(task),
+                          _ => false,
+                        },
+                  ),
+                ),
                 _ => null,
               },
               onCentre: () => unawaited(AppNavigator.toNamed<void>(RoutePath.kRecordPage)),

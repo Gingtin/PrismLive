@@ -249,7 +249,7 @@ abstract final class ChzzkApi {
 
   /// The notice of an adult live (3.x's zh.json `chzzk_adult_notice` said
   /// no public anonymous media source was returned; rewritten for users).
-  static const String adultNotice = '成人直播需要登录 CHZZK 并通过年龄验证，本应用暂时无法播放。';
+  static const String adultNotice = '私密直播需要登录 CHZZK 并通过身份验证，本应用暂时无法播放。';
 
   /// The notice of a region-locked live (3.x's zh.json
   /// `chzzk_region_notice`).
@@ -925,7 +925,7 @@ abstract final class ChzzkApi {
     if (live == null || !live.isLive) return const StreamUnavailable(_site, 'not live');
     if (live.mediaError case final error?) return error;
     if (live.krOnly || live.abroadBlind) return const RegionBlocked(_site, 'krOnlyViewing');
-    if (live.adult) return const NeedsLogin(_site, 'adult live');
+    if (live.adult) return const NeedsLogin(_site, 'restricted live');
     if (live.paid) return const StreamUnavailable(_site, 'paid live');
     return const StreamUnavailable(_site, 'live without playback');
   }

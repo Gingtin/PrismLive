@@ -6,6 +6,7 @@ import 'package:live_net/live_net.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
@@ -15,9 +16,14 @@ import 'package:pure_live/shared/rooms/room_texts.dart';
 
 /// The identity keys of the follows: the heart on a followed room's card,
 /// on the phone (issue #10) and the TV.
-final StreamProvider<Set<String>> followKeysProvider = StreamProvider.autoDispose(
-  (ref) => ref.watch(storeProvider).follows.watchAll().map((rooms) => {for (final room in rooms) room.identityKey}),
-);
+final StreamProvider<Set<String>> followKeysProvider = StreamProvider.autoDispose((ref) {
+  ref.watch(privateModeUnlockedProvider);
+  return ref
+      .watch(storeProvider)
+      .follows
+      .watchAll()
+      .map((rooms) => {for (final room in visibleRooms(rooms)) room.identityKey});
+});
 
 /// Whether [room] cannot be played here (UPGRADES 统一原则: discovery pages
 /// hide such rooms unless the user shows them): a carousel, or a restriction
@@ -94,8 +100,8 @@ final class AudiencePolicy {
     final isIptv = room.platform == SiteIds.iptv;
     final name = isIptv
         ? (room.currentProgramme?.trim().isNotEmpty == true
-            ? room.currentProgramme!.trim()
-            : (room.nick.trim().isNotEmpty ? room.nick.trim() : room.title.trim()))
+              ? room.currentProgramme!.trim()
+              : (room.nick.trim().isNotEmpty ? room.nick.trim() : room.title.trim()))
         : room.displayNick(platformName(room.platform));
     final duration = now == null ? null : liveDuration(room, now);
     final title = room.title.trim();
@@ -107,9 +113,7 @@ final class AudiencePolicy {
       title: title.isEmpty ? i18n('untitled_room') : title,
       anchorName: duration == null ? name : '$name · $duration',
       avatarUrl: normalizeImageUrl(room.avatar),
-      coverUrl: normalizeImageUrl(
-        preferRealtimeCover && hasKeyframe ? keyframe : room.cover,
-      ),
+      coverUrl: normalizeImageUrl(preferRealtimeCover && hasKeyframe ? keyframe : room.cover),
       keyframeUrl: hasKeyframe ? normalizeImageUrl(keyframe) : null,
       identityKey: room.identityKey,
       isLive: room.isLiveNow,
@@ -122,7 +126,10 @@ final class AudiencePolicy {
         NetworkMode.proxyRecommended => ProxyBadgeMode.proxyRecommended,
         NetworkMode.direct => ProxyBadgeMode.direct,
       },
-      isNsfw: SiteIds.descriptorOf(room.platform).isNsfw || room.effectiveRestriction == LiveRestriction.adult,
+      isPrivate:
+          SiteIds.descriptorOf(room.platform).isPrivate ||
+          room.isPrivate ||
+          room.effectiveRestriction == LiveRestriction.adult,
       isOffline: room.isExplicitlyOfflineNow,
       // A09.11 (UPGRADES 11-5): a title that is already the streamer's
       // name (Picarto's and CHZZK's channels, Kuaishou's streamers, …)

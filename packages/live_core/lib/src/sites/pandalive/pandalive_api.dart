@@ -198,7 +198,7 @@ abstract final class PandaLiveApi {
   static const String chatNotice = '人数分别是正在观看和本场累计观看。';
 
   /// The notice of an adult room, key `pandalive_adult_notice` (25-7).
-  static const String adultNotice = '成人直播需要登录 PandaTV 并通过本人认证，本应用暂时无法播放。';
+  static const String adultNotice = '私密直播需要登录 PandaTV 并通过身份验证，本应用暂时无法播放。';
 
   /// The notice of a password room, key `pandalive_password_notice` (25-7).
   static const String passwordNotice = '这个直播间设了密码，本应用暂时无法播放。';
@@ -357,7 +357,8 @@ abstract final class PandaLiveApi {
     if (message.contains('유저 정보가 없습니다')) return NotFound(_site, '$what: no such broadcaster');
     return switch (code) {
       '' => ApiChanged(_site, '$what refused: $message'),
-      'needAdult' || 'needLogin' => NeedsLogin(_site, '$what: $code'),
+      'needAdult' ||
+      'needLogin' => NeedsLogin(_site, '$what: ${code == 'needAdult' ? 'restricted' : 'login required'}'),
       _ => StreamUnavailable(_site, '$what: $code'),
     };
   }

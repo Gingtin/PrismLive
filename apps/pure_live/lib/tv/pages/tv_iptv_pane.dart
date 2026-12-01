@@ -7,6 +7,7 @@ import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
@@ -85,11 +86,17 @@ class TvIptvPaneState extends ConsumerState<TvIptvPane> {
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     _load();
+  }
+
+  void _privateModeChanged() {
+    if (mounted) setState(_load);
   }
 
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     _manage.dispose();
     for (final node in _listNodes.values) {
       node.dispose();

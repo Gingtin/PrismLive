@@ -162,10 +162,15 @@ void main() {
       final children = (legacy['children'] as List).cast<Map<String, dynamic>>();
       expect(catalog.children, hasLength(children.length));
       for (final (index, area) in catalog.children.indexed) {
-        _expectParity(area.toJson(), children[index], reason: 'catalog[$index]');
+        _expectParity(
+          area.toJson(),
+          children[index],
+          changed: const {'areaName'},
+          reason: 'catalog[$index]: private wording removes the old audience label',
+        );
       }
       expect(catalog.children.first, PicartoApi.publicDirectory);
-      expect(catalog.children.first.areaName, '公开直播（不含成人内容）', reason: "3.x's zh text");
+      expect(catalog.children.first.areaName, '公开直播', reason: "3.x's zh text");
     });
 
     test('official category metadata has stable ids and no invented audience (3.x)', () {

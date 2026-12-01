@@ -7,6 +7,8 @@ import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/search/search_history.dart';
 import 'package:pure_live/features/search/search_model.dart';
 import 'package:pure_live/features/search/search_ranking.dart';
@@ -104,9 +106,10 @@ class _TvSearchPaneState extends ConsumerState<TvSearchPane> {
       if (mounted) _model.setExcluded(excluded);
     });
     if (widget.initial case final word? when word.trim().isNotEmpty) {
+      final unlocked = PrivateModeManager.instance.isUnlocked;
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         await scopeLoaded;
-        if (mounted) _search(word);
+        if (mounted && unlocked == PrivateModeManager.instance.isUnlocked) _search(word);
       });
     }
   }
@@ -186,6 +189,7 @@ class _TvSearchPaneState extends ConsumerState<TvSearchPane> {
 
   /// "用手机输入": the words come from a phone that scans the code.
   Future<void> _phoneInput(PhoneBridge bridge) async {
+    final unlocked = PrivateModeManager.instance.isUnlocked;
     final values = await bridge.input(
       context,
       PhoneInputRequest(
@@ -200,7 +204,7 @@ class _TvSearchPaneState extends ConsumerState<TvSearchPane> {
         ],
       ),
     );
-    if (!mounted) return;
+    if (!mounted || unlocked != PrivateModeManager.instance.isUnlocked) return;
     if (values?['keyword'] case final word? when word.trim().isNotEmpty) _search(word);
   }
 
@@ -233,6 +237,16 @@ class _TvSearchPaneState extends ConsumerState<TvSearchPane> {
 
   @override
   Widget build(BuildContext context) {
+    final unlocked = ref.watch(privateModeUnlockedProvider);
+    ref.listen<bool>(privateModeUnlockedProvider, (_, isUnlocked) {
+      _model.onPrivateModeChanged(unlocked: isUnlocked);
+      if (!isUnlocked && !_model.searched && _showResults) {
+        setState(() {
+          _showResults = false;
+          _focusResults = false;
+        });
+      }
+    });
     final scale = TvScale.of(context);
     final standalone = TvHomeScope.maybeOf(context) == null;
     final bridge = PhoneBridge.maybeOf(context);
@@ -252,7 +266,9 @@ class _TvSearchPaneState extends ConsumerState<TvSearchPane> {
               autofocus: standalone,
               text: _model.keyword,
               hint: i18n('tv_search_hint'),
-              onSubmitted: _search,
+              onSubmitted: (word) {
+                if (unlocked == PrivateModeManager.instance.isUnlocked) _search(word);
+              },
             ),
           ),
           SingleChildScrollView(

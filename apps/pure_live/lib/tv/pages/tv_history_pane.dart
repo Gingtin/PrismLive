@@ -10,6 +10,7 @@ import 'package:pure_live/features/history/history_limit_dialog.dart';
 import 'package:pure_live/features/history/history_page.dart';
 import 'package:pure_live/features/history/history_refresh.dart';
 import 'package:pure_live/features/history/history_sections.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
@@ -23,9 +24,10 @@ import 'package:pure_live/tv/widgets/tv_status.dart';
 import 'package:pure_live/tv/widgets/tv_tabs.dart';
 
 /// The watch history, newest first.
-final StreamProvider<List<LiveRoom>> tvHistoryProvider = StreamProvider.autoDispose(
-  (ref) => ref.watch(storeProvider).history.watchAll(),
-);
+final StreamProvider<List<LiveRoom>> tvHistoryProvider = StreamProvider.autoDispose((ref) {
+  ref.watch(privateModeUnlockedProvider);
+  return ref.watch(storeProvider).history.watchAll().map(visibleRooms);
+});
 
 /// The sizes "保留数量" offers (the phone's presets; 0 is no limit).
 const List<int> tvHistoryLimits = [20, 50, 100, 200, 0];

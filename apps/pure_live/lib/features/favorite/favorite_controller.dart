@@ -13,6 +13,8 @@ import 'package:pure_live/features/favorite/follow_refresher.dart';
 import 'package:pure_live/features/favorite/live_alert_watch.dart';
 import 'package:pure_live/features/favorite/live_alerts.dart';
 import 'package:pure_live/features/home/home_menu.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/platform/live_alert_channel.dart';
 
 /// The follows state, kept for the whole app session like 3.x's
@@ -68,11 +70,13 @@ final class FavoriteController extends ChangeNotifier {
     this.recording,
     Future<void>? followsReady,
     DateTime Function()? now,
+    PrivateModeManager? privateMode,
     LiveAlertPoster? postLiveAlert,
     this.liveAlertCheckInterval = LiveAlerts.checkInterval,
     this.liveAlertBackground,
   }) : _followsReady = followsReady ?? Future<void>.value(),
        _now = now ?? DateTime.now,
+       _privateMode = privateMode ?? PrivateModeManager.instance,
        liveAlerts = postLiveAlert == null ? null : LiveAlerts(settings: store.settings, post: postLiveAlert, now: now);
 
   /// Storage and settings.
@@ -97,6 +101,8 @@ final class FavoriteController extends ChangeNotifier {
 
   final Future<void> _followsReady;
   final DateTime Function() _now;
+  final PrivateModeManager _privateMode;
+  List<LiveRoom> _allRooms = const [];
   final List<StreamSubscription<Object?>> _subscriptions = [];
   Timer? _autoRefresh;
   bool _disposed = false;
@@ -150,9 +156,10 @@ final class FavoriteController extends ChangeNotifier {
     _subscriptions
       ..add(
         store.follows.watchAll().listen((value) {
-          rooms = value;
+          _allRooms = value;
+          rooms = visibleRooms(value, unlocked: _privateMode.isUnlocked);
           loaded = true;
-          if (!_firstLoad.isCompleted) _firstLoad.complete(value);
+          if (!_firstLoad.isCompleted) _firstLoad.complete(rooms);
           _notify();
         }, onError: _followsFailed),
       )
@@ -170,11 +177,33 @@ final class FavoriteController extends ChangeNotifier {
         }, onError: _logError),
       )
       ..add(store.settings.changes.listen(_settingChanged));
+    _privateMode.addListener(_privateModeChanged);
     HomeSignals.favoritesReselected.addListener(_reselected);
     HomeSignals.resumedAfterBackground.addListener(_resumed);
     _scheduleAutoRefresh();
     _firstCheck = _verifyAll();
     _track(_syncBackground());
+  }
+
+  void _privateModeChanged() {
+    rooms = visibleRooms(_allRooms, unlocked: _privateMode.isUnlocked);
+    assignments = {
+      for (final entry in assignments.entries)
+        if (rooms.any((room) => room.identityKey == entry.key)) entry.key: entry.value,
+    };
+    if (platform != allPlatforms && !rooms.any((room) => onPlatform(room, platform))) platform = allPlatforms;
+    if (tagId != allTags &&
+        !tagsOf(
+          rooms,
+          group: group,
+          platform: platform,
+          tags: tags,
+          assignments: assignments,
+        ).any((tag) => tag.id == tagId)) {
+      tagId = allTags;
+    }
+    _notify();
+    _track(_writeWatch());
   }
 
   /// The order of live and replay follows, from the settings.
@@ -254,7 +283,7 @@ final class FavoriteController extends ChangeNotifier {
   void recorderChanged(List<RecordTask> tasks) {
     final alerts = liveAlerts;
     if (alerts == null || _disposed) return;
-    final checked = alerts.recorderChecks(tasks);
+    final checked = visibleRooms(alerts.recorderChecks(tasks), unlocked: _privateMode.isUnlocked);
     if (checked.isEmpty) return;
     alerts.observe(checked, covered: _covered());
     _track(_checkAutoRecord(checked));
@@ -276,9 +305,15 @@ final class FavoriteController extends ChangeNotifier {
       if (_disposed) return;
       // Read again only when the identity migration had follows to move;
       // otherwise the watched list is current.
-      final all = first.any(LegacyRules.needsIdentityMigration) ? await store.follows.all() : rooms;
+      final all = first.any(LegacyRules.needsIdentityMigration) ? await store.follows.all() : _allRooms;
       if (_disposed) return;
-      await _enqueue(all, full: true, visible: true, bypassCooldown: true, alert: false);
+      await _enqueue(
+        visibleRooms(all, unlocked: _privateMode.isUnlocked),
+        full: true,
+        visible: true,
+        bypassCooldown: true,
+        alert: false,
+      );
     } on Object catch (error, stack) {
       _logError(error, stack);
     } finally {
@@ -331,13 +366,14 @@ final class FavoriteController extends ChangeNotifier {
         cancelled: () => _disposed,
         onProgress: visible ? (done, total) => progress.value = total == 0 ? 1 : done / total : null,
       );
+      final visibleResult = visibleRooms(result.rooms, unlocked: _privateMode.isUnlocked);
       if (_disposed) return;
       // What the background check saw (O01.2) is not told again.
       if (_backgroundOn) liveAlerts?.tracker.adopt((await liveAlertBackground?.file.read())?.states ?? const {});
       if (_disposed) return;
-      liveAlerts?.observe(result.rooms, covered: _covered(), quiet: !alert);
+      liveAlerts?.observe(visibleResult, covered: _covered(), quiet: !alert);
       if (_backgroundOn) _track(_writeWatch());
-      _track(_checkAutoRecord(result.rooms));
+      _track(_checkAutoRecord(visibleResult));
       lastFailed = result.failed;
       if (result.rooms.isNotEmpty) await store.follows.update(result.rooms);
       if (full) lastFullRefreshAt = _now();
@@ -482,7 +518,7 @@ final class FavoriteController extends ChangeNotifier {
     final recording = this.recording;
     if (recording == null || !store.settings.get(Settings.autoRecordFollows)) return;
     final maxStreams = store.settings.get(Settings.autoRecordMaxStreams);
-    for (final room in rooms) {
+    for (final room in visibleRooms(rooms, unlocked: _privateMode.isUnlocked)) {
       if (room.effectiveLiveStatus != LiveStatus.live) continue;
       if (recording.activeCount >= maxStreams) break;
       final existing = recording.taskFor(room);
@@ -518,6 +554,7 @@ final class FavoriteController extends ChangeNotifier {
     }
     HomeSignals.favoritesReselected.removeListener(_reselected);
     HomeSignals.resumedAfterBackground.removeListener(_resumed);
+    _privateMode.removeListener(_privateModeChanged);
     progress.dispose();
     requestedGroup.dispose();
     super.dispose();

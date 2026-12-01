@@ -6,6 +6,8 @@ import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
@@ -149,11 +151,27 @@ class _MultiviewRoomPickerState extends ConsumerState<MultiviewRoomPicker> {
   String _query = '';
   late Stream<List<LiveRoom>> _rooms = _streamFor(_source);
 
+  @override
+  void initState() {
+    super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
+  }
+
+  @override
+  void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
+    super.dispose();
+  }
+
+  void _privateModeChanged() {
+    if (mounted) setState(() => _rooms = _streamFor(_source));
+  }
+
   Stream<List<LiveRoom>> _streamFor(PickerSource source) {
     final store = ref.read(storeProvider);
     return switch (source) {
-      PickerSource.follows => store.follows.watchAll(),
-      PickerSource.history => store.history.watchAll(),
+      PickerSource.follows => store.follows.watchAll().map(visibleRooms),
+      PickerSource.history => store.history.watchAll().map(visibleRooms),
     };
   }
 

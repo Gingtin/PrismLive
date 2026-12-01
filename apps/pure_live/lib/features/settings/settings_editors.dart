@@ -10,7 +10,7 @@ import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/desktop/desktop_window.dart';
 import 'package:pure_live/app/services.dart';
-import 'package:pure_live/features/privacy/nsfw_privacy_manager.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/settings/settings_dialogs.dart';
 import 'package:pure_live/features/settings/settings_model.dart';
 import 'package:pure_live/features/settings/settings_tiles.dart';
@@ -1092,28 +1092,28 @@ class OverlayPermissionTile extends StatelessWidget {
   );
 }
 
-/// Tile toggling adult / NSFW extension sources (18+) with age/PIN verification.
-class NsfwToggleTile extends StatelessWidget {
+/// Tile toggling private mode with optional PIN verification.
+class PrivateModeTile extends StatelessWidget {
   /// Creates the tile.
   const new({super.key});
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: NsfwPrivacyManager.instance,
+      listenable: PrivateModeManager.instance,
       builder: (context, _) {
-        final isUnlocked = NsfwPrivacyManager.instance.isUnlocked;
+        final isUnlocked = PrivateModeManager.instance.isUnlocked;
         return SettingsSwitchRow(
-          key: const ValueKey('settings-nsfw-toggle'),
-          title: '启用 NSFW 扩展源（18+）',
-          subtitle: '开启成人直播与隐私 IPTV 分流源，严格四重沙盒隔离与防窥保护',
+          key: const ValueKey('settings-private-mode-toggle'),
+          title: i18n('private_mode_title'),
+          subtitle: i18n('private_mode_desc'),
           icon: Icons.shield_outlined,
           value: isUnlocked,
           onChanged: (enable) async {
             if (enable) {
-              await NsfwPrivacyManager.instance.requestUnlock(context);
+              await PrivateModeManager.instance.requestUnlock(context);
             } else {
-              NsfwPrivacyManager.instance.lock();
+              PrivateModeManager.instance.lock();
             }
           },
         );

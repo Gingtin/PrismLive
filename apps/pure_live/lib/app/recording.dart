@@ -11,6 +11,8 @@ import 'package:live_record/live_record.dart';
 import 'package:live_store/live_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/recorder/logic/recorder_view.dart';
 
 /// Where the recording centre's tasks are kept (3.x `recorder_tasks`; the
 /// import left 3.x's list in `legacy_values`).
@@ -25,7 +27,8 @@ String recorderTasksKeyFor(String instanceId) =>
 
 /// How many of [tasks] hold a recording (preparing, writing, reconnecting
 /// or joining the file).
-int activeRecordings(Iterable<RecordTask> tasks) => tasks.where((task) => task.status.isActive).length;
+int activeRecordings(Iterable<RecordTask> tasks) =>
+    visibleRecordTasks(tasks).where((task) => task.status.isActive).length;
 
 /// The input openers of the recipe platforms (FC2, Bigo, niconico): without
 /// them those rooms cannot be recorded (M8).
@@ -500,14 +503,20 @@ final class AppRecording {
   /// and the tray say so (docs/A-界面设计/A16-桌面界面/A16.1-桌面窗口 c9).
   int get activeCount => activeRecordings(recorder?.tasks ?? const []);
 
-  /// [activeCount] now and after every change of the tasks.
+  /// [activeCount] now and after every change of the tasks or private mode.
   Stream<int> get activeCounts {
     final recorder = this.recorder;
     if (recorder == null) return Stream.value(0);
     return Stream<int>.multi((controller) {
+      final privacy = PrivateModeManager.instance;
+      void changed() => controller.add(activeCount);
       controller.add(activeCount);
-      final subscription = recorder.changes.map(activeRecordings).listen(controller.add);
-      controller.onCancel = subscription.cancel;
+      privacy.addListener(changed);
+      final subscription = recorder.changes.listen((_) => changed());
+      controller.onCancel = () {
+        privacy.removeListener(changed);
+        return subscription.cancel();
+      };
     }).distinct();
   }
 

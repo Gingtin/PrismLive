@@ -15,6 +15,6 @@
     "entertainment"
   ],
   "networkMode": "proxyRequired",
-  "isNsfw": false,
+  "isPrivate": false,
   "entryPoint": "index.js"
 }

@@ -18,7 +18,7 @@ class PluginManifest {
     this.region = SourceRegion.domestic,
     this.categories = const {SourceCategory.entertainment},
     this.networkMode = NetworkMode.direct,
-    this.isNsfw = false,
+    this.isPrivate = false,
     this.entryPoint = 'index.js',
     this.websiteUrl,
     this.aliases = const [],
@@ -27,18 +27,14 @@ class PluginManifest {
   /// Deserializes a manifest from JSON map.
   factory fromJson(Map<String, dynamic> json) {
     final regionStr = json['region'] as String? ?? 'domestic';
-    final region = SourceRegion.values.firstWhere(
-      (r) => r.code == regionStr,
-      orElse: () => SourceRegion.domestic,
-    );
+    final region = SourceRegion.values.firstWhere((r) => r.code == regionStr, orElse: () => SourceRegion.domestic);
 
     final rawCategories = json['categories'] as List<dynamic>? ?? ['entertainment'];
-    final categories = rawCategories
-        .map((c) => SourceCategory.values.firstWhere(
-              (cat) => cat.code == c.toString(),
-              orElse: () => SourceCategory.entertainment,
-            ))
-        .toSet();
+    final categories = rawCategories.map((c) {
+      final code = c.toString();
+      if (code == 'adult') return SourceCategory.privateContent;
+      return SourceCategory.values.firstWhere((cat) => cat.code == code, orElse: () => SourceCategory.entertainment);
+    }).toSet();
 
     final networkModeStr = json['networkMode'] as String? ?? 'direct';
     final networkMode = NetworkMode.values.firstWhere(
@@ -64,7 +60,9 @@ class PluginManifest {
       region: region,
       categories: categories,
       networkMode: networkMode,
-      isNsfw: json['isNsfw'] as bool? ?? false,
+      isPrivate:
+          json['isPrivate'] as bool? ??
+          ((json['isNsfw'] as bool? ?? false) || categories.contains(SourceCategory.privateContent)),
       entryPoint: json['entryPoint'] as String? ?? 'index.js',
       websiteUrl: json['websiteUrl'] as String?,
       aliases: aliases,
@@ -104,8 +102,8 @@ class PluginManifest {
   /// Network proxy requirement mode.
   final NetworkMode networkMode;
 
-  /// Whether the plugin serves adult/NSFW content.
-  final bool isNsfw;
+  /// Whether the plugin is user-added private content.
+  final bool isPrivate;
 
   /// Bundle entrypoint filename.
   final String entryPoint;
@@ -117,9 +115,7 @@ class PluginManifest {
   final List<String> aliases;
 
   /// Converts this manifest into a strongly-typed [SourceDescriptor].
-  SourceDescriptor toSourceDescriptor({
-    SourceSupportStatus supportStatus = SourceSupportStatus.ready,
-  }) {
+  SourceDescriptor toSourceDescriptor({SourceSupportStatus supportStatus = SourceSupportStatus.ready}) {
     return SourceDescriptor(
       id: id,
       name: name,
@@ -127,7 +123,7 @@ class PluginManifest {
       categories: categories,
       networkMode: networkMode,
       supportStatus: supportStatus,
-      isNsfw: isNsfw,
+      isPrivate: isPrivate,
       websiteUrl: websiteUrl,
       description: description,
       aliases: aliases,
@@ -148,7 +144,7 @@ class PluginManifest {
       'region': region.code,
       'categories': categories.map((c) => c.code).toList(),
       'networkMode': networkMode.code,
-      'isNsfw': isNsfw,
+      'isPrivate': isPrivate,
       'entryPoint': entryPoint,
       if (websiteUrl != null) 'websiteUrl': websiteUrl,
       'aliases': aliases,

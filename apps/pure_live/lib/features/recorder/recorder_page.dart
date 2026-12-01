@@ -14,6 +14,7 @@ import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/home/home_menu.dart';
 import 'package:pure_live/features/home/menu_button.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/recorder/logic/recorder_view.dart';
 import 'package:pure_live/features/recorder/recorder_task_card.dart';
 import 'package:pure_live/features/recorder/recorder_texts.dart';
@@ -54,8 +55,30 @@ Uri? androidDocumentFolderUri(String path) {
 /// app's own folder (Android 11+'s file manager cannot enter it) or without
 /// a file manager the path is copied and the toast says why.
 Future<void> openRecordFolder(AppRecording recording, {String? path}) async {
+  bool hidesPrivateFiles() {
+    if (PrivateModeManager.instance.isUnlocked) return false;
+    final requested = path?.trim();
+    return (recording.recorder?.tasks ?? const []).any((task) {
+      if (!recordTaskIsPrivate(task)) return false;
+      final folder = recordTaskFolder(task);
+      if (folder == null) return false;
+      return requested == null ||
+          p.equals(requested, folder) ||
+          p.isWithin(requested, folder) ||
+          p.isWithin(folder, requested);
+    });
+  }
+
+  if (hidesPrivateFiles()) {
+    AppNavigator.toast(i18n('private_mode_locked'));
+    return;
+  }
   try {
     final folder = path ?? (await recording.storage.recordDirectory()).path;
+    if (hidesPrivateFiles()) {
+      AppNavigator.toast(i18n('private_mode_locked'));
+      return;
+    }
     if (Platform.isAndroid) {
       if (await RecordFolderOpener.android(folder)) return;
       await Clipboard.setData(ClipboardData(text: folder));
@@ -142,6 +165,7 @@ class _RecorderPageState extends ConsumerState<RecorderPage> {
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     final recording = _recording;
     final recorder = recording?.recorder;
     if (recording == null || recorder == null) return;
@@ -157,12 +181,19 @@ class _RecorderPageState extends ConsumerState<RecorderPage> {
 
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     unawaited(_tasks?.cancel());
     unawaited(_settings?.cancel());
     unawaited(_notices?.cancel());
     _changes.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _privateModeChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _changes.changed();
   }
 
   /// Brings the target task into view once it is in the list, then
@@ -220,6 +251,7 @@ class _RecorderPageState extends ConsumerState<RecorderPage> {
   }
 
   void _onNotice(RecordNotice notice) {
+    if (!PrivateModeManager.instance.isUnlocked && recordTaskIsPrivate(notice.task)) return;
     final restriction = notice.streamError?.restriction;
     if (restriction != null) _restrictions[notice.task.taskId] = restriction;
     _changes.changed();
@@ -229,7 +261,9 @@ class _RecorderPageState extends ConsumerState<RecorderPage> {
     if (text != null && text.isNotEmpty) AppNavigator.toast(text);
   }
 
-  List<RecordTask> get _taskList => _recording?.recorder?.tasks ?? const [];
+  List<RecordTask> get _allTasks => _recording?.recorder?.tasks ?? const [];
+
+  List<RecordTask> get _taskList => visibleRecordTasks(_allTasks);
 
   RecordSettings get _settingsNow => _recording?.settings.current ?? RecordSettings();
 
@@ -243,53 +277,73 @@ class _RecorderPageState extends ConsumerState<RecorderPage> {
   RecordCardFacts _facts(RecordTask task) => recordCardFacts(
     task,
     _settingsNow,
-    running: recordSlotsInUse(_taskList),
+    running: recordSlotsInUse(_allTasks),
     failure: (task) => _failure(task).summary,
   );
 
   /// A start that failed says why (3.x's toast).
   void _sayFailure(RecordTask task, {required bool started}) {
-    if (!started && task.status == RecordStatus.failed && mounted) AppNavigator.toast(_failure(task).summary);
+    if (!started && task.status == RecordStatus.failed && mounted && _taskOf(task.taskId) != null) {
+      AppNavigator.toast(_failure(task).summary);
+    }
   }
 
-  RecorderCardActions _actions(AppRecording recording, Recorder recorder) => RecorderCardActions(
-    open: (task) => unawaited(
-      AppNavigator.toLiveRoomDetail(
-        liveRoom: LiveRoom(
-          roomId: task.roomId,
-          platform: task.platform,
-          title: task.title,
-          nick: task.nick,
-          avatar: task.avatar,
-          cover: task.cover,
-          watching: task.watching,
-          followers: task.followers,
-          audienceMetricType: task.audienceMetricType,
-          liveStatus: task.liveStatus,
-        ),
-      ),
-    ),
-    again: (task) async {
-      if (recordBusy(task) || !await recording.ensureStorageAccess()) return;
-      recording.keepAlive?.allowUserRetry();
-      await recordTaskAgain(recording, recorder, task);
-      _sayFailure(task, started: task.status != RecordStatus.failed);
-    },
-    startNow: (task) async {
-      if (recordBusy(task) || !await recording.ensureStorageAccess()) return;
-      _sayFailure(task, started: await recording.startTask(task));
-    },
-    stop: recorder.stopTask,
-    remove: (task) async {
-      await recorder.removeTask(task);
-      _restrictions.remove(task.taskId);
-    },
-    setAuto: (task, {required on}) => setAutoRecord(recording, recorder, on: on, task: task),
-    limit: () => unawaited(openRecordLimit()),
-    folder: (task) => unawaited(openRecordFolder(recording, path: recordTaskFolder(task))),
-    reason: (context, task) => unawaited(showRecordFailureReason(context, _failure(task))),
-    failed: () => AppNavigator.toast(i18n('live_play_record_failed')),
-  );
+  RecorderCardActions _actions(AppRecording recording, Recorder recorder) {
+    bool visible(RecordTask task) => _taskOf(task.taskId) != null;
+    return RecorderCardActions(
+      open: (task) {
+        if (!visible(task)) return;
+        unawaited(
+          AppNavigator.toLiveRoomDetail(
+            liveRoom: LiveRoom(
+              roomId: task.roomId,
+              platform: task.platform,
+              title: task.title,
+              nick: task.nick,
+              avatar: task.avatar,
+              cover: task.cover,
+              watching: task.watching,
+              followers: task.followers,
+              audienceMetricType: task.audienceMetricType,
+              liveStatus: task.liveStatus,
+              isPrivate: recordTaskIsPrivate(task),
+            ),
+          ),
+        );
+      },
+      again: (task) async {
+        if (!visible(task) || recordBusy(task) || !await recording.ensureStorageAccess()) return;
+        if (!visible(task)) return;
+        recording.keepAlive?.allowUserRetry();
+        await recordTaskAgain(recording, recorder, task);
+        _sayFailure(task, started: task.status != RecordStatus.failed);
+      },
+      startNow: (task) async {
+        if (!visible(task) || recordBusy(task) || !await recording.ensureStorageAccess()) return;
+        if (!visible(task)) return;
+        _sayFailure(task, started: await recording.startTask(task));
+      },
+      stop: (task) async {
+        if (visible(task)) await recorder.stopTask(task);
+      },
+      remove: (task) async {
+        if (!visible(task)) return;
+        await recorder.removeTask(task);
+        _restrictions.remove(task.taskId);
+      },
+      setAuto: (task, {required on}) async {
+        if (visible(task)) await setAutoRecord(recording, recorder, on: on, task: task);
+      },
+      limit: () => unawaited(openRecordLimit()),
+      folder: (task) {
+        if (visible(task)) unawaited(openRecordFolder(recording, path: recordTaskFolder(task)));
+      },
+      reason: (context, task) {
+        if (visible(task)) unawaited(showRecordFailureReason(context, _failure(task)));
+      },
+      failed: () => AppNavigator.toast(i18n('live_play_record_failed')),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {

@@ -11,6 +11,8 @@ import 'package:live_net/live_net.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/search/search_capability.dart';
 import 'package:pure_live/features/search/search_history.dart';
 import 'package:pure_live/features/search/search_model.dart';
@@ -146,9 +148,10 @@ class _SearchViewState extends ConsumerState<SearchView> {
       );
     final initial = widget.initialKeyword?.trim() ?? '';
     if (initial.isNotEmpty) {
+      final unlocked = PrivateModeManager.instance.isUnlocked;
       _text.text = initial;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_submit());
+        if (mounted && unlocked == PrivateModeManager.instance.isUnlocked) unawaited(_submit());
       });
     }
   }
@@ -191,6 +194,7 @@ class _SearchViewState extends ConsumerState<SearchView> {
 
   /// Opens [room]; [playlist] is the list it was picked from (U.2b2).
   void _openRoom(LiveRoom room, {List<LiveRoom> playlist = const []}) {
+    if (!isRoomVisible(room)) return;
     final open = widget.openRoom;
     if (open != null) {
       open(room);
@@ -206,6 +210,7 @@ class _SearchViewState extends ConsumerState<SearchView> {
 
   /// Searches the field's words; a room link opens the room instead.
   Future<void> _submit([String? word]) async {
+    final unlocked = PrivateModeManager.instance.isUnlocked;
     if (word != null) {
       _text.value = TextEditingValue(
         text: word,
@@ -224,12 +229,12 @@ class _SearchViewState extends ConsumerState<SearchView> {
       _toast(i18n('platform_retired'));
       return;
     }
-    unawaited(_history.add(text));
     _dismissedFailures = null;
     _failureDetails = false;
     if (_scroll.hasClients) _scroll.jumpTo(0);
     await _scopeLoaded;
-    if (!mounted) return;
+    if (!mounted || unlocked != PrivateModeManager.instance.isUnlocked) return;
+    unawaited(_history.add(text));
     await _model.search(text);
   }
 
@@ -267,9 +272,10 @@ class _SearchViewState extends ConsumerState<SearchView> {
   }
 
   Future<void> _paste() async {
+    final unlocked = PrivateModeManager.instance.isUnlocked;
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text?.trim() ?? '';
-    if (!mounted) return;
+    if (!mounted || unlocked != PrivateModeManager.instance.isUnlocked) return;
     if (text.isEmpty) {
       _toast(i18n('search_clipboard_empty'));
       return;
@@ -285,6 +291,7 @@ class _SearchViewState extends ConsumerState<SearchView> {
   /// first (c15, X4 A); elsewhere (Linux) the page that sends it to the
   /// system browser.
   Future<void> _openWebSearch() async {
+    final unlocked = PrivateModeManager.instance.isUnlocked;
     final site = _model.selectedSite;
     if (site == null) {
       _toast(i18n('select_platform_for_web_search'));
@@ -305,6 +312,7 @@ class _SearchViewState extends ConsumerState<SearchView> {
     if (widget.webView2Missing ?? (Platform.isWindows && !InAppWeb.available)) {
       if (!await _askWithoutWebView2() || !mounted) return;
     }
+    if (unlocked != PrivateModeManager.instance.isUnlocked) return;
     final open = widget.openWebSearch;
     if (open != null) {
       await open(arguments);
@@ -369,6 +377,11 @@ class _SearchViewState extends ConsumerState<SearchView> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(privateModeUnlockedProvider);
+    ref.listen<bool>(privateModeUnlockedProvider, (_, unlocked) {
+      _model.onPrivateModeChanged(unlocked: unlocked);
+      if (!unlocked) _text.clear();
+    });
     final appearance = watchCardAppearance(ref);
     final fontSizes = watchFontSizes(ref);
     final spacing = watchSetting(ref, Settings.crossAxisSpacing);

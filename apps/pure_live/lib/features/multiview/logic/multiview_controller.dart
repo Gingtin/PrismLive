@@ -10,6 +10,8 @@ import 'package:live_media/live_media.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
 import 'package:pure_live/features/multiview/logic/multiview_session.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/system_access.dart';
 import 'package:pure_live/shared/danmaku/emotes.dart';
@@ -184,17 +186,29 @@ class MultiviewController extends ChangeNotifier {
     DecoderBudgetManager? decoderBudgetManager,
   }) : maxCells = maxCells ?? (mobile ? MultiviewLayout.focus.capacity : desktopMaxCells),
        _now = now ?? DateTime.now,
-       decoderBudgetManager = decoderBudgetManager ??
-           DecoderBudgetManager(
-             maxHardwareDecoders: mobile ? 2 : 8,
-             onBudgetNotice: toast,
-           ) {
+       decoderBudgetManager =
+           decoderBudgetManager ?? DecoderBudgetManager(maxHardwareDecoders: mobile ? 2 : 8, onBudgetNotice: toast) {
     if (this.maxCells < MultiviewLayout.focus.capacity || this.maxCells > desktopMaxCells) {
       throw ArgumentError.value(this.maxCells, 'maxCells', 'must be between 4 and $desktopMaxCells');
     }
     _mixAudio = store.settings.get(Settings.multiviewMixAudio);
     _filter = DanmakuMessageFilter(clock: _now);
     _cells.addAll([for (var i = 0; i < _layout.capacity; i++) _newCell()]);
+    PrivateModeManager.instance.addListener(_privateModeChanged);
+  }
+
+  void _privateModeChanged() {
+    if (_disposed || PrivateModeManager.instance.isUnlocked) return;
+    _saveEpoch++;
+    _lockedPrivateRooms = [
+      for (final cell in _cells)
+        if (cell.room case final room? when isPrivateRoom(room)) room else null,
+    ];
+    _notify();
+    for (var i = _cells.length - 1; i >= 0; i--) {
+      final room = _cells[i].room;
+      if (room != null && !isRoomVisible(room)) unawaited(remove(i));
+    }
   }
 
   /// Manages hardware decoder budget allocation across multiview cells.
@@ -270,6 +284,9 @@ class MultiviewController extends ChangeNotifier {
   bool _disposed = false;
   bool _restoring = false;
   List<LiveRoom?> _savedRooms = const [];
+  List<LiveRoom?> _lockedPrivateRooms = const [];
+  Future<void> _saveQueue = Future<void>.value();
+  int _saveEpoch = 0;
   DanmakuConnection? _danmaku;
   StreamSubscription<DanmakuEvent>? _danmakuEvents;
   String? _danmakuKey;
@@ -367,8 +384,18 @@ class MultiviewController extends ChangeNotifier {
   bool get canAddCell => _layout == MultiviewLayout.focus && _cells.length < maxCells;
 
   /// Rooms of the last visit that can be brought back (none once a cell
-  /// was filled in this visit).
-  List<LiveRoom?> get savedRooms => _savedRooms;
+  /// was filled in this visit). Hidden private slots stay empty so public
+  /// rooms restore into their original cells.
+  List<LiveRoom?> get savedRooms {
+    final visible = [
+      for (final room in _savedRooms)
+        if (room == null || isRoomVisible(room)) room else null,
+    ];
+    return visible.every((room) => room == null) ? const [] : visible;
+  }
+
+  /// The number of saved rooms private mode currently allows restoring.
+  int get savedRoomCount => savedRooms.whereType<LiveRoom>().length;
 
   /// Chat messages for the flying layer, as they pass the filters.
   Stream<LiveMessage> get flying => _flying.stream;
@@ -461,10 +488,11 @@ class MultiviewController extends ChangeNotifier {
       }
       final rooms = json['rooms'];
       if (rooms is List<Object?> && _cells.every((cell) => cell.stage == CellStage.empty)) {
-        _savedRooms = [
-          for (final item in rooms.take(maxCells))
-            if (item is Map<String, Object?>) _roomOrNull(item) else null,
-        ];
+        final restored = <LiveRoom?>[];
+        for (final item in rooms.take(maxCells)) {
+          restored.add(item is Map<String, Object?> ? _roomOrNull(item) : null);
+        }
+        _savedRooms = restored;
         if (_savedRooms.every((room) => room == null)) _savedRooms = const [];
       }
       _notify();
@@ -476,28 +504,56 @@ class MultiviewController extends ChangeNotifier {
   static LiveRoom? _roomOrNull(Map<String, Object?> json) {
     try {
       final room = LiveRoom.fromJson(json);
-      return room.platform.trim().isEmpty || room.roomId.trim().isEmpty ? null : room;
+      return room.platform.trim().isNotEmpty && room.roomId.trim().isNotEmpty ? room : null;
     } on Object {
       return null;
     }
   }
 
-  Future<void> _save() async {
-    if (_disposed || _restoring) return;
+  Future<void> _save() {
+    if (_disposed || _restoring) return Future<void>.value();
+    final unlocked = PrivateModeManager.instance.isUnlocked;
+    final cellRooms = [
+      for (final cell in _cells)
+        if (cell.room case final room? when cell.stage != CellStage.empty && (unlocked || isRoomVisible(room)))
+          _cardFields(room)
+        else
+          null,
+    ];
+    for (var i = 0; i < _lockedPrivateRooms.length; i++) {
+      if (i >= cellRooms.length) cellRooms.add(null);
+      final room = _lockedPrivateRooms[i];
+      if (cellRooms[i] == null && room != null) {
+        cellRooms[i] = _cardFields(room);
+      }
+    }
+    final savedRooms = [
+      for (final room in _savedRooms)
+        if (room case final room?) _cardFields(room) else null,
+    ];
+    final rooms = cellRooms.any((room) => room != null)
+        ? cellRooms
+        : savedRooms.any((room) => room != null)
+        ? savedRooms
+        : cellRooms;
     final json = {
       'layout': _layout.name,
       'smallCellsLowQuality': _smallCellsLowQuality,
       'danmaku': _danmakuEnabled,
-      'rooms': [
-        for (final cell in _cells)
-          if (cell.room case final room? when cell.stage != CellStage.empty) _cardFields(room) else null,
-      ],
+      'rooms': rooms,
     };
-    try {
-      await store.meta.set(sessionKey, jsonEncode(json));
-    } on Object catch (error, stackTrace) {
-      developer.log('Saving the multi-view failed', name: 'Multiview', error: error, stackTrace: stackTrace);
-    }
+    final epoch = _saveEpoch;
+    final write = _saveQueue.then((_) async {
+      if (_disposed || _restoring || epoch != _saveEpoch) return;
+      try {
+        await store.meta.set(sessionKey, jsonEncode(json));
+        if (PrivateModeManager.instance.isUnlocked) _lockedPrivateRooms = const [];
+      } on Object catch (error, stackTrace) {
+        developer.log('Saving the multi-view failed', name: 'Multiview', error: error, stackTrace: stackTrace);
+      }
+    });
+    _saveQueue = write;
+    return write;
   }
 
   /// What a restore needs (the danmaku and play data are fetched again).
@@ -508,11 +564,12 @@ class MultiviewController extends ChangeNotifier {
     title: room.title,
     avatar: room.avatar,
     cover: room.cover,
+    isPrivate: room.isPrivate,
   ).toJson();
 
   /// Opens the rooms of the last visit in their cells.
   Future<void> restoreLast() async {
-    final rooms = _savedRooms;
+    final rooms = savedRooms;
     if (rooms.isEmpty || _disposed) return;
     _savedRooms = const [];
     _restoring = true;
@@ -633,7 +690,7 @@ class MultiviewController extends ChangeNotifier {
 
   /// Fetches and plays [picked] in cell [index], preserving audio focus for automatic changes.
   Future<void> assign(int index, LiveRoom picked, {bool automatic = false}) async {
-    if (_disposed || index < 0 || index >= _cells.length) return;
+    if (_disposed || index < 0 || index >= _cells.length || !isRoomVisible(picked)) return;
     final cell = _cells[index];
     cell._autoSwitch.setRoom(picked, automatic: automatic);
     final volume = automatic ? cell._volume : _roomVolume(picked);
@@ -677,6 +734,10 @@ class MultiviewController extends ChangeNotifier {
       return;
     }
     if (!_current(cell, epoch)) return;
+    if (!isRoomVisible(detail)) {
+      await remove(index);
+      return;
+    }
     final room = cell._room = detail.withAudienceFallbackFrom(picked).fillFromDetail(picked);
     unawaited(_guard(() => store.follows.update([room]), 'follow snapshot'));
     if (!room.isPlayableNow) {
@@ -833,10 +894,7 @@ class MultiviewController extends ChangeNotifier {
       .._stage = CellStage.playing
       .._failure = null;
     final opened = ++cell._opens;
-    final mode = decoderBudgetManager.allocateDecoderForCell(
-      cell.id,
-      isAudible: _cells.indexOf(cell) == _audio,
-    );
+    final mode = decoderBudgetManager.allocateDecoderForCell(cell.id, isAudible: _cells.indexOf(cell) == _audio);
     final session = cell._session ??= (sessionBuilder != null
         ? sessionBuilder!(decoders: DecoderFallback(preferred: mode))
         : newSession());
@@ -1253,6 +1311,7 @@ class MultiviewController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     decoderBudgetManager.reset();
     _autoRefresh?.cancel();
     _danmakuEpoch++;

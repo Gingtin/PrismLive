@@ -6,8 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_record/live_record.dart';
+import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/recording_notice.dart';
 import 'package:pure_live/features/live_play/logic/background_playback.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/platform/live_alert_channel.dart';
 import 'package:pure_live/platform/recording_platform.dart';
 
@@ -17,7 +19,13 @@ import '../support.dart';
 // words — the notifications, the picture-in-picture action, the icons and
 // the splash screen.
 
-RecordTask _task(String id, String nick, {RecordStatus status = RecordStatus.running, DateTime? started}) =>
+RecordTask _task(
+  String id,
+  String nick, {
+  RecordStatus status = RecordStatus.running,
+  DateTime? started,
+  bool isPrivate = false,
+}) =>
     RecordTask(
         taskId: id,
         roomId: id,
@@ -27,6 +35,7 @@ RecordTask _task(String id, String nick, {RecordStatus status = RecordStatus.run
         avatar: '',
         cover: '',
         createTime: DateTime(2026, 10, 2, 20),
+        isPrivate: isPrivate,
       )
       ..status = status
       ..selectedQuality = '原画'
@@ -49,6 +58,23 @@ void main() {
         _task('b', '星河长明', status: RecordStatus.reconnecting, started: first),
       ]);
       expect((two.title, two.text, two.stop, two.since), ('正在录制 2 个直播间', '晚风、星河长明', '全部停止', first));
+    });
+
+    test('locked private recordings do not expose notification metadata or counts', () {
+      PrivateModeManager.instance.lock();
+      final private = _task('private', '秘密主播', isPrivate: true);
+      final hidden = recordNotificationContent([private]);
+      expect((hidden.title, hidden.text, hidden.task, hidden.since), ('直播录制进行中', '录制与封装由独立后台服务保护，点按返回应用', null, null));
+      expect(hidden.title, isNot(contains('秘密主播')));
+      expect(hidden.text, isNot(contains('深夜电台')));
+      expect(activeRecordings([private, _task('public', '晚风')]), 1);
+
+      addTearDown(PrivateModeManager.instance.lock);
+      PrivateModeManager.instance.unlockForTesting();
+      final shown = recordNotificationContent([private]);
+      expect(shown.title, '正在录制 · 秘密主播');
+      expect(shown.task, 'private');
+      expect(activeRecordings([private, _task('public', '晚风')]), 2);
     });
 
     test('one room says what it does: only writing is "正在录制" (U.2a2 X4)', () {
@@ -224,6 +250,38 @@ void main() {
         ..recordedSeconds = 0;
       expect(recordStoppedContent(task).text, '录制出错停止了。回到应用可以重新开始。');
       expect(formatRecordDuration(754), '12:34');
+    });
+
+    test('locking private mode redacts an already posted private reminder and refreshes', () async {
+      PrivateModeManager.instance.unlockForTesting();
+      addTearDown(PrivateModeManager.instance.lock);
+      final changes = StreamController<List<RecordTask>>.broadcast();
+      final alerts = <String>[];
+      var refreshed = 0;
+      final task = _task('private', '秘密主播', isPrivate: true);
+      final notices = RecordingNotices(
+        tasks: () => [task],
+        changes: changes.stream,
+        stopTask: (_) async {},
+        refresh: () async => refreshed++,
+        alert: (id, title, text) async => alerts.add('$id $title $text'),
+        inFront: () => false,
+      )..start();
+      addTearDown(() async {
+        await notices.dispose();
+        await changes.close();
+      });
+      task
+        ..status = RecordStatus.failed
+        ..lastErrorStage = 'background'
+        ..lastError = 'timeout';
+      notices.changed([task]);
+      expect(alerts.single, contains('秘密主播'));
+      PrivateModeManager.instance.lock();
+      await pumpEventQueue();
+      expect(alerts.last, 'private 私密内容 录制出错停止了。');
+      expect(alerts.last, isNot(contains('秘密主播')));
+      expect(refreshed, 2);
     });
 
     test('a reminder when Android stopped it, or a failure out of sight; the words follow every change', () async {

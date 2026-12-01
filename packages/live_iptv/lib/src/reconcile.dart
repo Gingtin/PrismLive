@@ -83,7 +83,7 @@ List<IptvChannel> reconcileChannels({
     for (var i = 0; i < entries.length; i++)
       switch (matched[i]) {
         final old? when !old.autoUpdate => old,
-        final old? => old.withEntry(entries[i]),
+        final old? => old.withEntry(entries[i].copyWith(isPrivate: old.isPrivate || entries[i].isPrivate)),
         null => IptvChannel(id: newId(), playlistId: playlistId, entry: entries[i]),
       },
   ];

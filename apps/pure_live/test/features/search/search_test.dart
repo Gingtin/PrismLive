@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -11,6 +12,7 @@ import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/search/search_capability.dart';
 import 'package:pure_live/features/search/search_history.dart';
 import 'package:pure_live/features/search/search_model.dart';
@@ -29,13 +31,25 @@ import '../../support.dart';
 /// A platform answering from fixed pages; links `https://<id>.test/<room>`
 /// are its rooms.
 final class FakeSite extends LiveSite with LiveSiteLinks {
-  new(this.id, {this.pages = const {}, this.anchorItems = const [], this.fail = false, this.hang = false});
+  new(
+    this.id, {
+    this.pages = const {},
+    this.anchorItems = const [],
+    this.fail = false,
+    this.hang = false,
+    this.sourceDescriptor,
+  });
 
   @override
   final String id;
 
   @override
   String get name => id.toUpperCase();
+
+  final SourceDescriptor? sourceDescriptor;
+
+  @override
+  SourceDescriptor get descriptor => sourceDescriptor ?? super.descriptor;
 
   final Map<int, List<LiveRoom>> pages;
   final List<LiveAnchorItem> anchorItems;
@@ -87,6 +101,8 @@ SearchModel _model(List<LiveSite> sites, {Duration timeout = const Duration(seco
 
 void main() {
   setUpAll(loadStrings);
+  setUp(PrivateModeManager.instance.lock);
+  tearDown(PrivateModeManager.instance.lock);
 
   group('capabilities', () {
     test('every platform has an entry; YY and TwitCasting keywords find live rooms only (A-5)', () {
@@ -277,6 +293,77 @@ void main() {
       expect(model.unsupported, douyin);
       expect(model.resultCount, 0);
     });
+
+    test('locked search hides private rooms and re-filters a public search after mode changes', () async {
+      final site = FakeSite(
+        'bilibili',
+        pages: {
+          1: [
+            _room('bilibili', 'public'),
+            LiveRoom(platform: 'bilibili', roomId: 'private', isPrivate: true),
+            LiveRoom(platform: 'bilibili', roomId: 'adult', restriction: LiveRestriction.adult),
+          ],
+        },
+      );
+      final model = _model([site]);
+      addTearDown(model.dispose);
+
+      await model.search('x');
+      expect([for (final room in model.results) room.roomId], ['public']);
+
+      PrivateModeManager.instance.unlockForTesting();
+      model.onPrivateModeChanged(unlocked: true);
+      expect([for (final room in model.results) room.roomId], unorderedEquals(['public', 'private', 'adult']));
+
+      PrivateModeManager.instance.lock();
+      model.onPrivateModeChanged(unlocked: false);
+      expect(model.searched, isTrue);
+      expect(model.keyword, 'x');
+      expect([for (final room in model.results) room.roomId], ['public']);
+    });
+
+    test('private user-added platforms stay out of search tabs and keep selection aligned', () async {
+      final privateSite = FakeSite(
+        'user-private',
+        sourceDescriptor: SourceDescriptor.fallback(id: 'user-private', name: 'Private', isPrivate: true),
+      );
+      final publicSite = FakeSite('bilibili');
+      final model = _model([privateSite, publicSite]);
+      addTearDown(model.dispose);
+
+      expect(model.sites, [publicSite]);
+      PrivateModeManager.instance.unlockForTesting();
+      model.onPrivateModeChanged(unlocked: true);
+      expect(model.sites, [privateSite, publicSite]);
+      model.select(2);
+      expect(model.selectedSite, publicSite);
+
+      PrivateModeManager.instance.lock();
+      model.onPrivateModeChanged(unlocked: false);
+      expect(model.sites, [publicSite]);
+      expect(model.selected, 1);
+      expect(model.selectedSite, publicSite);
+    });
+
+    test('a search made while unlocked clears its query and results on lock', () async {
+      PrivateModeManager.instance.unlockForTesting();
+      final site = FakeSite(
+        'bilibili',
+        pages: {
+          1: [_room('bilibili', 'public'), LiveRoom(platform: 'bilibili', roomId: 'private', isPrivate: true)],
+        },
+      );
+      final model = _model([site]);
+      addTearDown(model.dispose);
+
+      await model.search('secret');
+      expect(model.results, hasLength(2));
+      PrivateModeManager.instance.lock();
+      model.onPrivateModeChanged(unlocked: false);
+      expect(model.searched, isFalse);
+      expect(model.keyword, isEmpty);
+      expect(model.results, isEmpty);
+    });
   });
 
   test('history: newest first, case-insensitive duplicates, limit, kept in the store', () async {
@@ -298,6 +385,52 @@ void main() {
     await again.clear();
     await history.load();
     expect(history.words, isEmpty);
+  });
+
+  test('history follows private mode and locked clear preserves private words', () async {
+    final store = await LiveStore.memory(cipher: FakeCipher());
+    addTearDown(store.close);
+    final history = SearchHistory(store.meta);
+    addTearDown(history.dispose);
+
+    await history.add('public');
+    PrivateModeManager.instance.unlockForTesting();
+    await history.add('secret');
+    expect(history.words, ['secret', 'public']);
+
+    PrivateModeManager.instance.lock();
+    expect(history.words, ['public']);
+    await history.clear();
+    expect(history.words, isEmpty);
+
+    PrivateModeManager.instance.unlockForTesting();
+    expect(history.words, ['secret']);
+  });
+
+  test('history migrates legacy and unmarked entries as private', () async {
+    final store = await LiveStore.memory(cipher: FakeCipher());
+    addTearDown(store.close);
+    await store.meta.set(
+      SearchHistory.key,
+      jsonEncode([
+        'legacy',
+        {'word': 'unmarked'},
+        {'word': 'public', 'isPrivate': false},
+        {'word': 'private', 'isPrivate': true},
+      ]),
+    );
+    final history = SearchHistory(store.meta);
+    addTearDown(history.dispose);
+    await history.load();
+
+    expect(history.words, ['public']);
+    final stored = jsonDecode((await store.meta.get(SearchHistory.key))!) as List;
+    expect(stored, [
+      {'word': 'legacy', 'isPrivate': true},
+      {'word': 'unmarked', 'isPrivate': true},
+      {'word': 'public', 'isPrivate': false},
+      {'word': 'private', 'isPrivate': true},
+    ]);
   });
 
   test('U.5a c6: every platform has a short scope line without its name', () {
@@ -421,6 +554,28 @@ void main() {
       await tester.pump();
       expect(find.byKey(const ValueKey('search-history')), findsOneWidget);
       expect(find.widgetWithText(InputChip, 'hello'), findsOneWidget);
+    });
+
+    testWidgets('private mode lock clears the private query, results and history chip', (tester) async {
+      PrivateModeManager.instance.unlockForTesting();
+      await pump(tester, [
+        FakeSite(
+          'bilibili',
+          pages: {
+            1: [_room('bilibili', '42', title: 'Secret Room')],
+          },
+        ),
+      ]);
+      await submit(tester, 'secret-term');
+      expect(find.text('Secret Room'), findsOneWidget);
+
+      PrivateModeManager.instance.lock();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Secret Room'), findsNothing);
+      expect(find.widgetWithText(InputChip, 'secret-term'), findsNothing);
+      expect(tester.widget<TextField>(find.byKey(const ValueKey('search-field'))).controller!.text, isEmpty);
+      expect(find.byKey(const ValueKey('search-start')), findsOneWidget);
     });
 
     testWidgets('A09.11: Picarto channels show their introduction under the name; others are unchanged', (

@@ -37,6 +37,22 @@ void main() {
     expect(RecordTask.fromJson({'status': 'x'}).status, RecordStatus.stopped);
   });
 
+  test('private recordings persist their marker and read the legacy marker without writing it', () {
+    final room = LiveRoom(platform: 'bilibili', roomId: '1', isPrivate: true);
+    final original = RecordTask.fromRoom(room);
+    final json = original.toJson();
+    expect(original.isPrivate, isTrue);
+    expect(json, containsPair('isPrivate', true));
+    expect(json.containsKey('isNsfw'), isFalse);
+    expect(RecordTask.fromJson(json).isPrivate, isTrue);
+    final legacy = RecordTask.fromJson({...task().toJson(), 'isNsfw': true});
+    expect(legacy.isPrivate, isTrue);
+    expect(legacy.toJson().containsKey('isNsfw'), isFalse);
+    original.updateFromRoom(LiveRoom(platform: 'bilibili', roomId: '1'));
+    expect(original.isPrivate, isTrue, reason: 'a public detail refresh cannot expose a private recording');
+    expect(task().toJson().containsKey('isPrivate'), isFalse);
+  });
+
   test("the live room's own choices are stored only when set; 3.x JSON follows the settings (U.2f)", () {
     final plain = task().toJson();
     for (final key in ['qualityOverride', 'recordDanmakuOverride', 'autoRecord', 'lastOutputPath']) {

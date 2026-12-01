@@ -9,6 +9,7 @@ import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/favorite/favorite_controller.dart';
 import 'package:pure_live/features/favorite/follow_refresher.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/tv/pages/tv_favorites_pane.dart';
 import 'package:pure_live/tv/pages/tv_followed_areas_pane.dart';
 import 'package:pure_live/tv/pages/tv_history_pane.dart';
@@ -315,6 +316,30 @@ void main() {
     expect(tester.widget<Text>(find.byKey(const ValueKey('tv-tab-douyu-count'))).data, '1');
     expect(find.byType(TvAreaCard), findsNWidgets(3));
     expect(find.text('哔哩哔哩 · 网游'), findsOneWidget, reason: 'in "全部" the platform and category');
+    await closePlain(tester, services);
+  });
+
+  testWidgets('private mode: TV history hides private rooms while locked and restores them on unlock', (tester) async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    final services = await pumpPlain(tester, const TvHistoryPane());
+    await tester.runAsync(() async {
+      final now = DateTime.now();
+      await services.store.history.record(_room('bilibili', 'public', LiveStatus.live), now: now);
+      await services.store.history.record(
+        LiveRoom(platform: 'bilibili', roomId: 'private', nick: '私密主播', isPrivate: true, liveStatus: LiveStatus.live),
+        now: now,
+      );
+    });
+    await settleBrowse(tester);
+    expect(find.text('观看记录 2 / 50 条'), findsOneWidget);
+    PrivateModeManager.instance.lock();
+    await settleBrowse(tester);
+    expect(find.text('观看记录 1 / 50 条'), findsOneWidget);
+    expect(find.text('私密主播'), findsNothing);
+    PrivateModeManager.instance.unlockForTesting();
+    await settleBrowse(tester);
+    expect(find.text('观看记录 2 / 50 条'), findsOneWidget);
     await closePlain(tester, services);
   });
 

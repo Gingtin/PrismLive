@@ -64,6 +64,9 @@ int recordSlotsInUse(Iterable<RecordTask> tasks) => tasks
 /// choices are read-only then.
 bool recordBusy(RecordTask? task) => task != null && (task.status.isActive || task.status == RecordStatus.queued);
 
+/// Whether [task] belongs to user-added private content.
+bool recordTaskIsPrivate(RecordTask task) => task.isPrivate || SiteIds.descriptorOf(task.platform).isPrivate;
+
 /// Whether the room records by itself when it goes live ("开播自动录", 3.x's
 /// "已监控"): a task that waits for the room, or one that is busy and will
 /// wait again afterwards. A stopped, failed or finished task does not.

@@ -15,10 +15,13 @@ import 'package:pure_live/features/live_play/layout/room_panel.dart';
 import 'package:pure_live/features/live_play/logic/background_playback.dart';
 import 'package:pure_live/features/live_play/logic/room_controller.dart';
 import 'package:pure_live/features/live_play/player/player_view.dart' show videoFits;
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_observer.dart';
+import 'package:pure_live/routes/route_path.dart';
 import 'package:pure_live/shared/danmaku/danmaku_overlay.dart';
 import 'package:pure_live/shared/danmaku/danmaku_settings.dart';
 import 'package:pure_live/shared/danmaku/emotes.dart';
@@ -98,6 +101,7 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
   String? _problem;
   bool _controls = false;
   bool _panel = false;
+  bool _privacyBlocked = false;
 
   /// The play settings on the right (A17.4 c3, c7).
   bool _settings = false;
@@ -132,6 +136,7 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     // One video at a time on a box: the video background waits (A17.8).
     _wallpaperReady = TvWallpaperVideo.hold();
     // Music gives the speakers to the room.
@@ -147,9 +152,16 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
       _problem = i18n('get_room_info_failed_retry');
       return;
     }
+    if (!isRoomVisible(room)) {
+      _privacyBlocked = true;
+      _problem = i18n('get_room_info_failed_retry');
+      _leavePrivateRoom();
+      return;
+    }
     if (arguments is TvRoomArgs) _shown = arguments.shown;
-    final at = list.indexWhere(room.hasSameIdentity);
-    _playlist = at < 0 ? [room, ...list] : list;
+    final visible = visibleRooms(list);
+    final at = visible.indexWhere(room.hasSameIdentity);
+    _playlist = at < 0 ? [room, ...visible] : visible;
     _index = at < 0 ? 0 : at;
     _remote = ref.read(appServicesProvider).remoteControl;
     _remoteTarget = playbackRemoteTarget(
@@ -179,7 +191,7 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
           (ModalRoute.isCurrentOf(context) ?? true) &&
           (_controller?.mayAutoStart?.call() ?? true),
       onSwitch: (next) {
-        if (!mounted) return;
+        if (!mounted || !isRoomVisible(next)) return;
         var index = _playlist.indexWhere(next.hasSameIdentity);
         if (index < 0) {
           index = _playlist.length;
@@ -194,6 +206,7 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
   }
 
   void _open(LiveRoom room, {bool automatic = false}) {
+    if (!mounted || !isRoomVisible(room)) return;
     final audioOnly = automatic && (_controller?.audioOnly ?? false);
     _autoRoomSwitch?.setRoom(room, automatic: automatic);
     TvWallpaperVideo.trackCleanup(_closeRoom());
@@ -226,7 +239,12 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
     _autoRoomStates = session.states.listen((_) => _syncAutoRoomSwitch());
     unawaited(
       _wallpaperReady.then((_) {
-        if (mounted && identical(_controller, controller)) unawaited(controller.start());
+        if (!mounted || !identical(_controller, controller)) return;
+        if (!isRoomVisible(controller.room)) {
+          _privateModeChanged();
+          return;
+        }
+        unawaited(controller.start());
       }),
     );
   }
@@ -234,6 +252,10 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
   void _syncAutoRoomSwitch() {
     final controller = _controller;
     if (controller == null) return;
+    if (!isRoomVisible(controller.room)) {
+      _privateModeChanged();
+      return;
+    }
     _autoRoomSwitch?.update(
       room: controller.room,
       playback: controller.session.state,
@@ -241,6 +263,29 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
       unavailable: controller.stage == RoomStage.unplayable,
       replay: controller.playingCarousel,
     );
+  }
+
+  void _privateModeChanged() {
+    final controller = _controller;
+    if (_privacyBlocked || controller == null || isRoomVisible(controller.room)) return;
+    _privacyBlocked = true;
+    _shown?.value = null;
+    unawaited(controller.session.stop().catchError((Object _) {}));
+    _leavePrivateRoom();
+  }
+
+  void _leavePrivateRoom() {
+    if (!mounted) return;
+    setState(() {
+      _controls = false;
+      _panel = false;
+      _settings = false;
+      _superChatPanel = false;
+      _banner = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) AppNavigator.offAllNamed(RoutePath.kInitial);
+    });
   }
 
   Future<void> _closeRoom() {
@@ -258,6 +303,7 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
 
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     if (_remoteTarget case final target?) _remote?.unregister(target);
     _autoRoomSwitch?.dispose();
     liveRouteObserver.currentRoute.removeListener(_syncAutoRoomSwitch);
@@ -344,10 +390,12 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
   /// Shows room [index] of the list.
   void switchTo(int index, {bool automatic = false}) {
     if (index < 0 || index >= _playlist.length) return;
+    final room = _playlist[index];
+    if (!isRoomVisible(room)) return;
     final wasPanel = _panel;
     setState(() {
       _index = index;
-      _open(_playlist[index], automatic: automatic);
+      _open(room, automatic: automatic);
       _panel = false;
       _superChatPanel = false;
       _banner = true;
@@ -568,7 +616,7 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
           focusNode: _keys,
           autofocus: true,
           onKeyEvent: _onKey,
-          child: controller == null
+          child: _privacyBlocked || controller == null
               ? TvBackground(
                   child: TvStatusView(
                     icon: AppIcons.playbackError,
@@ -664,7 +712,7 @@ class TvLivePlayPageState extends ConsumerState<TvLivePlayPage> {
                         top: 0,
                         left: 0,
                         bottom: 0,
-                        child: TvRoomList(rooms: _playlist, current: _index, onPick: switchTo),
+                        child: TvRoomList(rooms: visibleRooms(_playlist), current: _index, onPick: switchTo),
                       ),
                     if (_superChatPanel)
                       Positioned(

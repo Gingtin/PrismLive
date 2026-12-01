@@ -135,6 +135,7 @@ final class RecordTask {
     this.audienceMetricType = AudienceMetricType.unknown,
     this.followers = '0',
     this.isRecord = false,
+    this.isPrivate = false,
     this.selectedLine,
     this.selectedQuality,
     this.selectedQualityId,
@@ -178,6 +179,10 @@ final class RecordTask {
     followers: room.followers.isEmpty ? '0' : room.followers,
     liveStatus: room.effectiveLiveStatus,
     isRecord: room.isRecord,
+    isPrivate:
+        room.isPrivate ||
+        SiteIds.descriptorOf(room.platform).isPrivate ||
+        room.effectiveRestriction == LiveRestriction.adult,
     createTime: now ?? DateTime.now(),
   );
 
@@ -204,6 +209,7 @@ final class RecordTask {
       ),
       followers: _string(json['followers'], fallback: '0'),
       isRecord: _bool(json['isRecord']),
+      isPrivate: _bool(json['isPrivate']) || _bool(json['isNsfw']) || SiteIds.descriptorOf(platform).isPrivate,
       liveStatus: _enum(
         LiveStatus.values,
         name: json['liveStatusName'],
@@ -282,6 +288,9 @@ final class RecordTask {
 
   /// A replay room.
   bool isRecord;
+
+  /// User-added private content; persisted so locked sessions hide its files.
+  bool isPrivate;
 
   /// The current attempt's media URL. Runtime only: signed URLs are never
   /// persisted.
@@ -418,6 +427,11 @@ final class RecordTask {
     if (room.followers.isNotEmpty) followers = room.followers;
     if (room.liveStatus != null) liveStatus = room.liveStatus!;
     isRecord = room.isRecord;
+    isPrivate =
+        isPrivate ||
+        room.isPrivate ||
+        SiteIds.descriptorOf(room.platform).isPrivate ||
+        room.effectiveRestriction == LiveRestriction.adult;
   }
 
   /// Starts a new user session: flags and totals reset, session start set.
@@ -507,6 +521,7 @@ final class RecordTask {
     'audienceMetricTypeName': audienceMetricType.name,
     'followers': followers,
     'isRecord': isRecord,
+    if (isPrivate) 'isPrivate': true,
     'liveStatus': liveStatus.index,
     'liveStatusName': liveStatus.name,
     'selectedLine': selectedLine,

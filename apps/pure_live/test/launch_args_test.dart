@@ -7,10 +7,14 @@ import 'package:path/path.dart' as p;
 import 'package:pure_live/app/data_root.dart';
 import 'package:pure_live/app/launch_args.dart';
 import 'package:pure_live/app/recording.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 
 import 'support.dart';
 
 void main() {
+  setUp(PrivateModeManager.instance.lock);
+  tearDown(PrivateModeManager.instance.lock);
+
   // Ported from 3.x test/windows_multi_instance_launcher_test.dart.
   test('room command-line payload round-trips without platform response blobs', () {
     final room = LiveRoom(
@@ -47,6 +51,36 @@ void main() {
     final decoded = LaunchArgs.roomFromArgs([LaunchArgs.encodeRoomArgument(room)])!;
     expect(decoded.effectiveLiveStatus, LiveStatus.offline);
     expect(decoded.isLiveNow, isFalse);
+  });
+
+  test('private room payload keeps its privacy flag but no names while locked', () {
+    final room = LiveRoom(
+      roomId: 'private-1',
+      platform: 'bilibili',
+      title: '私密直播',
+      nick: '私密主播',
+      avatar: 'private-avatar',
+      cover: 'private-cover',
+      area: '私密分区',
+      isPrivate: true,
+    );
+    final decoded = LaunchArgs.roomFromArgs([LaunchArgs.encodeRoomArgument(room)])!;
+    expect(decoded.roomId, 'private-1');
+    expect(decoded.isPrivate, isTrue);
+    expect(decoded.title, isEmpty);
+    expect(decoded.nick, isEmpty);
+    expect(decoded.avatar, isEmpty);
+    expect(decoded.cover, isEmpty);
+    expect(decoded.area, isEmpty);
+  });
+
+  test('private room payload round-trips its names while unlocked', () {
+    PrivateModeManager.instance.unlockForTesting();
+    final room = LiveRoom(roomId: 'private-1', platform: 'bilibili', title: '私密直播', nick: '私密主播', isPrivate: true);
+    final decoded = LaunchArgs.roomFromArgs([LaunchArgs.encodeRoomArgument(room)])!;
+    expect(decoded.isPrivate, isTrue);
+    expect(decoded.title, '私密直播');
+    expect(decoded.nick, '私密主播');
   });
 
   test('extra windows share the data folder; their log and task list are their own (U.13 c14)', () async {

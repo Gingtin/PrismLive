@@ -5,6 +5,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/desktop/desktop_window.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_observer.dart';
@@ -15,7 +17,7 @@ import 'package:pure_live/routes/route_path.dart';
 String? roomNameOf(RouteSettings? page) {
   if (page?.name != RoutePath.kLivePlay) return null;
   final room = page?.arguments;
-  if (room is! LiveRoom) return null;
+  if (room is! LiveRoom || !isRoomVisible(room)) return null;
   final nick = room.nick.trim();
   return nick.isEmpty ? null : nick;
 }
@@ -219,11 +221,13 @@ class _RoomNameState extends State<_RoomName> {
   void initState() {
     super.initState();
     liveRouteObserver.topPage.addListener(_changed);
+    PrivateModeManager.instance.addListener(_changed);
   }
 
   @override
   void dispose() {
     liveRouteObserver.topPage.removeListener(_changed);
+    PrivateModeManager.instance.removeListener(_changed);
     super.dispose();
   }
 

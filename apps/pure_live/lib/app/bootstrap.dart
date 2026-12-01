@@ -20,6 +20,7 @@ import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/app/startup.dart';
 import 'package:pure_live/app/ui_mode.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/native_http.dart';
 import 'package:pure_live/platform/overlay_window.dart';
@@ -349,6 +350,7 @@ abstract final class AppBootstrap {
         selectedGuideSourceId: () => settings.get(Settings.selectedSourceId),
         popularPlaylistId: () => settings.get(Settings.iptvPopularPlaylist),
         hotRemoved: () => settings.get(Settings.iptvHotRemoved),
+        isPrivateModeUnlocked: () => PrivateModeManager.instance.isUnlocked,
       ),
     );
     final sites = buildSiteRegistry(deps);

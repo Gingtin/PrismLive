@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart';
-import 'package:pure_live/features/privacy/nsfw_privacy_manager.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/i18n/i18n.dart';
 
 /// Modal bottom sheet or side panel for selecting among 55+ platforms and IPTV
 /// sources with multi-dimensional filtering, proxy badges, and instant search.
@@ -120,17 +121,17 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: NsfwPrivacyManager.instance,
+      listenable: PrivateModeManager.instance,
       builder: (context, _) {
-    final isUnlocked = NsfwPrivacyManager.instance.isUnlocked;
+    final isUnlocked = PrivateModeManager.instance.isUnlocked;
     final theme = Theme.of(context);
     final allDescriptors = isUnlocked
         ? SiteIds.descriptors.values
-        : SiteIds.descriptors.values.where((d) => !d.isNsfw);
+        : SiteIds.descriptors.values.where((d) => !d.isPrivate);
 
     // Filter available platforms
     final allMatching = allDescriptors.where((desc) {
-      if (desc.isNsfw && !isUnlocked) return false;
+      if (desc.isPrivate && !isUnlocked) return false;
 
       if (_searchQuery.isNotEmpty && !desc.matchesQuery(_searchQuery)) {
         return false;
@@ -254,10 +255,10 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
               ),
               if (isUnlocked)
                 FilterChip(
-                  label: const Text('18🈲'),
-                  selected: _filterCategory == SourceCategory.adult,
+                  label: Text(i18n('private_content')),
+                  selected: _filterCategory == SourceCategory.privateContent,
                   onSelected: (sel) => setState(() {
-                    _filterCategory = sel ? SourceCategory.adult : null;
+                    _filterCategory = sel ? SourceCategory.privateContent : null;
                     if (sel) {
                       _filterRegion = null;
                       _filterNetwork = null;
@@ -349,9 +350,9 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                                               },
                                               compact: true,
                                             ),
-                                            if (desc.isNsfw) ...[
+                                            if (desc.isPrivate) ...[
                                               const SizedBox(width: 4),
-                                              const NsfwBadge(compact: true),
+                                              PrivateBadge(label: i18n('private_content_badge'), compact: true),
                                             ],
                                           ],
                                         ),
@@ -457,9 +458,12 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                                                       ),
                                                     ),
                                                   ),
-                                                  if (desc.isNsfw) ...[
+                                                  if (desc.isPrivate) ...[
                                                     const SizedBox(width: 4),
-                                                    const NsfwBadge(compact: true),
+                                                    PrivateBadge(
+                                                      label: i18n('private_content_badge'),
+                                                      compact: true,
+                                                    ),
                                                   ],
                                                 ],
                                               ),

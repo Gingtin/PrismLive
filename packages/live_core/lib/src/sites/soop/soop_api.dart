@@ -525,7 +525,7 @@ abstract final class SoopApi {
   /// a password, subscribers-only or otherwise unplayable one, or a room
   /// off the air, is `StreamUnavailable` naming the reason.
   static SiteError noStream(LiveRoom room) => switch (room.restriction) {
-    LiveRestriction.adult => NeedsLogin(_site, 'player_live_api: ${room.roomId} is age-restricted'),
+    LiveRestriction.adult => NeedsLogin(_site, 'player_live_api: ${room.roomId} is restricted'),
     LiveRestriction.password => StreamUnavailable(_site, 'player_live_api: ${room.roomId} is password-protected'),
     LiveRestriction.subscribersOnly => StreamUnavailable(
       _site,
@@ -753,7 +753,7 @@ abstract final class SoopApi {
   /// S06-aid-password).
   static String aid(String body, {int status = 200, bool password = false}) {
     final answer = channel(body, status: status);
-    if (answer.result == -6) throw const NeedsLogin(_site, 'aid: RESULT -6 (age-restricted broadcast)');
+    if (answer.result == -6) throw const NeedsLogin(_site, 'aid: RESULT -6 (restricted broadcast)');
     final aid = jsonString(answer.channel['AID']);
     if (answer.result != 1 || aid == null) {
       throw StreamUnavailable(_site, 'aid: RESULT ${answer.result}${password ? ', password-protected' : ''}');

@@ -8,9 +8,11 @@ import 'package:live_iptv/live_iptv.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/features/iptv/iptv_data.dart';
 import 'package:pure_live/features/iptv/iptv_import.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/share_channel.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/rooms/room_identity.dart';
 import 'package:pure_live/shared/rooms/room_prompt.dart';
 import 'package:pure_live/shared/rooms/share_code.dart';
 
@@ -58,6 +60,7 @@ final class ShareIntake {
     required this.openRoom,
     required this.openRoute,
     required this.notify,
+    this.resolve,
     Future<RoomPromptChoice> Function(BuildContext context, LiveRoom room)? prompt,
     this.release = releaseSharedFile,
   }) : prompt = prompt ?? ((context, room) => showRoomPrompt(context, room: room, shared: true));
@@ -93,6 +96,9 @@ final class ShareIntake {
   /// Shows a message.
   final void Function(String message) notify;
 
+  /// Resolves local privacy metadata before a room is offered or opened.
+  final RoomPrivacyResolver? resolve;
+
   /// Asks about a shared code's room.
   final Future<RoomPromptChoice> Function(BuildContext context, LiveRoom room) prompt;
 
@@ -126,7 +132,9 @@ final class ShareIntake {
         } else {
           final room = _roomOf(shortcut!);
           if (room == null) return ShareOutcome.unsupported;
-          unawaited(openRoom(room).catchError((Object _) {}));
+          final resolved = await _resolveRoom(room);
+          if (resolved == null) return ShareOutcome.unsupported;
+          unawaited(openRoom(resolved).catchError((Object _) {}));
         }
         return ShareOutcome.opened;
       }
@@ -134,10 +142,12 @@ final class ShareIntake {
       final text = payload.text?.trim() ?? '';
       final code = text.isEmpty ? null : decodeRoomShareCode(text);
       if (code != null) {
+        final resolved = await _resolveRoom(code);
+        if (resolved == null) return ShareOutcome.unsupported;
         final context = await navigator();
-        if (context == null || !context.mounted) return ShareOutcome.notFound;
-        if (await prompt(context, code) == RoomPromptChoice.enter) {
-          unawaited(openRoom(code).catchError((Object _) {}));
+        if (context == null || !context.mounted || !isRoomVisible(resolved)) return ShareOutcome.notFound;
+        if (await prompt(context, resolved) == RoomPromptChoice.enter && isRoomVisible(resolved)) {
+          unawaited(openRoom(resolved).catchError((Object _) {}));
         }
         return ShareOutcome.opened;
       }
@@ -182,7 +192,22 @@ final class ShareIntake {
     final platform = fields['platform']?.trim() ?? '';
     final roomId = fields['roomId']?.trim() ?? '';
     if (platform.isEmpty || roomId.isEmpty) return null;
-    return LiveRoom(platform: platform, roomId: roomId, title: fields['title'] ?? '', nick: fields['nick'] ?? '');
+    final privacy = (fields['isPrivate'] ?? fields['private'])?.trim().toLowerCase();
+    return LiveRoom(
+      platform: platform,
+      roomId: roomId,
+      title: fields['title'] ?? '',
+      nick: fields['nick'] ?? '',
+      isPrivate: privacy == '1' || privacy == 'true' || privacy == 'yes',
+    );
+  }
+
+  Future<LiveRoom?> _resolveRoom(LiveRoom room) async {
+    LiveRoom? resolved = room;
+    if (resolve case final resolve?) {
+      resolved = await resolve(room);
+    }
+    return resolved != null && resolved.hasSameIdentity(room) && isRoomVisible(resolved) ? resolved : null;
   }
 
   /// 3.x `SharedLiveLinkOpener.open`, with "正在打开分享的直播间…" first.
@@ -200,8 +225,10 @@ final class ShareIntake {
       notify(i18n(SiteIds.isRetiredLink(text) ? 'platform_retired' : 'toolbox_parse_failed'));
       return ShareOutcome.notFound;
     }
+    final resolved = await _resolveRoom(LiveRoom(platform: found.platform, roomId: found.roomId));
+    if (resolved == null) return ShareOutcome.notFound;
     // The room route ends when the room closes; the queue does not wait.
-    unawaited(openRoom(LiveRoom(platform: found.platform, roomId: found.roomId)).catchError((Object _) {}));
+    unawaited(openRoom(resolved).catchError((Object _) {}));
     return ShareOutcome.opened;
   }
 

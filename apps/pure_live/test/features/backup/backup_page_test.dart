@@ -92,27 +92,54 @@ void main() {
       expect((await store.history.all()).single.roomId, '9');
     });
 
-    test('full backups carry the search words both ways (M13.4 question)', () async {
+    test('full backups carry only public search words both ways (M13.4 question)', () async {
       final store = services.store;
       final service = BackupService(store);
-      await store.meta.set(SearchHistory.key, jsonEncode(['lol', 'LOL', ' music ']));
+      await store.meta.set(
+        SearchHistory.key,
+        jsonEncode([
+          {'word': 'lol', 'isPrivate': false},
+          {'word': 'LOL', 'isPrivate': false},
+          {'word': ' music ', 'isPrivate': false},
+          {'word': 'secret', 'isPrivate': true},
+          'legacy-secret',
+        ]),
+      );
       final file = await exportBackup(service, store, BackupScope.all);
       expect(file[searchSection], {
-        'history': ['lol', 'music'],
+        'history': [
+          {'word': 'lol', 'isPrivate': false},
+          {'word': 'music', 'isPrivate': false},
+        ],
       });
+      expect(jsonEncode(file[searchSection]), isNot(contains('secret')));
       expect(file['backupVersion'], 4);
       expect(file['sensitiveDataIncluded'], isFalse);
 
-      await store.meta.set(SearchHistory.key, jsonEncode(['other']));
+      await store.meta.set(
+        SearchHistory.key,
+        jsonEncode([
+          {'word': 'other', 'isPrivate': false},
+          {'word': 'local-secret', 'isPrivate': true},
+        ]),
+      );
       final preview = await previewRestore(store, file, BackupScope.all);
       final search = preview.parts.firstWhere((part) => part.kind == RestorePartKind.search);
-      expect((search.added, search.removed), (2, 1));
+      expect((search.current, search.incoming, search.added, search.removed), (1, 2, 2, 1));
       await restoreBackup(service, store, file, BackupScope.all);
-      expect(jsonDecode((await store.meta.get(SearchHistory.key))!), ['lol', 'music']);
+      expect(jsonDecode((await store.meta.get(SearchHistory.key))!), [
+        {'word': 'local-secret', 'isPrivate': true},
+        {'word': 'lol', 'isPrivate': false},
+        {'word': 'music', 'isPrivate': false},
+      ]);
 
       // A 3.x backup has no search words: they stay.
       await restoreBackup(service, store, _legacyBackup([_room('1')]), BackupScope.all);
-      expect(jsonDecode((await store.meta.get(SearchHistory.key))!), ['lol', 'music']);
+      expect(jsonDecode((await store.meta.get(SearchHistory.key))!), [
+        {'word': 'local-secret', 'isPrivate': true},
+        {'word': 'lol', 'isPrivate': false},
+        {'word': 'music', 'isPrivate': false},
+      ]);
     });
 
     test('file names, the TV document and TV addresses', () async {

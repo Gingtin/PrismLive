@@ -11,6 +11,8 @@ import 'package:pure_live/features/live_play/layout/room_panel.dart';
 import 'package:pure_live/features/live_play/logic/room_controller.dart';
 import 'package:pure_live/features/live_play/logic/room_switch.dart';
 import 'package:pure_live/features/live_play/switch_room/room_switch_tiles.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/shared/rooms/room_cards.dart';
@@ -132,6 +134,7 @@ class _RoomSwitchPanelState extends ConsumerState<RoomSwitchPanel> {
   void initState() {
     super.initState();
     _picked = widget.group?.value;
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     _listen();
     // "2 分钟前" moves on while the panel is open.
     _clock = Timer.periodic(const Duration(minutes: 1), (_) {
@@ -148,11 +151,21 @@ class _RoomSwitchPanelState extends ConsumerState<RoomSwitchPanel> {
     }
 
     _followsSub = store.follows.watchAll().listen((rooms) {
-      if (mounted) setState(() => _follows = rooms);
+      if (mounted) setState(() => _follows = visibleRooms(rooms));
     }, onError: (Object error, StackTrace _) => failed(error));
     _historySub = store.history.watchAll().listen((rooms) {
-      if (mounted) setState(() => _history = rooms);
+      if (mounted) setState(() => _history = visibleRooms(rooms));
     }, onError: (Object error, StackTrace _) => failed(error));
+  }
+
+  void _privateModeChanged() {
+    if (!mounted) return;
+    setState(() {
+      _follows = null;
+      _history = null;
+      _picked = null;
+    });
+    _listen();
   }
 
   void _retry() {
@@ -169,6 +182,7 @@ class _RoomSwitchPanelState extends ConsumerState<RoomSwitchPanel> {
     _clock?.cancel();
     unawaited(_followsSub?.cancel());
     unawaited(_historySub?.cancel());
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     _query.dispose();
     super.dispose();
   }

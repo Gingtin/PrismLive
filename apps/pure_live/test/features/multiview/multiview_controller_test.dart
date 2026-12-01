@@ -8,12 +8,31 @@ import 'package:live_media/live_media.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
 import 'package:pure_live/features/multiview/logic/multiview_controller.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 
 import '../../support.dart';
 import '../live_play/live_play_support.dart';
 import 'multiview_support.dart';
 
 Future<void> _settle() => Future<void>.delayed(const Duration(milliseconds: 20));
+
+LiveRoom _privateRoom(String id) => LiveRoom(
+  platform: SiteIds.bilibili,
+  roomId: id,
+  nick: '秘密主播$id',
+  title: '私密标题$id',
+  liveStatus: LiveStatus.live,
+  danmakuData: 'args-$id',
+  isPrivate: true,
+);
+
+final class _PrivateRoomsSite extends RoomsSite {
+  @override
+  Future<LiveRoom> getRoomDetail({required String roomId}) async {
+    if (roomId == 'private') return _privateRoom(roomId);
+    return await super.getRoomDetail(roomId: roomId);
+  }
+}
 
 void main() {
   setUpAll(loadStrings);
@@ -458,6 +477,92 @@ void main() {
     second.dispose();
     await store.close();
   });
+  test('locking private mode hides saved room metadata while keeping public slots', () async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    final store = await memoryStore();
+    await store.meta.set(
+      MultiviewController.sessionKey,
+      jsonEncode({
+        'layout': 'dual',
+        'rooms': [pickRoom('public').toJson(), _privateRoom('private').toJson()],
+      }),
+    );
+    final controller = multiviewController(store, RoomsSite());
+    await controller.start();
+    expect(controller.savedRoomCount, 2);
+
+    PrivateModeManager.instance.lock();
+    await _settle();
+    expect(controller.savedRoomCount, 1);
+    expect(controller.savedRooms.map((room) => room?.roomId), ['public', null]);
+    final raw = (await store.meta.get(MultiviewController.sessionKey))!;
+    expect(raw, contains('秘密主播'));
+    final saved = jsonDecode(raw) as Map<String, Object?>;
+    expect((saved['rooms']! as List).first, containsPair('roomId', 'public'));
+    expect((saved['rooms']! as List)[1], containsPair('roomId', 'private'));
+    controller.dispose();
+    await store.close();
+  });
+
+  test('starting locked hides private saved-room metadata without deleting it', () async {
+    PrivateModeManager.instance.lock();
+    final store = await memoryStore();
+    await store.meta.set(
+      MultiviewController.sessionKey,
+      jsonEncode({
+        'layout': 'dual',
+        'rooms': [pickRoom('public').toJson(), _privateRoom('private').toJson()],
+      }),
+    );
+    final controller = multiviewController(store, RoomsSite());
+    await controller.start();
+    await _settle();
+    expect(controller.savedRoomCount, 1);
+    final raw = (await store.meta.get(MultiviewController.sessionKey))!;
+    expect(raw, contains('秘密主播'));
+    expect((jsonDecode(raw) as Map<String, Object?>)['rooms'], [
+      containsPair('roomId', 'public'),
+      containsPair('roomId', 'private'),
+    ]);
+    controller.dispose();
+    await store.close();
+  });
+
+  test('locking private mode empties private cells without removing their slots or saving their metadata', () async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    final store = await memoryStore();
+    final controller = multiviewController(store, _PrivateRoomsSite());
+    await controller.start();
+    await controller.setLayout(MultiviewLayout.dual);
+    await controller.assign(0, _privateRoom('private'));
+    await controller.assign(1, pickRoom('public'));
+    await _settle();
+
+    PrivateModeManager.instance.lock();
+    await _settle();
+    expect(controller.cells, hasLength(2));
+    expect(controller.cells[0].room, isNull);
+    expect(controller.cells[0].stage, CellStage.empty);
+    expect(controller.cells[1].room?.roomId, 'public');
+    final raw = (await store.meta.get(MultiviewController.sessionKey))!;
+    expect(raw, contains('秘密主播'));
+    final saved = jsonDecode(raw) as Map<String, Object?>;
+    expect((saved['rooms']! as List)[0], containsPair('roomId', 'private'));
+    expect((saved['rooms']! as List)[1], containsPair('roomId', 'public'));
+
+    PrivateModeManager.instance.unlockForTesting();
+    await controller.assign(1, pickRoom('other'));
+    await _settle();
+    final afterUnlock = (await store.meta.get(MultiviewController.sessionKey))!;
+    final merged = jsonDecode(afterUnlock) as Map<String, Object?>;
+    expect((merged['rooms']! as List)[0], containsPair('roomId', 'private'));
+    expect((merged['rooms']! as List)[1], containsPair('roomId', 'other'));
+    controller.dispose();
+    await store.close();
+  });
+
   test('a cell out of sight decodes no video until it is back (UI_PLAN §9.3)', () async {
     final store = await memoryStore();
     final site = RoomsSite();

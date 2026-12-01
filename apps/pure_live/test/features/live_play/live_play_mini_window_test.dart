@@ -30,6 +30,7 @@ import 'package:pure_live/features/live_play/logic/room_runtime.dart';
 import 'package:pure_live/features/live_play/mini/floating_window.dart';
 import 'package:pure_live/features/live_play/mini/mini_player.dart';
 import 'package:pure_live/features/live_play/player/player_view.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/platform/overlay_window.dart';
 import 'package:pure_live/platform/system_gestures.dart';
 import 'package:pure_live/routes/app_navigator.dart';
@@ -250,6 +251,23 @@ final class _FakeHost implements MiniWindowHost {
 }
 
 void main() {
+  testWidgets('locking private mode closes a private floating room', (tester) async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    final room = liveRoom().copyWith(isPrivate: true);
+    final app = await _app(tester, site: FakeSite(room));
+    await _openRoom(tester, room);
+    await _leaveRoom(tester, app);
+    expect(_window, findsOneWidget);
+
+    PrivateModeManager.instance.lock();
+    await tester.pump();
+    await _settle(tester);
+    expect(_window, findsNothing);
+    expect(FloatingRoom.instance.runtime, isNull);
+    await _close(tester, app);
+  });
+
   testWidgets('issue 194: keep the engine-owning notification until native video retirement completes', (tester) async {
     final gate = Completer<void>();
     final engine = FakeEngine()..onDispose = () => gate.future;

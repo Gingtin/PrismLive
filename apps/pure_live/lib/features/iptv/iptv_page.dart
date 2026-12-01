@@ -15,7 +15,7 @@ import 'package:pure_live/features/iptv/iptv_data.dart';
 import 'package:pure_live/features/iptv/iptv_import.dart';
 import 'package:pure_live/features/iptv/iptv_settings.dart';
 import 'package:pure_live/features/iptv/iptv_speed_test_dialog.dart';
-import 'package:pure_live/features/privacy/nsfw_privacy_manager.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
@@ -63,6 +63,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     final args = widget.route.arguments;
     if (args is String && args.trim().isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -72,7 +73,17 @@ class _IptvPageState extends ConsumerState<IptvPage> {
     }
   }
 
-  Future<void> _openBatchImport({String initialText = ''}) async {
+  void _privateModeChanged() {
+    if (mounted) ref.invalidate(iptvOverviewProvider);
+  }
+
+  @override
+  void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
+    super.dispose();
+  }
+
+  Future<void> _openBatchImport({String initialText = '', bool isPrivate = false}) async {
     final importer = _importer;
     if (importer == null) return;
     final result = await showAppDialog<IptvImportResult>(
@@ -81,6 +92,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       builder: (_) => IptvBatchImportDialog(
         importer: importer,
         initialText: initialText,
+        isPrivate: isPrivate,
         onConfirmReplace: _confirmFor(IptvImportKind.playlist),
       ),
     );
@@ -247,16 +259,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
   }
 
   Future<void> _chooseAndImportPreset() async {
-    final isUnlocked = NsfwPrivacyManager.instance.isUnlocked;
-    final allPresets = [
-      for (final preset in IptvImporter.curatedPresets)
-        (name: preset.name, url: preset.url, desc: preset.desc, isNsfw: false),
-      if (isUnlocked)
-        for (final preset in IptvImporter.curatedNsfwPresets)
-          (name: preset.name, url: preset.url, desc: preset.desc, isNsfw: true),
-    ];
-
-    final chosen = await showAppDialog<({String name, String url, String desc, bool isNsfw})>(
+    final chosen = await showAppDialog<({String name, String url, String desc})>(
       context: context,
       builder: (dialogContext) {
         final scheme = Theme.of(dialogContext).colorScheme;
@@ -268,37 +271,26 @@ class _IptvPageState extends ConsumerState<IptvPage> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                for (final preset in allPresets)
+                for (final preset in IptvImporter.curatedPresets)
                   InkWell(
                     onTap: () => Navigator.pop(dialogContext, preset),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
                       child: Row(
                         children: [
-                          Icon(
-                            AppIcons.playlist,
-                            size: 22,
-                            color: preset.isNsfw ? const Color(0xFFB91C1C) : scheme.primary,
-                          ),
+                          Icon(AppIcons.playlist, size: 22, color: scheme.primary),
                           const SizedBox(width: 14),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(preset.name, style: dialogContext.textStyles.t15.emphasis),
-                                    ),
-                                    if (preset.isNsfw) ...[
-                                      const SizedBox(width: 6),
-                                      const NsfwBadge(compact: true),
-                                    ],
-                                  ],
-                                ),
+                                Text(preset.name, style: dialogContext.textStyles.t15.emphasis),
                                 const SizedBox(height: 2),
-                                Text(preset.desc, style: dialogContext.textStyles.t12.copyWith(color: scheme.onSurfaceVariant)),
+                                Text(
+                                  preset.desc,
+                                  style: dialogContext.textStyles.t12.copyWith(color: scheme.onSurfaceVariant),
+                                ),
                               ],
                             ),
                           ),
@@ -319,7 +311,6 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       () => importer.importPlaylistFromUrl(
         chosen.url,
         name: chosen.name,
-        isNsfw: chosen.isNsfw,
         confirmReplace: _confirmFor(IptvImportKind.playlist),
       ),
     );
@@ -354,33 +345,29 @@ class _IptvPageState extends ConsumerState<IptvPage> {
     if (origin == null || !mounted) return;
     final playlist = kind == IptvImportKind.playlist;
     switch (origin) {
-      case IptvImportOrigin.privacyM3u:
+      case IptvImportOrigin.privateSubscription:
         var open = true;
         Future<IptvImportResult> run(String address, String name) async {
           final result = await _guarded(
             () => importer.importPlaylistFromUrl(
               address,
               name: name,
-              isNsfw: true,
+              isPrivate: true,
               confirmReplace: _confirmFor(kind),
+              canCommit: () => PrivateModeManager.instance.isUnlocked,
             ),
           );
-          if (!open) await _announce(kind, result);
+          if (!open && PrivateModeManager.instance.isUnlocked) await _announce(kind, result);
           return result;
         }
 
         final result = await showAppDialog<IptvImportResult>(
           context: context,
           dismissible: false,
-          builder: (_) => IptvNetworkImportDialog(
-            kind: kind,
-            run: run,
-            onSwitchToBatch: (text) => unawaited(_openBatchImport(initialText: text)),
-          ),
+          builder: (_) => IptvNetworkImportDialog(kind: kind, run: run, isPrivate: true),
         );
         open = false;
-        if (result != null) await _announce(kind, result);
-      case IptvImportOrigin.defaultGuide:
+        if (result != null && PrivateModeManager.instance.isUnlocked) await _announce(kind, result);
         await _loadDefaultGuide();
       case IptvImportOrigin.presets:
         await _chooseAndImportPreset();
@@ -395,6 +382,8 @@ class _IptvPageState extends ConsumerState<IptvPage> {
               : importer.importGuideFile(file, confirmReplace: _confirmFor(kind)),
         );
         await _announce(kind, result);
+      case IptvImportOrigin.defaultGuide:
+        await _loadDefaultGuide();
       case IptvImportOrigin.network:
       case IptvImportOrigin.text:
         // The dialog shows failures itself; once it is closed (the import
@@ -894,13 +883,13 @@ class _IptvPageState extends ConsumerState<IptvPage> {
           ],
         ),
       for (final info in overview.playlists)
-        if (NsfwPrivacyManager.instance.isUnlocked || !info.playlist.isNsfw)
+        if (PrivateModeManager.instance.isUnlocked || !info.playlist.isPrivate)
           _playlistCard(
-          info.playlist,
-          info.channels,
-          now,
-          inPopular: popularOptions.length > 1 && info.playlist.id == shown,
-        ),
+            info.playlist,
+            info.channels,
+            now,
+            inPopular: popularOptions.length > 1 && info.playlist.id == shown,
+          ),
     ];
   }
 
@@ -912,7 +901,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       isGuide: false,
       name: name,
       address: playlist.source,
-      badge: playlist.isNsfw ? '18🈲' : playlistBadge(playlist),
+      badge: playlist.isPrivate ? i18n('private_content_badge') : playlistBadge(playlist),
       isRemote: playlist.isRemote,
       details: sourceDetails(channels: channels, updated: playlist.lastRefresh, remote: playlist.isRemote, now: now),
       autoUpdate: playlist.autoUpdate,
@@ -930,12 +919,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
   Future<void> _speedTest(IptvPlaylist playlist) async {
     final importer = _importer;
     if (importer == null) return;
-    await showIptvSpeedTestDialog(
-      context,
-      playlist: playlist,
-      library: importer.library,
-      http: importer.http,
-    );
+    await showIptvSpeedTestDialog(context, playlist: playlist, library: importer.library, http: importer.http);
   }
 
   List<Widget> _guideSection(IptvOverview overview) {

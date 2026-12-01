@@ -12,11 +12,14 @@ import 'package:live_ui/live_ui.dart' show AppToast, showAppConfirmDialog;
 import 'package:pure_live/app/intake/clipboard_rooms.dart';
 import 'package:pure_live/app/intake/share_intake.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/share_channel.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_observer.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/rooms/room_identity.dart';
 import 'package:pure_live/shared/rooms/room_prompt.dart';
 
 /// What comes into the app from the system, in the main window (M12.5 →
@@ -29,14 +32,20 @@ import 'package:pure_live/shared/rooms/room_prompt.dart';
 abstract final class SystemIntake {
   static ClipboardRoomWatcher? _clipboard;
   static final List<StreamSubscription<Object?>> _subscriptions = [];
+  static RoomPrivacyResolver? _identityResolver;
 
   /// Starts it all over [services] (`main`, after the app runs).
   static void start(AppServices services, {ShareChannel? channel}) {
+    final store = services.store;
+    Future<LiveRoom?> resolve(LiveRoom room) =>
+        resolveRoomIdentity(room, store: store, iptv: services.iptvImporter?.library);
+    _identityResolver = resolve;
+    AppNavigator.roomResolver = resolve;
     if (!services.launch.isPrimary || _clipboard != null) return;
     final native = channel ?? ShareChannel();
-    final store = services.store;
     _clipboard = ClipboardRoomWatcher(
       settings: store.settings,
+      resolve: resolve,
       prompt: (room) async {
         final context = await appNavigatorReady();
         if (context == null || !context.mounted) return RoomPromptChoice.dismiss;
@@ -48,9 +57,7 @@ abstract final class SystemIntake {
         if (context == null || !context.mounted) return false;
         final count = sources.length;
         final sample = sources.take(2).map((s) => s.name).join('、');
-        final message = count == 1
-            ? '剪贴板中检测到直播源【$sample】，是否立即导入？'
-            : '剪贴板中检测到 $count 个直播源（如：$sample 等），是否立即批量导入？';
+        final message = count == 1 ? '剪贴板中检测到直播源【$sample】，是否立即导入？' : '剪贴板中检测到 $count 个直播源（如：$sample 等），是否立即批量导入？';
         return await showAppConfirmDialog(
           context: context,
           title: '识别到直播源',
@@ -69,6 +76,7 @@ abstract final class SystemIntake {
     final shares = ShareIntake(
       links: LinkParser(services.sites, services.http),
       importer: services.iptvImporter,
+      resolve: resolve,
       navigator: appNavigatorReady,
       openRoom: (room) => AppNavigator.toLiveRoomDetail(liveRoom: room),
       openRoute: openOutsidePage,
@@ -85,6 +93,10 @@ abstract final class SystemIntake {
   static void stop() {
     _clipboard?.dispose();
     _clipboard = null;
+    if (identical(AppNavigator.roomResolver, _identityResolver)) {
+      AppNavigator.roomResolver = null;
+    }
+    _identityResolver = null;
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
@@ -102,14 +114,32 @@ Future<void> openOutsidePage(String route, Object? arguments) => liveRouteObserv
 
 /// The two newest rooms of [history] for the launcher's shortcuts (U.14
 /// c15), sent again only when they change.
-Stream<List<RecentRoomShortcut>> recentRoomShortcuts(Stream<List<LiveRoom>> history) => history
-    .map(
-      (rooms) => [
-        for (final room in rooms.take(2))
-          (platform: room.platform, roomId: room.roomId, title: room.title, nick: room.nick),
-      ],
-    )
-    .distinct(listEquals);
+Stream<List<RecentRoomShortcut>> recentRoomShortcuts(Stream<List<LiveRoom>> history) =>
+    Stream<List<RecentRoomShortcut>>.multi((controller) {
+      List<LiveRoom>? latest;
+      void emit() {
+        final rooms = latest;
+        if (rooms == null) return;
+        controller.add([
+          for (final room in visibleRooms(rooms).take(2))
+            (platform: room.platform, roomId: room.roomId, title: room.title, nick: room.nick),
+        ]);
+      }
+
+      final subscription = history.listen(
+        (rooms) {
+          latest = rooms;
+          emit();
+        },
+        onDone: controller.close,
+        onError: controller.addError,
+      );
+      PrivateModeManager.instance.addListener(emit);
+      controller.onCancel = () async {
+        PrivateModeManager.instance.removeListener(emit);
+        await subscription.cancel();
+      };
+    }).distinct(listEquals<RecentRoomShortcut>);
 
 const MethodChannel _appChannel = MethodChannel('pure_live/app');
 

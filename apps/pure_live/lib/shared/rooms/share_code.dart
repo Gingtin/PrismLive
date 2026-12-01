@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:live_core/live_core.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 
 /// The system share sheet (3.x `share_plus` on phones), or null where the
 /// app has none yet: then a share copies the text (M12.3 adds the plugin
@@ -25,8 +26,9 @@ Rect? shareOrigin(BuildContext context) {
 
 /// 3.x's room share code (`ShareCommandCodec.encodeShort`): a MessagePack map
 /// `{m: pure_live, p, r, ti, n, l, c, a}` in URL-safe Base64 without
-/// padding, which 3.x and the link page read back. Empty when the room has
-/// no platform or room id (3.x `share_failed`).
+/// padding, which 3.x and the link page read back. Private rooms add `pr: 1`
+/// so this app's receiving guards keep the classification. Empty when the
+/// room has no platform or room id (3.x `share_failed`).
 String encodeRoomShareCode(LiveRoom room) {
   if (room.platform.trim().isEmpty || room.roomId.trim().isEmpty) return '';
   final fields = <String, String>{
@@ -38,6 +40,7 @@ String encodeRoomShareCode(LiveRoom room) {
     'l': room.link ?? '',
     'c': room.cover,
     'a': room.avatar,
+    if (isPrivateRoom(room)) 'pr': '1',
   };
   final bytes = BytesBuilder(copy: false)..addByte(0x80 | fields.length);
   void string(String text) {
@@ -104,6 +107,7 @@ LiveRoom? _decodeShareCode(String code) {
     final roomId = field('r');
     if (platform.isEmpty || roomId.isEmpty || _unusableRoomIds.contains(roomId.toLowerCase())) return null;
     final link = field('l');
+    final privacy = field('pr');
     return LiveRoom(
       platform: platform,
       roomId: roomId,
@@ -112,6 +116,7 @@ LiveRoom? _decodeShareCode(String code) {
       link: link.isEmpty ? null : link,
       cover: field('c'),
       avatar: field('a'),
+      isPrivate: privacy == '1' || privacy == 'true',
     );
   } on FormatException {
     return null;

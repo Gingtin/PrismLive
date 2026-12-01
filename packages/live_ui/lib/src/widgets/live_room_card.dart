@@ -10,7 +10,7 @@ import 'package:live_ui/src/theme/text_styles.dart';
 import 'package:live_ui/src/theme/tv_colors.dart';
 import 'package:live_ui/src/widgets/avatar.dart';
 import 'package:live_ui/src/widgets/network_image.dart';
-import 'package:live_ui/src/widgets/nsfw_badge.dart';
+import 'package:live_ui/src/widgets/private_badge.dart';
 import 'package:live_ui/src/widgets/proxy_badge.dart';
 import 'package:live_ui/src/widgets/realtime_cover_cache.dart';
 import 'package:live_ui/src/widgets/room_card.dart';
@@ -242,10 +242,7 @@ final class _Parts {
   String get platformText => data.platformName ?? data.platformId.toUpperCase();
   String get pendingText => card.statusPendingLabel ?? words.verifying;
   bool get showAudience =>
-      appearance.showAudience &&
-      data.isLive &&
-      data.platformId != 'iptv' &&
-      (data.audience?.value.isNotEmpty ?? false);
+      appearance.showAudience && data.isLive && data.platformId != 'iptv' && (data.audience?.value.isNotEmpty ?? false);
   bool get showReplay => appearance.showReplayBadge && data.isReplay;
   String? get restriction => (data.restrictionLabel?.isEmpty ?? true) ? null : data.restrictionLabel;
 
@@ -296,10 +293,7 @@ final class _Parts {
             },
           );
     if (data.identityKey != null && data.identityKey!.isNotEmpty) {
-      return RealtimeCoverView(
-        identityKey: data.identityKey,
-        fallback: fallback,
-      );
+      return RealtimeCoverView(identityKey: data.identityKey, fallback: fallback);
     }
     return fallback;
   }
@@ -450,8 +444,7 @@ final class _Parts {
                       if (card.followed) followedMark(),
                       if (data.proxyMode != null && data.proxyMode != ProxyBadgeMode.direct)
                         ProxyBadge(mode: data.proxyMode!, compact: true),
-                      if (data.isNsfw)
-                        const NsfwBadge(compact: true),
+                      if (data.isPrivate) PrivateBadge(label: words.privateContent, compact: true),
                     ],
                   ),
                 ),
@@ -515,7 +508,7 @@ final class _Parts {
       if (canShowMetrics) ...[
         if (showPlatform) platformChip(),
         if (card.followed) followedMark(),
-        if (data.isNsfw) const NsfwBadge(compact: true),
+        if (data.isPrivate) PrivateBadge(label: words.privateContent, compact: true),
         if (restricted != null)
           CoverChip(key: const ValueKey('room-card-restriction'), icon: AppIcons.restrictedBadge, text: restricted),
         if (card.statusPending)

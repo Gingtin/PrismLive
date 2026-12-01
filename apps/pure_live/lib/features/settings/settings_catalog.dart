@@ -723,11 +723,11 @@ List<SettingsEntry> _build() {
     )
     ..group = '内容与隐私'
     ..add(
-      'enable_nsfw',
-      '启用 NSFW 扩展源（18+）',
-      (context, entry) => const NsfwToggleTile(),
-      desc: '开启成人直播与隐私 IPTV 分流源，严格四重沙盒隔离与防窥保护',
-      keywords: ['18+', '成人', 'nsfw', '隐私', '防窥', '密码'],
+      'private_mode',
+      'private_mode_title',
+      (context, entry) => const PrivateModeTile(),
+      desc: 'private_mode_desc',
+      keywords: ['私密', '隐私', '防窥', '密码', 'private', 'privacy', 'PIN'],
     )
     // ---- refresh (U.6d d10–d12) ----
     ..section = SettingsSection.refresh

@@ -16,9 +16,12 @@ import 'package:live_ui/live_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/iptv_library.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/iptv/iptv_batch_import_dialog.dart';
 import 'package:pure_live/features/iptv/iptv_cards.dart';
 import 'package:pure_live/features/iptv/iptv_data.dart';
 import 'package:pure_live/features/iptv/iptv_page.dart';
+import 'package:pure_live/features/iptv/iptv_speed_test_dialog.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
@@ -175,6 +178,41 @@ Future<T> _run<T>(WidgetTester tester, Future<T> Function() action) async => (aw
 Future<void> _withSources(_Harness h) async {
   await h.importer.importPlaylistFromUrl(_playlistUrl);
   await h.importer.importGuideFromUrl('https://f/guide.xml');
+}
+
+Future<void> _prepareMixedPlaylist(_Harness h) async {
+  const playlist = IptvPlaylist(
+    id: 'mixed',
+    name: 'Mixed playlist',
+    format: IptvPlaylistFormat.m3u,
+    source: 'mixed.m3u',
+  );
+  await h.library.savePlaylist(playlist, [
+    IptvChannel(
+      id: 'public',
+      playlistId: playlist.id,
+      entry: IptvEntry(name: 'Public channel', streamUrl: 'https://f/public.m3u8'),
+    ),
+    IptvChannel(
+      id: 'private',
+      playlistId: playlist.id,
+      entry: IptvEntry(name: 'Private channel', streamUrl: 'https://f/private.m3u8', isPrivate: true),
+    ),
+  ], expected: null);
+  h.http.bodies.addAll({'https://f/public.m3u8': 'ok', 'https://f/private.m3u8': 'ok'});
+}
+
+Future<void> _openSpeedTest(WidgetTester tester, _Harness h) async {
+  final playlist = (await _run(tester, h.library.playlists)).single;
+  unawaited(
+    showIptvSpeedTestDialog(
+      tester.element(find.byType(IptvPage)),
+      playlist: playlist,
+      library: h.library,
+      http: h.http,
+    ),
+  );
+  await _settle(tester);
 }
 
 const Map<String, String> _bodies = {_playlistUrl: _playlist, 'https://f/guide.xml': _guide};
@@ -457,7 +495,7 @@ void main() {
       find.descendant(of: find.byKey(const ValueKey('iptv-stat-channels')), matching: find.text('2')),
       findsOneWidget,
     );
-    expect(find.text(withoutOrphan('M3U / TXT 文件、订阅地址，或粘贴文本')), findsOneWidget);
+    expect(find.text(withoutOrphan('M3U / TXT / JSON 文件、订阅地址，或粘贴文本')), findsOneWidget);
     expect(find.text(withoutOrphan('XML / GZ / JSON 文件或订阅地址')), findsOneWidget);
     // v3's icons.
     expect(
@@ -644,7 +682,7 @@ void main() {
   testWidgets('import dialogs keep 3.x order and add pasted text and the default guide', (tester) async {
     await _pump(tester);
     await _tap(tester, find.byKey(const ValueKey('iptv-import-playlist')));
-    expect(find.text('导入播放列表 (M3U / TXT)'), findsOneWidget);
+    expect(find.text('导入播放列表 (M3U / TXT / JSON)'), findsOneWidget);
     final playlistOrigins = [
       find.byKey(const ValueKey('iptv-origin-file')),
       find.byKey(const ValueKey('iptv-origin-network')),
@@ -653,9 +691,9 @@ void main() {
     for (var i = 1; i < playlistOrigins.length; i++) {
       expect(_top(tester, playlistOrigins[i]), greaterThan(_top(tester, playlistOrigins[i - 1])));
     }
-    expect(find.text('选择 M3U / M3U8 / TXT 文件'), findsOneWidget);
+    expect(find.text('选择 M3U / M3U8 / TXT / JSON 文件'), findsOneWidget);
     expect(find.text('填订阅地址，以后可以同步'), findsOneWidget);
-    expect(find.text('粘贴 M3U 或 TXT 列表的内容'), findsOneWidget);
+    expect(find.text('粘贴 M3U、TXT 或 JSON 列表的内容'), findsOneWidget);
     // No buttons: a choice or a tap outside (3.x).
     expect(find.text('取消'), findsNothing);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -667,6 +705,91 @@ void main() {
     expect(find.text('选择 XML / GZ / JSON 文件'), findsOneWidget);
     expect(find.byKey(const ValueKey('iptv-origin-defaultGuide')), findsOneWidget);
     expect(find.byKey(const ValueKey('iptv-origin-text')), findsNothing);
+  });
+
+  testWidgets('locking private mode closes the private network import without writing', (tester) async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    final h = await _pump(tester);
+
+    await _tap(tester, find.byKey(const ValueKey('iptv-import-playlist')));
+    await _tap(tester, find.byKey(const ValueKey('iptv-origin-privateSubscription')));
+    expect(find.byKey(const ValueKey('iptv-import-url')), findsOneWidget);
+    await tester.enterText(find.byKey(const ValueKey('iptv-import-url')), 'https://f/private.m3u');
+    await tester.enterText(find.byKey(const ValueKey('iptv-import-name')), 'Private');
+
+    PrivateModeManager.instance.lock();
+    await _settle(tester);
+    expect(find.byKey(const ValueKey('iptv-import-url')), findsNothing);
+    expect(await _run(tester, h.library.playlists), isEmpty);
+    expect(h.toasts, isEmpty);
+  });
+
+  testWidgets('locking private mode clears and closes a private batch import', (tester) async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    final h = await _pump(tester);
+
+    unawaited(
+      showAppDialog<void>(
+        context: tester.element(find.byType(IptvPage)),
+        dismissible: false,
+        builder: (_) => IptvBatchImportDialog(
+          importer: h.importer,
+          initialText: 'https://f/one.m3u\nhttps://f/two.m3u',
+          isPrivate: true,
+        ),
+      ),
+    );
+    await _settle(tester);
+    expect(find.byType(IptvBatchImportDialog), findsOneWidget);
+
+    PrivateModeManager.instance.lock();
+    await _settle(tester);
+    expect(find.byType(IptvBatchImportDialog), findsNothing);
+    expect(await _run(tester, h.library.playlists), isEmpty);
+  });
+
+  testWidgets('speed testing probes only visible channels and preserves hidden channels when sorting', (tester) async {
+    PrivateModeManager.instance.lock();
+    final h = await _pump(tester, prepare: _prepareMixedPlaylist);
+    await _openSpeedTest(tester, h);
+
+    expect(find.text('Private channel'), findsNothing);
+    await _tap(tester, find.byKey(const ValueKey('iptv-speed-test-start-btn')));
+    expect(h.http.requests, ['https://f/public.m3u8']);
+    expect(find.textContaining('检测 1 个频道'), findsOneWidget);
+
+    await _tap(tester, find.byKey(const ValueKey('iptv-speed-test-sort-btn')));
+    final saved = await _run(tester, () => h.library.channels('mixed'));
+    expect(saved.map((channel) => channel.id), ['public', 'private']);
+  });
+
+  testWidgets('speed testing cancels and refreshes its visible channel set when private mode changes', (tester) async {
+    PrivateModeManager.instance.lock();
+    addTearDown(PrivateModeManager.instance.lock);
+    final h = await _pump(tester, prepare: _prepareMixedPlaylist);
+    await _openSpeedTest(tester, h);
+    expect(find.text('Private channel'), findsNothing);
+
+    PrivateModeManager.instance.unlockForTesting();
+    h.http
+      ..gate = Completer<void>()
+      ..requested = Completer<void>();
+    await _tap(tester, find.byKey(const ValueKey('iptv-speed-test-start-btn')));
+    expect(h.http.requests, contains('https://f/private.m3u8'));
+    expect(find.byKey(const ValueKey('iptv-speed-test-cancel-btn')), findsOneWidget);
+
+    PrivateModeManager.instance.lock();
+    await _settle(tester);
+    expect(find.byType(IptvSpeedTestDialog), findsOneWidget);
+    expect(find.byKey(const ValueKey('iptv-speed-test-start-btn')), findsOneWidget);
+    expect(find.text('Private channel'), findsNothing);
+
+    h.http.gate!.complete();
+    await _settle(tester);
+    expect(find.byKey(const ValueKey('iptv-speed-test-start-btn')), findsOneWidget);
+    expect(find.text('Private channel'), findsNothing);
   });
 
   testWidgets('imports a network playlist, asks before replacing it and explains failures', (tester) async {
@@ -685,7 +808,7 @@ void main() {
     expect(find.text('名称（可选）'), findsOneWidget);
     expect(find.text('留空时用地址里的文件名；已有同名的列表会先问你是否替换'), findsOneWidget);
     // The name defaults to the file name of the address.
-    expect(find.text('tv'), findsOneWidget);
+    expect(tester.widget<TextField>(find.byKey(const ValueKey('iptv-import-name'))).controller!.text, 'tv');
     await _tap(tester, find.byKey(const ValueKey('iptv-import-submit')));
     expect(find.byKey(const ValueKey('iptv-import-url')), findsNothing);
     expect(h.toasts.last, '已导入播放列表“tv”');

@@ -224,6 +224,7 @@ final class AppStrings {
     copy: tr('copy'),
     copied: tr('copied_to_clipboard'),
     followed: tr('followed'),
+    privateContent: tr('private_content_badge'),
   );
 }
 

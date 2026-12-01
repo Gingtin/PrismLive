@@ -7,6 +7,7 @@ import 'package:live_iptv/live_iptv.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 
 /// Import mode for batch extracted sources.
@@ -21,18 +22,16 @@ enum IptvBatchMode {
 /// Dialog for smart extraction and batch importing of IPTV sources.
 class IptvBatchImportDialog extends ConsumerStatefulWidget {
   /// Creates the batch import dialog.
-  const new({
-    required this.importer,
-    this.initialText = '',
-    this.onConfirmReplace,
-    super.key,
-  });
+  const new({required this.importer, this.initialText = '', this.isPrivate = false, this.onConfirmReplace, super.key});
 
   /// The IPTV importer.
   final IptvImporter importer;
 
   /// Optional pre-filled text.
   final String initialText;
+
+  /// Whether imported playlists stay in private mode.
+  final bool isPrivate;
 
   /// Optional replacement confirmation callback.
   final IptvReplaceConfirm? onConfirmReplace;
@@ -54,6 +53,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     _textController = TextEditingController(text: widget.initialText);
     _mergedNameController = TextEditingController(text: i18n('iptv_batch_merged_name_default'));
     _textController.addListener(_onTextChanged);
@@ -64,8 +64,20 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
     }
   }
 
+  void _privateModeChanged() {
+    if (!widget.isPrivate || PrivateModeManager.instance.isUnlocked || !mounted) return;
+    _textController.clear();
+    _mergedNameController.clear();
+    _sources = const [];
+    _selectedUrls.clear();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.pop(context);
+    });
+  }
+
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     _textController.dispose();
     _mergedNameController.dispose();
     super.dispose();
@@ -109,6 +121,10 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
   }
 
   Future<void> _startImport() async {
+    if (widget.isPrivate && !PrivateModeManager.instance.isUnlocked) {
+      Navigator.pop(context);
+      return;
+    }
     final selected = _sources.where((s) => _selectedUrls.contains(s.url)).toList();
     if (selected.isEmpty || _running) return;
 
@@ -122,22 +138,31 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
       if (_mode == IptvBatchMode.separate) {
         final result = await widget.importer.importBatchSources(
           sources: selected,
+          isPrivate: widget.isPrivate,
           confirmReplace: widget.onConfirmReplace,
+          canCommit: () => !widget.isPrivate || PrivateModeManager.instance.isUnlocked,
           onProgress: (current, total, name) {
-            if (!mounted) return;
+            if (!mounted || (widget.isPrivate && !PrivateModeManager.instance.isUnlocked)) return;
             setState(() {
               _progressValue = current / total;
-              _progressMessage = i18n('iptv_batch_progress', args: {
-                'current': '$current',
-                'total': '$total',
-                'name': name,
-              });
+              _progressMessage = i18n(
+                'iptv_batch_progress',
+                args: {'current': '$current', 'total': '$total', 'name': name},
+              );
             });
           },
         );
+        if (!mounted || (widget.isPrivate && !PrivateModeManager.instance.isUnlocked)) return;
         if (result.succeeded > 0) {
           final playlists = await widget.importer.library.playlists();
-          final first = playlists.where((p) => !p.isHot && selected.any((s) => s.name.toLowerCase() == p.name.toLowerCase())).firstOrNull;
+          final first = playlists
+              .where(
+                (p) =>
+                    !p.isHot &&
+                    p.isPrivate == widget.isPrivate &&
+                    selected.any((s) => s.name.toLowerCase() == p.name.toLowerCase()),
+              )
+              .firstOrNull;
           if (first != null) {
             await ref.read(storeProvider).settings.set(Settings.iptvPopularPlaylist, first.id);
           }
@@ -150,10 +175,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
             issues: [
               PlaylistIssue(
                 0,
-                i18n('iptv_batch_success', args: {
-                  'success': '${result.succeeded}',
-                  'failed': '${result.failed}',
-                }),
+                i18n('iptv_batch_success', args: {'success': '${result.succeeded}', 'failed': '${result.failed}'}),
               ),
             ],
           ),
@@ -166,18 +188,18 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
         final result = await widget.importer.importAggregatedSources(
           sources: selected,
           name: mergedName,
+          isPrivate: widget.isPrivate,
           confirmReplace: widget.onConfirmReplace,
+          canCommit: () => !widget.isPrivate || PrivateModeManager.instance.isUnlocked,
           onProgress: (current, total, name) {
-            if (!mounted) return;
+            if (!mounted || (widget.isPrivate && !PrivateModeManager.instance.isUnlocked)) return;
             setState(() {
               _progressValue = current / total;
-              _progressMessage = i18n('iptv_batch_merging', args: {
-                'current': '$current',
-                'total': '$total',
-              });
+              _progressMessage = i18n('iptv_batch_merging', args: {'current': '$current', 'total': '$total'});
             });
           },
         );
+        if (!mounted || (widget.isPrivate && !PrivateModeManager.instance.isUnlocked)) return;
         if (result.isImported && result.id != null) {
           await ref.read(storeProvider).settings.set(Settings.iptvPopularPlaylist, result.id!);
         }
@@ -185,7 +207,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
         Navigator.pop(context, result);
       }
     } on Object catch (error) {
-      if (!mounted) return;
+      if (!mounted || (widget.isPrivate && !PrivateModeManager.instance.isUnlocked)) return;
       setState(() {
         _running = false;
         _progressMessage = 'Error: $error';
@@ -195,6 +217,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.isPrivate && !PrivateModeManager.instance.isUnlocked) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
     final selectedCount = _selectedUrls.length;
 
@@ -214,10 +237,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    i18n('iptv_batch_input_label'),
-                    style: context.textStyles.t14.emphasis,
-                  ),
+                  Text(i18n('iptv_batch_input_label'), style: context.textStyles.t14.emphasis),
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -265,10 +285,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
                   children: [
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: scheme.primaryContainer,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
+                      decoration: BoxDecoration(color: scheme.primaryContainer, borderRadius: BorderRadius.circular(6)),
                       child: Text(
                         i18n('iptv_batch_detected_count', args: {'count': '${_sources.length}'}),
                         style: context.textStyles.t12.emphasis.copyWith(color: scheme.onPrimaryContainer),
@@ -327,10 +344,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
                 const SizedBox(height: 14),
 
                 // Import Mode Selector
-                Text(
-                  i18n('iptv_batch_mode_label'),
-                  style: context.textStyles.t14.emphasis,
-                ),
+                Text(i18n('iptv_batch_mode_label'), style: context.textStyles.t14.emphasis),
                 const SizedBox(height: 6),
                 RadioGroup<IptvBatchMode>(
                   groupValue: _mode,
@@ -377,10 +391,7 @@ class _IptvBatchImportDialogState extends ConsumerState<IptvBatchImportDialog> {
                 const SizedBox(height: 16),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    value: _progressValue,
-                    minHeight: 6,
-                  ),
+                  child: LinearProgressIndicator(value: _progressValue, minHeight: 6),
                 ),
                 if (_progressMessage != null) ...[
                   const SizedBox(height: 8),

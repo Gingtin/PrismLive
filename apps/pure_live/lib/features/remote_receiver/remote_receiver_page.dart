@@ -19,7 +19,8 @@ import 'package:pure_live/shared/settings/settings_text_presenter.dart';
 /// Makes the page's sync service (tests replace it).
 final Provider<RemoteSyncService Function()> remoteSyncServiceProvider = Provider<RemoteSyncService Function()>((ref) {
   final store = ref.watch(storeProvider);
-  return () => RemoteSyncService(store);
+  final backups = ref.watch(backupServiceProvider);
+  return () => RemoteSyncService(store, backupService: backups);
 });
 
 /// The width from which the page lays out two columns (U.11c S2).

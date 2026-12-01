@@ -24,7 +24,7 @@ void main() {
         'region': 'domestic',
         'categories': ['game', 'entertainment'],
         'networkMode': 'proxyRecommended',
-        'isNsfw': false,
+        'isPrivate': false,
         'aliases': ['tl', 'testlive'],
       };
 
@@ -33,7 +33,9 @@ void main() {
       expect(manifest.name, equals('Test Live Platform'));
       expect(manifest.allowedDomains, contains('api.testlive.com'));
       expect(manifest.networkMode, equals(NetworkMode.proxyRecommended));
-      expect(manifest.isNsfw, isFalse);
+      expect(manifest.isPrivate, isFalse);
+      expect(manifest.toJson()['isPrivate'], isFalse);
+      expect(manifest.toJson().containsKey('isNsfw'), isFalse);
 
       final descriptor = manifest.toSourceDescriptor();
       expect(descriptor.id, equals('testlive'));
@@ -41,31 +43,45 @@ void main() {
       expect(descriptor.networkMode, equals(NetworkMode.proxyRecommended));
     });
 
-    test('DomainWhitelistValidator strictly checks host authorization', () {
-      final allowed = ['api.huajiao.com', '*.live.qq.com', '.stripchat.com'];
+    test('PluginManifest accepts private source metadata and legacy private flags', () {
+      final canonical = PluginManifest.fromJson(const {
+        'id': 'private-source',
+        'name': 'User Source',
+        'version': '1.0.0',
+        'allowedDomains': ['private.example.com'],
+        'categories': ['private'],
+        'isPrivate': true,
+      });
+      expect(canonical.isPrivate, isTrue);
+      expect(canonical.categories, contains(SourceCategory.privateContent));
+      expect(canonical.toSourceDescriptor().isPrivate, isTrue);
+      expect(canonical.toJson()['isPrivate'], isTrue);
+      expect(canonical.toJson().containsKey('isNsfw'), isFalse);
 
-      expect(
-        DomainWhitelistValidator.isAllowed(Uri.parse('https://api.huajiao.com/v1/room'), allowed),
-        isTrue,
-      );
-      expect(
-        DomainWhitelistValidator.isAllowed(Uri.parse('https://stream.live.qq.com/live/1'), allowed),
-        isTrue,
-      );
-      expect(
-        DomainWhitelistValidator.isAllowed(Uri.parse('https://cdn.stripchat.com/hls/1.m3u8'), allowed),
-        isTrue,
-      );
+      final legacy = PluginManifest.fromJson(const {
+        'id': 'legacy-private-source',
+        'name': 'Legacy User Source',
+        'version': '1.0.0',
+        'allowedDomains': ['private.example.com'],
+        'categories': ['adult'],
+        'isNsfw': true,
+      });
+      expect(legacy.isPrivate, isTrue);
+      expect(legacy.categories, contains(SourceCategory.privateContent));
+      expect(legacy.toSourceDescriptor().isPrivate, isTrue);
+      expect(legacy.toJson().containsKey('isNsfw'), isFalse);
+    });
+
+    test('DomainWhitelistValidator strictly checks host authorization', () {
+      final allowed = ['api.huajiao.com', '*.live.qq.com', '.cdn.example.com'];
+
+      expect(DomainWhitelistValidator.isAllowed(Uri.parse('https://api.huajiao.com/v1/room'), allowed), isTrue);
+      expect(DomainWhitelistValidator.isAllowed(Uri.parse('https://stream.live.qq.com/live/1'), allowed), isTrue);
+      expect(DomainWhitelistValidator.isAllowed(Uri.parse('https://cdn.example.com/hls/1.m3u8'), allowed), isTrue);
 
       // Unauthorized domains must be rejected
-      expect(
-        DomainWhitelistValidator.isAllowed(Uri.parse('https://evil.attacker.com/steal'), allowed),
-        isFalse,
-      );
-      expect(
-        DomainWhitelistValidator.isAllowed(Uri.parse('https://notqq.com/v1'), allowed),
-        isFalse,
-      );
+      expect(DomainWhitelistValidator.isAllowed(Uri.parse('https://evil.attacker.com/steal'), allowed), isFalse);
+      expect(DomainWhitelistValidator.isAllowed(Uri.parse('https://notqq.com/v1'), allowed), isFalse);
     });
 
     test('PluginSandbox verifies valid Ed25519 signature and executes 4-method contract', () async {

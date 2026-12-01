@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -10,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
+import 'package:path/path.dart' as p;
 import 'package:pure_live/app/app.dart';
 import 'package:pure_live/app/desktop/close_dialog.dart';
 import 'package:pure_live/app/desktop/desktop_window.dart';
@@ -17,6 +19,7 @@ import 'package:pure_live/app/desktop/shared_data.dart';
 import 'package:pure_live/app/desktop/title_bar.dart';
 import 'package:pure_live/app/desktop/tray.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_observer.dart';
@@ -140,6 +143,8 @@ Future<Completer<CloseChoice?>> _pumpDialog(
 
 void main() {
   setUpAll(() async => currentStrings = await loadStrings());
+  setUp(PrivateModeManager.instance.lock);
+  tearDown(PrivateModeManager.instance.lock);
 
   group('title bar', () {
     testWidgets('1280 × 800: icon, name, then minimize, maximize and close at the right, 46 × 32 each (c1)', (
@@ -339,6 +344,31 @@ void main() {
         ),
         isNull,
       );
+    });
+
+    testWidgets('locking private mode removes a private room name from the title bar', (tester) async {
+      PrivateModeManager.instance.unlockForTesting();
+      await _pumpWindow(tester);
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator).last)
+        ..push(
+          MaterialPageRoute<void>(
+            settings: RouteSettings(
+              name: RoutePath.kLivePlay,
+              arguments: LiveRoom(platform: 'bilibili', roomId: 'private', nick: '私密主播', isPrivate: true),
+            ),
+            builder: (_) => const Scaffold(body: Text('room')),
+          ),
+        );
+      await tester.pumpAndSettle();
+      expect(find.text(' · 私密主播'), findsOneWidget);
+
+      PrivateModeManager.instance.lock();
+      await tester.pumpAndSettle();
+      expect(_key('title-bar-room'), findsNothing);
+      expect(find.text(' · 私密主播'), findsNothing);
+      expect(nativeWindowTitle('棱镜直播', roomNameOf(liveRouteObserver.topPage.value)), '棱镜直播');
+      navigator.pop();
+      await tester.pumpAndSettle();
     });
 
     testWidgets('the smallest window 360 × 400 and a 1.5× system font: one line, nothing spills', (tester) async {
@@ -736,6 +766,12 @@ void main() {
       final room = LiveRoom(platform: 'bilibili', roomId: '1', nick: '晚风');
       expect(await DesktopWindow.openNewWindow(room: room), isTrue);
       expect(rooms.single, room);
+      expect(
+        await DesktopWindow.openNewWindow(room: room.copyWith(isPrivate: true)),
+        isFalse,
+        reason: 'a locked private room must not start a child process',
+      );
+      expect(rooms, hasLength(1));
 
       final toasts = <String>[];
       final toast = AppNavigator.toast;
@@ -771,6 +807,44 @@ void main() {
   });
 
   group('shared data (c14)', () {
+    test('a local private-mode lock publishes only a runtime nonce', () async {
+      final folder = await Directory.systemTemp.createTemp('desktop_privacy_');
+      addTearDown(() => folder.delete(recursive: true));
+      final store = await LiveStore.memory(cipher: FakeCipher());
+      addTearDown(store.close);
+      PrivateModeManager.instance.unlockForTesting();
+      final watch = SharedDataWatch(store, folder)..start();
+      addTearDown(watch.dispose);
+
+      PrivateModeManager.instance.lock();
+      final signal = File(p.join(folder.path, SharedDataWatch.privateModeLockFileName));
+      for (var i = 0; i < 50 && !signal.existsSync(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(signal.existsSync(), isTrue);
+      final nonce = signal.readAsStringSync();
+      expect(nonce, isNotEmpty);
+      expect(base64Url.decode(nonce), hasLength(32));
+    });
+
+    test('an external private-mode lock signal locks this window by watching alone', () async {
+      final folder = await Directory.systemTemp.createTemp('desktop_privacy_');
+      addTearDown(() => folder.delete(recursive: true));
+      final store = await LiveStore.memory(cipher: FakeCipher());
+      addTearDown(store.close);
+      PrivateModeManager.instance.unlockForTesting();
+      final watch = SharedDataWatch(store, folder)..start();
+      addTearDown(watch.dispose);
+      final signal = File(p.join(folder.path, SharedDataWatch.privateModeLockFileName));
+      await signal.writeAsString('external-lock-nonce', flush: true);
+
+      for (var i = 0; i < 50 && PrivateModeManager.instance.isUnlocked; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(PrivateModeManager.instance.isUnlocked, isFalse);
+      expect(signal.readAsStringSync(), 'external-lock-nonce');
+    });
+
     test('a write of another window reaches this one without polling', () async {
       final folder = await Directory.systemTemp.createTemp('desktop_shared_');
       addTearDown(() => folder.delete(recursive: true));

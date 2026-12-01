@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:live_core/live_core.dart';
 import 'package:live_iptv/src/guide/guide_parser.dart';
 import 'package:live_iptv/src/guide/matcher.dart';
 import 'package:live_iptv/src/library.dart';
@@ -144,11 +143,7 @@ final class IptvImporter {
       url: 'https://raw.githubusercontent.com/Romaxa55/world_ip_tv/master/channels.m3u',
       desc: '多国国际频道聚合，适合国际新闻与外语电台爱好者',
     ),
-    (
-      name: '热门赛事与游戏专线',
-      url: 'https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u',
-      desc: '电竞赛事轮播与体育专线聚合',
-    ),
+    (name: '热门赛事与游戏专线', url: 'https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u', desc: '电竞赛事轮播与体育专线聚合'),
     (
       name: 'iptv-org 综合列表（国际社区源）',
       url: 'https://iptv-org.github.io/iptv/countries/cn.m3u',
@@ -156,41 +151,11 @@ final class IptvImporter {
     ),
   ];
 
-  /// High-availability curated public adult / NSFW IPTV playlist presets (strictly isolated, proxy required).
-  static const List<({String name, String url, String desc, bool isNsfw, NetworkMode networkMode})> curatedNsfwPresets = [
-    (
-      name: 'iptv-org 成人电视频道分类源 (xxx.m3u)',
-      url: 'https://iptv-org.github.io/iptv/categories/xxx.m3u',
-      desc: 'iptv-org 官方分类独立分流源，收录全球成人广播电视与卫星频道',
-      isNsfw: true,
-      networkMode: NetworkMode.proxyRequired,
-    ),
-    (
-      name: 'iptv-org 全球全量源 (含成人频道 index.nsfw.m3u)',
-      url: 'https://iptv-org.github.io/iptv/index.nsfw.m3u',
-      desc: 'iptv-org 官方完整索引源，含全球公开频道及成人分类频道',
-      isNsfw: true,
-      networkMode: NetworkMode.proxyRequired,
-    ),
-  ];
-
   /// High-availability curated public EPG programme guide presets.
   static const List<({String name, String url, String desc})> curatedEpgPresets = [
-    (
-      name: 'suzukua EPG (精选主源 gzip 压缩)',
-      url: 'https://epg.zsdc.eu.org/t.xml.gz',
-      desc: '覆盖央视、各大省市卫视及主要数字频道，体积小加载快',
-    ),
-    (
-      name: 'fanmingming EPG (备用纯净源)',
-      url: 'https://live.fanmingming.com/e.xml',
-      desc: '包含央视、卫视、数字电台等节目预告单',
-    ),
-    (
-      name: '112114 EPG (经典国内镜像)',
-      url: 'https://epg.112114.xyz/pp.xml',
-      desc: '经典高可用 EPG 节目预告数据源',
-    ),
+    (name: 'suzukua EPG (精选主源 gzip 压缩)', url: 'https://epg.zsdc.eu.org/t.xml.gz', desc: '覆盖央视、各大省市卫视及主要数字频道，体积小加载快'),
+    (name: 'fanmingming EPG (备用纯净源)', url: 'https://live.fanmingming.com/e.xml', desc: '包含央视、卫视、数字电台等节目预告单'),
+    (name: '112114 EPG (经典国内镜像)', url: 'https://epg.112114.xyz/pp.xml', desc: '经典高可用 EPG 节目预告数据源'),
   ];
 
   /// The default programme guide (3.x `AutoSyncScheduler`).
@@ -266,9 +231,10 @@ final class IptvImporter {
     String url = '',
     bool isHot = false,
     bool force = false,
-    bool isNsfw = false,
+    bool isPrivate = false,
     IptvPlaylist? expected,
     IptvReplaceConfirm? confirmReplace,
+    bool Function()? canCommit,
   }) => _importPlaylist(
     bytes: bytes,
     format: format,
@@ -276,9 +242,10 @@ final class IptvImporter {
     url: url,
     isHot: isHot,
     force: force,
-    isNsfw: isNsfw,
+    isPrivate: isPrivate,
     expected: expected,
     confirmReplace: confirmReplace,
+    canCommit: canCommit,
   );
 
   Future<IptvImportResult> _importPlaylist({
@@ -288,17 +255,13 @@ final class IptvImporter {
     String url = '',
     bool isHot = false,
     bool force = false,
-    bool isNsfw = false,
+    bool isPrivate = false,
     IptvPlaylist? expected,
     IptvReplaceConfirm? confirmReplace,
     ({IptvPlaylist? value})? hotSnapshot,
     bool Function()? canCommit,
   }) async {
-    final isNsfwEffective = isNsfw ||
-        expected?.isNsfw == true ||
-        url.contains('/categories/xxx.m3u') ||
-        url.contains('index.nsfw.m3u') ||
-        curatedNsfwPresets.any((p) => p.url == url);
+    final isPrivateEffective = isPrivate || expected?.isPrivate == true;
     final cleanName = name.trim();
     if (cleanName.isEmpty) return IptvImportResult(IptvImportStatus.invalid, error: 'Empty playlist name');
     final String text;
@@ -327,7 +290,10 @@ final class IptvImporter {
         } else {
           final matches = [
             for (final playlist in await library.playlists())
-              if (!playlist.isHot && playlist.name.trim().toLowerCase() == cleanName.toLowerCase()) playlist,
+              if (!playlist.isHot &&
+                  playlist.isPrivate == isPrivateEffective &&
+                  playlist.name.trim().toLowerCase() == cleanName.toLowerCase())
+                playlist,
           ];
           if (matches.length > 1) {
             final byUrl = [
@@ -353,8 +319,8 @@ final class IptvImporter {
         }
         final source = url.isEmpty ? staged!.path : url;
         final time = now();
-        final incomingEntries = isNsfwEffective
-            ? [for (final e in parsed.entries) e.copyWith(isNsfw: true)]
+        final incomingEntries = isPrivateEffective
+            ? [for (final e in parsed.entries) e.copyWith(isPrivate: true)]
             : parsed.entries;
         final channels = reconcileChannels(
           playlistId: id,
@@ -368,7 +334,7 @@ final class IptvImporter {
               format: format,
               source: source,
               lastRefresh: time,
-              isNsfw: isNsfwEffective,
+              isPrivate: isPrivateEffective,
             ) ??
             IptvPlaylist(
               id: id,
@@ -378,7 +344,7 @@ final class IptvImporter {
               lastRefresh: time,
               createdAt: time,
               autoUpdate: url.isNotEmpty && autoSyncEnabled(),
-              isNsfw: isNsfwEffective,
+              isPrivate: isPrivateEffective,
             );
         final sourceId = selectedGuideSourceId();
         final mappings = rebuildMappings(
@@ -414,15 +380,17 @@ final class IptvImporter {
     String? name,
     bool isHot = false,
     bool force = false,
-    bool isNsfw = false,
+    bool isPrivate = false,
     IptvReplaceConfirm? confirmReplace,
+    bool Function()? canCommit,
   }) => _importPlaylistFromUrl(
     url,
     name: name,
     isHot: isHot,
     force: force,
-    isNsfw: isNsfw,
+    isPrivate: isPrivate,
     confirmReplace: confirmReplace,
+    canCommit: canCommit,
   );
 
   Future<IptvImportResult> _importPlaylistFromUrl(
@@ -430,7 +398,7 @@ final class IptvImporter {
     String? name,
     bool isHot = false,
     bool force = false,
-    bool isNsfw = false,
+    bool isPrivate = false,
     IptvReplaceConfirm? confirmReplace,
     ({IptvPlaylist? value})? hotSnapshot,
     bool Function()? canCommit,
@@ -443,6 +411,7 @@ final class IptvImporter {
     } on Object catch (e) {
       return IptvImportResult(IptvImportStatus.networkFailed, error: e);
     }
+    if (canCommit != null && !canCommit()) return IptvImportResult(IptvImportStatus.cancelled);
     final String text;
     try {
       text = await decodePlaylistBytes(Uint8List.fromList(bytes), legacy: legacyDecoder);
@@ -458,7 +427,7 @@ final class IptvImporter {
       url: url.trim(),
       isHot: isHot,
       force: force,
-      isNsfw: isNsfw,
+      isPrivate: isPrivate,
       confirmReplace: confirmReplace,
       hotSnapshot: hotSnapshot,
       canCommit: canCommit,
@@ -472,7 +441,9 @@ final class IptvImporter {
     String text,
     String name, {
     bool force = false,
+    bool isPrivate = false,
     IptvReplaceConfirm? confirmReplace,
+    bool Function()? canCommit,
   }) async {
     final trimmed = text.trim();
     final format = trimmed.startsWith('#EXTM3U')
@@ -487,7 +458,9 @@ final class IptvImporter {
       format: format,
       name: baseName(name),
       force: force,
+      isPrivate: isPrivate,
       confirmReplace: confirmReplace,
+      canCommit: canCommit,
     );
   }
 
@@ -495,20 +468,25 @@ final class IptvImporter {
   /// after each source completes.
   Future<({int succeeded, int failed, List<String> failedNames})> importBatchSources({
     required List<ExtractedSource> sources,
+    bool isPrivate = false,
     void Function(int current, int total, String currentName)? onProgress,
     IptvReplaceConfirm? confirmReplace,
+    bool Function()? canCommit,
   }) async {
     var succeeded = 0;
     var failed = 0;
     final failedNames = <String>[];
     for (var i = 0; i < sources.length; i++) {
+      if (canCommit != null && !canCommit()) break;
       final src = sources[i];
       onProgress?.call(i + 1, sources.length, src.name);
       try {
         final result = await importPlaylistFromUrl(
           src.url,
           name: src.name,
+          isPrivate: isPrivate,
           confirmReplace: confirmReplace,
+          canCommit: canCommit,
         );
         if (result.isImported) {
           succeeded++;
@@ -529,13 +507,16 @@ final class IptvImporter {
   Future<IptvImportResult> importAggregatedSources({
     required List<ExtractedSource> sources,
     required String name,
+    bool isPrivate = false,
     void Function(int current, int total, String currentName)? onProgress,
     IptvReplaceConfirm? confirmReplace,
+    bool Function()? canCommit,
   }) async {
     final buffer = StringBuffer('#EXTM3U\n');
     var totalChannels = 0;
 
     for (var i = 0; i < sources.length; i++) {
+      if (canCommit != null && !canCommit()) return IptvImportResult(IptvImportStatus.cancelled);
       final src = sources[i];
       onProgress?.call(i + 1, sources.length, src.name);
       final uri = Uri.tryParse(src.url.trim());
@@ -543,6 +524,7 @@ final class IptvImporter {
 
       try {
         final bytes = await _download(uri);
+        if (canCommit != null && !canCommit()) return IptvImportResult(IptvImportStatus.cancelled);
         final text = await decodePlaylistBytes(Uint8List.fromList(bytes), legacy: legacyDecoder);
         final format = detectPlaylistFormat(text, path: uri.path);
         if (format == null) continue;
@@ -568,7 +550,9 @@ final class IptvImporter {
     return await importPlaylistText(
       buffer.toString(),
       name,
+      isPrivate: isPrivate,
       confirmReplace: confirmReplace,
+      canCommit: canCommit,
     );
   }
 
@@ -578,7 +562,9 @@ final class IptvImporter {
     File file, {
     String? name,
     bool force = false,
+    bool isPrivate = false,
     IptvReplaceConfirm? confirmReplace,
+    bool Function()? canCommit,
   }) async {
     final format = IptvPlaylistFormat.fromPath(file.path);
     if (format == null) return IptvImportResult(IptvImportStatus.unsupportedFormat);
@@ -593,7 +579,9 @@ final class IptvImporter {
       format: format,
       name: name ?? baseName(file.path),
       force: force,
+      isPrivate: isPrivate,
       confirmReplace: confirmReplace,
+      canCommit: canCommit,
     );
   }
 
@@ -638,7 +626,7 @@ final class IptvImporter {
       url: playlist.isRemote ? source : '',
       isHot: playlist.isHot,
       force: true,
-      isNsfw: playlist.isNsfw,
+      isPrivate: playlist.isPrivate,
       expected: playlist,
     );
   }

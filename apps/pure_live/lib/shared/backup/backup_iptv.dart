@@ -1,4 +1,6 @@
+import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
+import 'package:live_store/live_store.dart';
 
 // The IPTV playlists in a full backup (new in v4, F.5a item 5): 3.x's
 // backup carried the IPTV settings only (section `iptv`), so a new device or
@@ -15,21 +17,45 @@ typedef IptvBackupPlaylist = ({IptvPlaylist playlist, List<IptvChannel> channels
 /// What the section holds.
 typedef IptvBackup = ({List<IptvBackupPlaylist> playlists, List<EpgSource> guides});
 
+/// Private IPTV room and followed-area identities, including channels whose
+/// old stored room JSON predates the private marker.
+Future<PrivateContentIdentities> privateIptvIdentities(IptvLibrary library) async {
+  final roomKeys = <String>{};
+  final areaKeys = <String>{};
+  for (final playlist in await library.playlists()) {
+    for (final channel in await library.channels(playlist.id)) {
+      if (!playlist.isPrivate && !channel.isPrivate) continue;
+      roomKeys.add(LiveRoom.identityKeyFor(platform: SiteIds.iptv, roomId: channel.id));
+      final areaKey = LiveArea.identityKeyFor(platform: SiteIds.iptv, areaId: channel.id, areaType: playlist.id);
+      if (areaKey != null) areaKeys.add(areaKey);
+    }
+  }
+  return (roomKeys: roomKeys, areaKeys: areaKeys);
+}
+
 /// The section of [library]: every playlist but the built-in hot one with
 /// its channels and mappings, and the guide sources by name and address
 /// (their programmes are fetched again by the next sync).
 Future<Map<String, Object?>> exportIptvLibrary(IptvLibrary library) async => {
   'playlists': [
     for (final playlist in await library.playlists())
-      if (!playlist.isHot)
-        {
-          ..._playlistJson(playlist),
-          'channels': [for (final channel in await library.channels(playlist.id)) _channelJson(channel)],
-          'mappings': [for (final mapping in await library.mappings(playlist.id)) _mappingJson(mapping)],
-        },
+      if (!playlist.isHot && !playlist.isPrivate) await _playlistBackupJson(library, playlist),
   ],
   'guides': [for (final source in await library.guideSources()) _guideJson(source)],
 };
+
+Future<Map<String, Object?>> _playlistBackupJson(IptvLibrary library, IptvPlaylist playlist) async {
+  final channels = (await library.channels(playlist.id)).where((channel) => !channel.isPrivate).toList();
+  final kept = {for (final channel in channels) channel.id};
+  return {
+    ..._playlistJson(playlist),
+    'channels': [for (final channel in channels) _channelJson(channel)],
+    'mappings': [
+      for (final mapping in await library.mappings(playlist.id))
+        if (kept.contains(mapping.channelId)) _mappingJson(mapping),
+    ],
+  };
+}
 
 /// The section of a backup file, or null when the file has none (3.x's
 /// files). Entries that cannot be read, and a playlist id met again, are
@@ -41,12 +67,19 @@ IptvBackup? iptvBackupIn(Map<String, Object?> json) {
   final seen = <String>{};
   for (final item in _maps(section['playlists'])) {
     final playlist = _playlist(item);
-    if (playlist == null || playlist.isHot || !seen.add(playlist.id)) continue;
-    playlists.add((
-      playlist: playlist,
-      channels: [for (final channel in _maps(item['channels'])) ?_channel(channel, playlist.id)],
-      mappings: [for (final mapping in _maps(item['mappings'])) ?_mapping(mapping, playlist.id)],
-    ));
+    if (playlist == null || playlist.isHot || playlist.isPrivate || !seen.add(playlist.id)) continue;
+    final channels = <IptvChannel>[];
+    for (final channel in _maps(item['channels'])) {
+      final parsed = _channel(channel, playlist.id);
+      if (parsed != null && !parsed.isPrivate) channels.add(parsed);
+    }
+    final kept = {for (final channel in channels) channel.id};
+    final mappings = <EpgMapping>[];
+    for (final mapping in _maps(item['mappings'])) {
+      final parsed = _mapping(mapping, playlist.id);
+      if (parsed != null && kept.contains(parsed.channelId)) mappings.add(parsed);
+    }
+    playlists.add((playlist: playlist, channels: channels, mappings: mappings));
   }
   return (playlists: playlists, guides: [for (final guide in _maps(section['guides'])) ?_guide(guide)]);
 }
@@ -60,20 +93,47 @@ Future<void> restoreIptvLibrary(IptvLibrary library, IptvBackup backup) async {
     final known = guides.any((saved) => saved.id == guide.id || saved.source.trim() == guide.source.trim());
     if (!known) await library.saveGuide(guide, const [], const [], expected: null);
   }
-  // Removed first: a channel id moving between playlists cannot collide.
+  final incomingIds = {for (final entry in backup.playlists) entry.playlist.id};
+  final privatePlaylistIds = <String>{};
+  final privateChannels = <String, List<IptvChannel>>{};
+  final privateMappings = <String, List<EpgMapping>>{};
   for (final saved in await library.playlists()) {
-    if (!saved.isHot) await library.deletePlaylist(saved);
+    if (saved.isHot) continue;
+    if (saved.isPrivate) {
+      privatePlaylistIds.add(saved.id);
+      continue;
+    }
+    final channels = (await library.channels(saved.id)).where((channel) => channel.isPrivate).toList();
+    if (channels.isEmpty) {
+      await library.deletePlaylist(saved);
+      continue;
+    }
+    final kept = {for (final channel in channels) channel.id};
+    privateChannels[saved.id] = channels;
+    privateMappings[saved.id] = (await library.mappings(saved.id))
+        .where((mapping) => kept.contains(mapping.channelId))
+        .toList();
+    if (!incomingIds.contains(saved.id)) continue;
+    await library.deletePlaylist(saved);
   }
   for (final (:playlist, :channels, :mappings) in backup.playlists) {
-    final kept = {for (final channel in channels) channel.id};
+    if (playlist.isPrivate || privatePlaylistIds.contains(playlist.id)) continue;
+    final keptPrivate = privateChannels[playlist.id] ?? const <IptvChannel>[];
+    final privateIds = {for (final channel in keptPrivate) channel.id};
+    final publicChannels = [
+      for (final channel in channels)
+        if (!channel.isPrivate && privateIds.add(channel.id)) channel,
+    ];
+    final publicIds = {for (final channel in publicChannels) channel.id};
     await library.savePlaylist(
       playlist,
-      channels,
+      [...keptPrivate, ...publicChannels],
       expected: null,
       mappings: (
         upserts: [
+          ...?privateMappings[playlist.id],
           for (final mapping in mappings)
-            if (kept.contains(mapping.channelId)) mapping,
+            if (publicIds.contains(mapping.channelId)) mapping,
         ],
         deletes: const [],
       ),
@@ -101,6 +161,7 @@ Map<String, Object?> _playlistJson(IptvPlaylist playlist) => {
   'lastRefresh': playlist.lastRefresh?.millisecondsSinceEpoch,
   'createdAt': playlist.createdAt?.millisecondsSinceEpoch,
   'autoUpdate': playlist.autoUpdate,
+  'isPrivate': playlist.isPrivate,
 };
 
 IptvPlaylist? _playlist(Map<Object?, Object?> json) {
@@ -117,6 +178,7 @@ IptvPlaylist? _playlist(Map<Object?, Object?> json) {
     lastRefresh: _time(json['lastRefresh']),
     createdAt: _time(json['createdAt']),
     autoUpdate: json['autoUpdate'] != false,
+    isPrivate: json['isPrivate'] == true || json['isNsfw'] == true,
   );
 }
 
@@ -141,6 +203,7 @@ Map<String, Object?> _channelJson(IptvChannel channel) {
     'hidden': channel.hidden,
     'sortOrder': channel.sortOrder,
     'autoUpdate': channel.autoUpdate,
+    'isPrivate': channel.isPrivate,
   };
 }
 
@@ -165,6 +228,7 @@ IptvChannel? _channel(Map<Object?, Object?> json, String playlistId) {
       catchupSource: _string(json['catchupSource']),
       catchupDays: _double(json['catchupDays']),
       catchupCorrectionHours: _double(json['catchupCorrectionHours']),
+      isPrivate: json['isPrivate'] == true || json['isNsfw'] == true,
       httpHeaders: {
         if (headers is Map)
           for (final MapEntry(:key, :value) in headers.entries)

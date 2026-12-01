@@ -3,6 +3,8 @@ import 'dart:developer';
 
 import 'package:flutter/widgets.dart';
 import 'package:live_record/live_record.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/recorder/logic/recorder_view.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/shared/record/record_state.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
@@ -33,7 +35,7 @@ String _nick(RecordTask task) => task.nick.trim().isEmpty ? platformName(task.pl
 /// (H05.3), but one room joining ends its text with how far ("42%").
 RecordNotificationContent recordNotificationContent(Iterable<RecordTask> tasks) {
   final active = [
-    for (final task in tasks)
+    for (final task in visibleRecordTasks(tasks))
       if (task.status.isActive) task,
   ];
   if (active.isEmpty) {
@@ -98,6 +100,9 @@ String formatRecordDuration(int seconds) {
 /// The "录制已停止" reminder of [task] (U.14 c5): why it stopped and what
 /// was saved.
 ({String title, String text}) recordStoppedContent(RecordTask task) {
+  if (recordTaskIsPrivate(task) && !PrivateModeManager.instance.isUnlocked) {
+    return (title: i18n('private_content'), text: i18n('private_mode_locked'));
+  }
   final reason = switch ((task.lastErrorStage, task.lastError)) {
     ('background', 'timeout') => i18n('record_stopped_timeout'),
     ('background', _) => i18n('record_stopped_killed'),
@@ -156,14 +161,33 @@ final class RecordingNotices {
 
   final bool Function() _inFront;
   final Map<String, RecordStatus> _last = {};
+  final Set<String> _privateAlerts = {};
   StreamSubscription<List<RecordTask>>? _changes;
+  bool _started = false;
 
   /// Starts following.
   void start() {
+    if (_started) return;
+    _started = true;
     for (final task in tasks()) {
       _last[task.taskId] = task.status;
     }
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     _changes ??= changes.listen(changed);
+  }
+
+  void _privateModeChanged() {
+    unawaited(refresh().catchError((Object error) => log('Notification update failed: $error', name: 'Recording')));
+    if (PrivateModeManager.instance.isUnlocked) return;
+    // Android has no clear-reminder command. Overwrite reminders posted while
+    // unlocked with generic words under their existing notification tags.
+    for (final id in _privateAlerts) {
+      unawaited(
+        alert(id, i18n('private_content'), i18n('record_stopped_failed')).catchError((Object error) {
+          log('Recording reminder redaction failed: $error', name: 'Recording');
+        }),
+      );
+    }
   }
 
   /// One change of the task list.
@@ -175,6 +199,9 @@ final class RecordingNotices {
       _last[task.taskId] = task.status;
       if (task.status != RecordStatus.failed || before == RecordStatus.failed || before == null) continue;
       if (task.lastErrorStage != 'background' && _inFront()) continue;
+      if (recordTaskIsPrivate(task)) {
+        if (PrivateModeManager.instance.isUnlocked) _privateAlerts.add(task.taskId);
+      }
       final content = recordStoppedContent(task);
       unawaited(
         alert(task.taskId, content.title, content.text).catchError((Object error) {
@@ -194,5 +221,9 @@ final class RecordingNotices {
   }
 
   /// Stops following.
-  Future<void> dispose() async => await _changes?.cancel();
+  Future<void> dispose() async {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
+    await _changes?.cancel();
+    _started = false;
+  }
 }

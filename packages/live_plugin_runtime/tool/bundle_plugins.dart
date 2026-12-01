@@ -25,7 +25,7 @@ void main() {
       'region': 'domestic',
       'categories': ['entertainment'],
       'networkMode': 'direct',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'qqsports',
@@ -34,7 +34,7 @@ void main() {
       'region': 'domestic',
       'categories': ['sports'],
       'networkMode': 'direct',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'cctvlive',
@@ -43,7 +43,7 @@ void main() {
       'region': 'domestic',
       'categories': ['sports', 'news', 'fastTv'],
       'networkMode': 'direct',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'facebook',
@@ -52,7 +52,7 @@ void main() {
       'region': 'international',
       'categories': ['entertainment', 'lifestyle'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'rumble',
@@ -61,7 +61,7 @@ void main() {
       'region': 'international',
       'categories': ['news', 'entertainment'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'dlive',
@@ -70,7 +70,7 @@ void main() {
       'region': 'international',
       'categories': ['game', 'entertainment'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'vimeo',
@@ -79,7 +79,7 @@ void main() {
       'region': 'international',
       'categories': ['entertainment', 'lifestyle'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'dailymotion',
@@ -88,7 +88,7 @@ void main() {
       'region': 'international',
       'categories': ['news', 'entertainment'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'openrec',
@@ -97,7 +97,7 @@ void main() {
       'region': 'eastAsia',
       'categories': ['game'],
       'networkMode': 'proxyRecommended',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'mirrativ',
@@ -106,7 +106,7 @@ void main() {
       'region': 'eastAsia',
       'categories': ['game'],
       'networkMode': 'proxyRecommended',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'nimotv',
@@ -115,7 +115,7 @@ void main() {
       'region': 'southeastAsia',
       'categories': ['game'],
       'networkMode': 'proxyRecommended',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'wavelive',
@@ -124,7 +124,7 @@ void main() {
       'region': 'eastAsia',
       'categories': ['audio', 'entertainment'],
       'networkMode': 'direct',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'plutotv',
@@ -133,7 +133,7 @@ void main() {
       'region': 'international',
       'categories': ['fastTv', 'news', 'entertainment'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'mixcloud',
@@ -142,7 +142,7 @@ void main() {
       'region': 'international',
       'categories': ['audio'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'radiko',
@@ -151,7 +151,7 @@ void main() {
       'region': 'eastAsia',
       'categories': ['audio'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'ardzdf',
@@ -160,7 +160,7 @@ void main() {
       'region': 'international',
       'categories': ['news', 'fastTv'],
       'networkMode': 'proxyRequired',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'nhkworld',
@@ -169,7 +169,7 @@ void main() {
       'region': 'eastAsia',
       'categories': ['news', 'fastTv'],
       'networkMode': 'direct',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'france24',
@@ -178,7 +178,7 @@ void main() {
       'region': 'international',
       'categories': ['news', 'fastTv'],
       'networkMode': 'direct',
-      'isNsfw': false,
+      'isPrivate': false,
     },
     {
       'id': 'aljazeera',
@@ -187,52 +187,7 @@ void main() {
       'region': 'international',
       'categories': ['news', 'fastTv'],
       'networkMode': 'direct',
-      'isNsfw': false,
-    },
-    {
-      'id': 'chaturbate',
-      'name': 'Chaturbate',
-      'domain': 'chaturbate.com',
-      'region': 'international',
-      'categories': ['adult'],
-      'networkMode': 'proxyRequired',
-      'isNsfw': true,
-    },
-    {
-      'id': 'stripchat',
-      'name': 'Stripchat',
-      'domain': 'stripchat.com',
-      'region': 'international',
-      'categories': ['adult'],
-      'networkMode': 'proxyRequired',
-      'isNsfw': true,
-    },
-    {
-      'id': 'bongacams',
-      'name': 'BongaCams',
-      'domain': 'bongacams.com',
-      'region': 'international',
-      'categories': ['adult'],
-      'networkMode': 'proxyRequired',
-      'isNsfw': true,
-    },
-    {
-      'id': 'cam4',
-      'name': 'Cam4',
-      'domain': 'cam4.com',
-      'region': 'international',
-      'categories': ['adult'],
-      'networkMode': 'proxyRequired',
-      'isNsfw': true,
-    },
-    {
-      'id': 'myfreecams',
-      'name': 'MyFreeCams',
-      'domain': 'myfreecams.com',
-      'region': 'international',
-      'categories': ['adult'],
-      'networkMode': 'proxyRequired',
-      'isNsfw': true,
+      'isPrivate': false,
     },
   ];
 
@@ -243,7 +198,7 @@ void main() {
     final id = conf['id']! as String;
     final name = conf['name']! as String;
     final domain = conf['domain']! as String;
-    final isNsfw = conf['isNsfw']! as bool;
+    final isPrivate = conf['isPrivate']! as bool;
 
     final script = '''
 // PrismLive Official Verified Plugin: $name ($id)
@@ -268,7 +223,7 @@ export default {
       'region': conf['region'],
       'categories': conf['categories'],
       'networkMode': conf['networkMode'],
-      'isNsfw': isNsfw,
+      'isPrivate': isPrivate,
       'entryPoint': 'index.js',
     };
 

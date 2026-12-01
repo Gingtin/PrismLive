@@ -10,6 +10,8 @@ import 'package:pure_live/app/desktop/desktop_window.dart';
 import 'package:pure_live/features/live_play/logic/background_playback.dart';
 import 'package:pure_live/features/live_play/logic/mini_window.dart';
 import 'package:pure_live/features/live_play/logic/room_controller.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/overlay_window.dart';
 import 'package:pure_live/routes/app_navigator.dart';
@@ -45,6 +47,7 @@ class RoomMiniWindow extends ChangeNotifier {
     PictureInPicture.active.addListener(_changed);
     preparing.addListener(_changed);
     DesktopWindow.mini.addListener(_desktopChanged);
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     _states = controller.session.states.listen(_followPicture);
   }
 
@@ -105,6 +108,21 @@ class RoomMiniWindow extends ChangeNotifier {
     }
   }
 
+  void _privateModeChanged() {
+    if (_disposed || isRoomVisible(controller.room)) return;
+    unawaited(_hideForPrivacy());
+  }
+
+  Future<void> _hideForPrivacy() async {
+    unawaited(controller.session.stop().catchError((Object _) {}));
+    if (PictureInPicture.active.value) unawaited(PictureInPicture.closeTask());
+    if (OverlayWindow.active.value) unawaited(OverlayWindow.close());
+    if (_desktop || DesktopWindow.mini.value) await DesktopWindow.exitMini(hidden: true);
+    _desktop = false;
+    await DesktopWindow.minimize();
+    if (!_disposed) notifyListeners();
+  }
+
   /// Whether this platform has a mini window for the room.
   Future<bool> supported() async {
     if (DesktopWindow.miniAvailable) return true;
@@ -163,7 +181,12 @@ class RoomMiniWindow extends ChangeNotifier {
 
   /// The window's title and subtitle (Android 13 and later): the streamer
   /// and the room's title (A07.24).
-  String get _title => controller.room.nick.isNotEmpty ? controller.room.nick : controller.room.title;
+  String? get _title {
+    if (!isRoomVisible(controller.room)) return null;
+    return controller.room.nick.isNotEmpty ? controller.room.nick : controller.room.title;
+  }
+
+  String? get _subtitle => isRoomVisible(controller.room) ? controller.room.title : null;
 
   (int, int)? _shownSize;
 
@@ -180,7 +203,7 @@ class RoomMiniWindow extends ChangeNotifier {
 
   /// The mini window button.
   Future<void> enter(BuildContext context) async {
-    if (preparing.value || compact) return;
+    if (_disposed || !isRoomVisible(controller.room) || preparing.value || compact) return;
     if (DesktopWindow.miniAvailable) {
       await _enterDesktop();
       return;
@@ -191,15 +214,16 @@ class RoomMiniWindow extends ChangeNotifier {
     // keeps); leaving the app then takes the window along when allowed.
     if (miniWindowKind(settings) == LeaveAppWindow.overlay) {
       await leaveFullscreen();
-      if (!_disposed) shrinkToMini();
+      if (!_disposed && isRoomVisible(controller.room)) shrinkToMini();
     } else {
       await _enterPip();
     }
   }
 
   Future<void> _enterPip() async {
+    if (_disposed || !isRoomVisible(controller.room)) return;
     final availability = await PictureInPicture.availability();
-    if (_disposed) return;
+    if (_disposed || !isRoomVisible(controller.room)) return;
     if (availability == PipAvailability.disabled) {
       showPipDisabledToast();
       return;
@@ -214,6 +238,10 @@ class RoomMiniWindow extends ChangeNotifier {
     // alone first (3.x `isPipPreparing`).
     preparing.value = true;
     await SchedulerBinding.instance.endOfFrame;
+    if (_disposed || !isRoomVisible(controller.room)) {
+      if (!_disposed) preparing.value = false;
+      return;
+    }
     final (width, height) = _pictureSize;
     _shownSize = (width, height);
     final entry = await PictureInPicture.enter(
@@ -222,8 +250,13 @@ class RoomMiniWindow extends ChangeNotifier {
       picture: picture,
       pixelRatio: pixelRatio,
       title: _title,
-      subtitle: controller.room.title,
+      subtitle: _subtitle,
     );
+    if (!isRoomVisible(controller.room)) {
+      if (PictureInPicture.active.value) unawaited(PictureInPicture.closeTask());
+      if (!_disposed) preparing.value = false;
+      return;
+    }
     if (entry == PipEntry.entered && !PictureInPicture.active.value) {
       // Hold the picture-only layout until the activity says it is in.
       final done = Completer<void>();
@@ -247,14 +280,20 @@ class RoomMiniWindow extends ChangeNotifier {
   }
 
   Future<void> _enterDesktop() async {
+    if (_disposed || !isRoomVisible(controller.room)) return;
     preparing.value = true;
     try {
       await leaveFullscreen();
+      if (_disposed || !isRoomVisible(controller.room)) return;
       final entered = await DesktopWindow.enterMini(
         aspectRatio: _ratio,
         onTop: settings.get(Settings.windowsPipAlwaysOnTop),
       );
       if (_disposed) return;
+      if (!isRoomVisible(controller.room)) {
+        await DesktopWindow.exitMini(hidden: true);
+        return;
+      }
       if (!entered) {
         AppNavigator.toast(i18n('pip_enter_failed'));
         return;
@@ -323,6 +362,7 @@ class RoomMiniWindow extends ChangeNotifier {
     unawaited(_states?.cancel());
     PictureInPicture.active.removeListener(_changed);
     DesktopWindow.mini.removeListener(_desktopChanged);
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     _autoPip?.dispose();
     preparing.dispose();
     super.dispose();
@@ -398,7 +438,7 @@ final class _AutoPip {
     _size = (width, height);
     _picture = picture;
     if (armed) mini._shownSize = (width, height);
-    if (titled) unawaited(PictureInPicture.update(title: mini._title, subtitle: _room.room.title));
+    if (titled) unawaited(PictureInPicture.update(title: mini._title, subtitle: mini._subtitle));
     unawaited(
       armLeaveWindow(
         choice: choice,

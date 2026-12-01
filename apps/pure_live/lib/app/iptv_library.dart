@@ -38,8 +38,8 @@ abstract final class IptvTables {
 /// 0/1, request headers JSON (`HttpHeaderPolicy.encode`). `position` keeps
 /// import order (playlists, sources) and file order (channels).
 const List<String> _schema = [
-  'CREATE TABLE IF NOT EXISTS iptv_playlists (id TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, name TEXT NOT NULL, format TEXT NOT NULL, source TEXT NOT NULL, sort_order INTEGER NOT NULL, last_refresh INTEGER, created_at INTEGER, auto_update INTEGER NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS iptv_channels (id TEXT NOT NULL PRIMARY KEY, playlist_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, stream_url TEXT NOT NULL, tvg_id TEXT, tvg_name TEXT, tvg_logo TEXT, group_title TEXT, channel_number INTEGER, stream_type TEXT NOT NULL, catchup_mode TEXT, catchup_source TEXT, catchup_days REAL, catchup_correction_hours REAL, http_headers TEXT, favorite INTEGER NOT NULL, hidden INTEGER NOT NULL, sort_order INTEGER NOT NULL, auto_update INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS iptv_playlists (id TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, name TEXT NOT NULL, format TEXT NOT NULL, source TEXT NOT NULL, sort_order INTEGER NOT NULL, last_refresh INTEGER, created_at INTEGER, auto_update INTEGER NOT NULL, is_private INTEGER NOT NULL DEFAULT 0)',
+  'CREATE TABLE IF NOT EXISTS iptv_channels (id TEXT NOT NULL PRIMARY KEY, playlist_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, stream_url TEXT NOT NULL, tvg_id TEXT, tvg_name TEXT, tvg_logo TEXT, group_title TEXT, channel_number INTEGER, stream_type TEXT NOT NULL, catchup_mode TEXT, catchup_source TEXT, catchup_days REAL, catchup_correction_hours REAL, http_headers TEXT, favorite INTEGER NOT NULL, hidden INTEGER NOT NULL, sort_order INTEGER NOT NULL, auto_update INTEGER NOT NULL, is_private INTEGER NOT NULL DEFAULT 0)',
   'CREATE INDEX IF NOT EXISTS iptv_channels_playlist ON iptv_channels (playlist_id, position)',
   'CREATE TABLE IF NOT EXISTS iptv_epg_mappings (playlist_id TEXT NOT NULL, channel_id TEXT NOT NULL, epg_channel_key TEXT NOT NULL, epg_source_id TEXT NOT NULL, origin TEXT NOT NULL, locked INTEGER NOT NULL, PRIMARY KEY (playlist_id, channel_id))',
   'CREATE TABLE IF NOT EXISTS iptv_epg_sources (id TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, name TEXT NOT NULL, source TEXT NOT NULL, last_refresh INTEGER, created_at INTEGER, auto_update INTEGER NOT NULL)',
@@ -69,7 +69,7 @@ final class StoreIptvLibrary implements IptvLibrary {
   static const schemaKey = 'iptv.schemaVersion';
 
   /// Version of the tables above.
-  static const schemaVersion = 1;
+  static const schemaVersion = 2;
 
   /// Bound variables per `IN (...)` list.
   static const _chunk = 500;
@@ -84,7 +84,30 @@ final class StoreIptvLibrary implements IptvLibrary {
         await _db.run(statement);
       }
     });
-    if (await _meta.get(schemaKey) == null) await _meta.set(schemaKey, '$schemaVersion');
+    final storedVersion = await _meta.get(schemaKey);
+    if (storedVersion == null) {
+      await _meta.set(schemaKey, '$schemaVersion');
+      return;
+    }
+    if ((int.tryParse(storedVersion) ?? 1) < 2) await _migratePrivateFlags();
+    await _meta.set(schemaKey, '$schemaVersion');
+  }
+
+  Future<void> _migratePrivateFlags() async {
+    await _db.transaction(() async {
+      await _db.run('ALTER TABLE iptv_playlists ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0');
+      await _db.run('ALTER TABLE iptv_channels ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0');
+      await _db.run(
+        "UPDATE iptv_playlists SET is_private = 1 WHERE instr(lower(source), '/categories/xxx.m3u') > 0 "
+        "OR instr(lower(source), 'index.nsfw.m3u') > 0",
+      );
+      await _db.run(
+        "UPDATE iptv_channels SET is_private = 1 WHERE instr(lower(COALESCE(group_title, '')), 'xxx') > 0 "
+        "OR instr(lower(COALESCE(group_title, '')), 'nsfw') > 0 "
+        "OR instr(lower(COALESCE(group_title, '')), 'adult') > 0 "
+        'OR playlist_id IN (SELECT id FROM iptv_playlists WHERE is_private = 1)',
+      );
+    });
   }
 
   Future<List<Map<String, Object?>>> _rows(String sql, [List<Object?> args = const []]) async {
@@ -151,7 +174,7 @@ final class StoreIptvLibrary implements IptvLibrary {
     if (stored == null) {
       await _db.run(
         'INSERT INTO iptv_playlists (id, name, format, source, sort_order, last_refresh, created_at, auto_update, '
-        'position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'is_private, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [..._playlistValues(playlist), await _nextPosition(IptvTables.playlists)],
       );
     } else {
@@ -229,7 +252,7 @@ final class StoreIptvLibrary implements IptvLibrary {
 
   Future<void> _updatePlaylistRow(IptvPlaylist playlist) => _db.run(
     'UPDATE iptv_playlists SET name = ?, format = ?, source = ?, sort_order = ?, last_refresh = ?, created_at = ?, '
-    'auto_update = ? WHERE id = ?',
+    'auto_update = ?, is_private = ? WHERE id = ?',
     [..._playlistValues(playlist).skip(1), playlist.id],
   );
 
@@ -242,15 +265,12 @@ final class StoreIptvLibrary implements IptvLibrary {
     _time(playlist.lastRefresh),
     _time(playlist.createdAt),
     _flag(playlist.autoUpdate),
+    _flag(playlist.isPrivate),
   ];
 
   static IptvPlaylist _playlistFrom(Map<String, Object?> row) {
     final source = row['source']! as String;
     final name = row['name']! as String;
-    final isNsfw = (row['is_nsfw'] as int? ?? 0) == 1 ||
-        source.contains('/categories/xxx.m3u') ||
-        source.contains('index.nsfw.m3u') ||
-        IptvImporter.curatedNsfwPresets.any((p) => p.url == source);
     return IptvPlaylist(
       id: row['id']! as String,
       name: name,
@@ -260,7 +280,7 @@ final class StoreIptvLibrary implements IptvLibrary {
       lastRefresh: _readTime(row['last_refresh']),
       createdAt: _readTime(row['created_at']),
       autoUpdate: row['auto_update'] == 1,
-      isNsfw: isNsfw,
+      isPrivate: row['is_private'] == 1,
     );
   }
 
@@ -269,8 +289,8 @@ final class StoreIptvLibrary implements IptvLibrary {
     batch.customStatement(
       'INSERT INTO iptv_channels (id, playlist_id, position, name, stream_url, tvg_id, tvg_name, tvg_logo, '
       'group_title, channel_number, stream_type, catchup_mode, catchup_source, catchup_days, '
-      'catchup_correction_hours, http_headers, favorite, hidden, sort_order, auto_update) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'catchup_correction_hours, http_headers, favorite, hidden, sort_order, auto_update, is_private) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         channel.id,
         playlistId,
@@ -292,6 +312,7 @@ final class StoreIptvLibrary implements IptvLibrary {
         _flag(channel.hidden),
         channel.sortOrder,
         _flag(channel.autoUpdate),
+        _flag(channel.isPrivate),
       ],
     );
   }
@@ -313,10 +334,7 @@ final class StoreIptvLibrary implements IptvLibrary {
       catchupDays: (row['catchup_days'] as num?)?.toDouble(),
       catchupCorrectionHours: (row['catchup_correction_hours'] as num?)?.toDouble(),
       httpHeaders: HttpHeaderPolicy.decode(row['http_headers'] as String?),
-      isNsfw: (row['is_nsfw'] as int? ?? 0) == 1 ||
-          (row['group_title'] as String?)?.toLowerCase().contains('xxx') == true ||
-          (row['group_title'] as String?)?.toLowerCase().contains('nsfw') == true ||
-          (row['group_title'] as String?)?.toLowerCase().contains('adult') == true,
+      isPrivate: row['is_private'] == 1,
     ),
     favorite: row['favorite'] == 1,
     hidden: row['hidden'] == 1,

@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_danmaku/live_danmaku.dart';
 import 'package:live_iptv/live_iptv.dart';
+import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/app.dart';
@@ -22,6 +23,7 @@ import 'package:pure_live/features/iptv/iptv_data.dart';
 import 'package:pure_live/features/iptv/iptv_page.dart';
 import 'package:pure_live/features/live_play/logic/predictive_back.dart';
 import 'package:pure_live/features/live_play/logic/room_controller.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/remote_receiver/remote_receiver_page.dart';
 import 'package:pure_live/features/remote_receiver/remote_sync_service.dart';
 import 'package:pure_live/features/settings/settings_catalog.dart';
@@ -37,6 +39,7 @@ import 'package:pure_live/tv/pages/tv_history_pane.dart';
 import 'package:pure_live/tv/room/tv_live_play_page.dart';
 import 'package:pure_live/tv/settings/tv_settings_catalog.dart';
 import 'package:pure_live/tv/settings/tv_settings_section_page.dart';
+import 'package:pure_live/tv/tv_navigation.dart';
 import 'package:pure_live/tv/tv_theme.dart';
 import 'package:pure_live/tv/widgets/tv_button.dart';
 import 'package:pure_live/tv/widgets/tv_dialogs.dart';
@@ -226,6 +229,7 @@ Future<AppServices> _pumpApp(
   Stream<List<LiveRoom>>? history,
   Size viewport = const Size(1920, 1080),
   double textScale = 1,
+  PlaybackSession Function({MpvEngineConfig? config})? playbackSessionFactory,
 }) async {
   tester.view
     ..physicalSize = viewport
@@ -295,7 +299,9 @@ Future<AppServices> _pumpApp(
         if (iptvOverview != null) iptvOverviewProvider.overrideWith((ref) => iptvOverview),
         televisionDeviceProvider.overrideWithValue(television),
         danmakuProvider.overrideWithValue(DanmakuRegistry({SiteIds.bilibili: FakeDanmaku.new})),
-        playbackSessionFactoryProvider.overrideWithValue(({config}) => fakeSession(FakeEngine())),
+        playbackSessionFactoryProvider.overrideWithValue(
+          playbackSessionFactory ?? ({config}) => fakeSession(FakeEngine()),
+        ),
       ],
       child: RepaintBoundary(
         key: _menuFrame,
@@ -332,6 +338,9 @@ Future<void> _press(WidgetTester tester, LogicalKeyboardKey key) async {
 String? get _focused => FocusManager.instance.primaryFocus?.debugLabel;
 
 void main() {
+  setUp(PrivateModeManager.instance.lock);
+  tearDown(PrivateModeManager.instance.lock);
+
   for (final id in ['live', 'replay', 'offline']) {
     for (final viewport in [const Size(1280, 720), const Size(1920, 1080)]) {
       for (final scale in [1.0, 1.5]) {
@@ -1607,6 +1616,77 @@ void main() {
     await _close(tester, services);
   });
 
+  testWidgets('a private TV room is rejected before a playback session is created', (tester) async {
+    var sessions = 0;
+    final services = await _pumpApp(
+      tester,
+      playbackSessionFactory: ({config}) {
+        sessions++;
+        return fakeSession(FakeEngine());
+      },
+    );
+    addTearDown(() => _close(tester, services));
+    final before = sessions;
+    final room = _TvSite(1).room(0).copyWith(isPrivate: true);
+    unawaited(AppNavigator.toNamed<void>(RoutePath.kLivePlay, arguments: room));
+    await _settle(tester, rounds: 8);
+    expect(sessions, before);
+    expect(find.byType(TvLivePlayPage), findsNothing);
+    expect(find.text('主播0'), findsNothing);
+  });
+
+  testWidgets('TV playlists and switching omit private rooms while locked', (tester) async {
+    final services = await _pumpApp(tester);
+    addTearDown(() => _close(tester, services));
+    final site = _TvSite(4);
+    final rooms = [site.room(1), site.room(2).copyWith(isPrivate: true), site.room(3)];
+    unawaited(
+      AppNavigator.toNamed<void>(
+        RoutePath.kLivePlay,
+        arguments: TvRoomArgs(room: rooms.first, playlist: rooms),
+      ),
+    );
+    await _settle(tester, rounds: 8);
+    final page = tester.state<TvLivePlayPageState>(find.byType(TvLivePlayPage));
+    expect(page.playlist.map((room) => room.roomId), ['1', '3']);
+    page.switchTo(1);
+    await _settle(tester);
+    expect(page.controller!.room.roomId, '3');
+    page.switchTo(0);
+    await _settle(tester);
+    expect(page.controller!.room.roomId, '1');
+    expect(page.playlist.any((room) => room.roomId == '2'), isFalse);
+  });
+
+  testWidgets('locking private mode stops a private TV room and leaves the page', (tester) async {
+    final engines = <FakeEngine>[];
+    final services = await _pumpApp(
+      tester,
+      playbackSessionFactory: ({config}) {
+        final engine = FakeEngine();
+        engines.add(engine);
+        return fakeSession(engine);
+      },
+    );
+    addTearDown(() => _close(tester, services));
+    PrivateModeManager.instance.unlockForTesting();
+    final room = _TvSite(1).room(0).copyWith(isPrivate: true);
+    unawaited(AppNavigator.toNamed<void>(RoutePath.kLivePlay, arguments: room));
+    await _settle(tester, rounds: 8);
+    final page = tester.state<TvLivePlayPageState>(find.byType(TvLivePlayPage));
+    expect(page.controller!.room.isPrivate, isTrue);
+    expect(page.controller!.stage, RoomStage.playing);
+
+    PrivateModeManager.instance.lock();
+    await tester.pump();
+    expect(find.text('主播0'), findsNothing);
+    await _settle(tester, rounds: 8);
+    await tester.pumpAndSettle();
+    expect(engines.any((engine) => engine.stops > 0), isTrue);
+    expect(find.byType(TvLivePlayPage), findsNothing);
+    expect(find.text('主播0'), findsNothing);
+  });
+
   testWidgets('issue #14 room: touch and remote show controls; switching and Back keep working', (tester) async {
     final services = await _pumpApp(tester);
     await _press(tester, LogicalKeyboardKey.arrowDown);
@@ -1766,6 +1846,42 @@ void main() {
     expect(find.byKey(const ValueKey('tv-search-word-直播 7')), findsOneWidget);
     expect(find.byType(TvHomePage), findsOneWidget);
     await _close(tester, services);
+  });
+
+  testWidgets('search: locking private mode clears the private query, results and recent word', (tester) async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    TvTextInput.prompt = (
+      context, {
+      required title,
+      hint = '',
+      text = '',
+      subtitle,
+      numeric = false,
+      suffix,
+      maxLength,
+    }) async => '直播';
+    addTearDown(() => TvTextInput.prompt = TvTextInput.defaultPrompt);
+    final services = await _pumpApp(tester);
+    try {
+      for (var i = 0; i < 5; i++) {
+        await _press(tester, LogicalKeyboardKey.arrowDown);
+      }
+      await _press(tester, LogicalKeyboardKey.select);
+      await _press(tester, LogicalKeyboardKey.select);
+      await _settle(tester, rounds: 6);
+      expect(find.text('直播'), findsWidgets);
+      expect(find.text('直播 0'), findsWidgets);
+
+      PrivateModeManager.instance.lock();
+      await _settle(tester, rounds: 6);
+      expect(find.text('直播'), findsNothing);
+      expect(find.text('直播 0'), findsNothing);
+      expect(find.byKey(const ValueKey('tv-search-word-直播')), findsNothing);
+      expect(find.text('按 OK 打开输入框，用遥控器或语音输入要找的内容'), findsOneWidget);
+    } finally {
+      await _close(tester, services);
+    }
   });
 
   testWidgets('A17.3 c11, c12: one search page — filters, streamers as rows, up to the platforms, clear asks first', (

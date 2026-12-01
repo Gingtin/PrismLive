@@ -10,7 +10,10 @@ import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
+import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/routes/route_path.dart';
 
 /// The endings of the files the recorder writes (and that mpv plays).
 const Set<String> recordingExtensions = {'.mp4', '.flv', '.ts', '.mkv', '.m4a', '.aac', '.mp3'};
@@ -66,13 +69,16 @@ const List<double> recordingSpeeds = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 /// was left.
 class RecordingPlayerPage extends ConsumerStatefulWidget {
   /// Creates the page for [files], showing [index].
-  const new({required this.files, required this.index, super.key});
+  const new({required this.files, required this.index, this.isPrivate = false, super.key});
 
   /// The recordings, in order.
   final List<String> files;
 
   /// The one to play first.
   final int index;
+
+  /// Whether locking private mode must stop playback and close the page.
+  final bool isPrivate;
 
   @override
   ConsumerState<RecordingPlayerPage> createState() => _RecordingPlayerPageState();
@@ -86,6 +92,9 @@ class _RecordingPlayerPageState extends ConsumerState<RecordingPlayerPage> {
   Timer? _saveTimer;
   StreamSubscription<PlaybackState>? _states;
   PlaybackState _state = const PlaybackState();
+  bool _leavingForPrivacy = false;
+
+  bool get _allowed => !widget.isPrivate || PrivateModeManager.instance.isUnlocked;
 
   MetaStore get _meta => ref.read(storeProvider).meta;
 
@@ -94,6 +103,11 @@ class _RecordingPlayerPageState extends ConsumerState<RecordingPlayerPage> {
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
+    if (!_allowed) {
+      _leaveForPrivacy();
+      return;
+    }
     _states = _session.states.listen((state) {
       if (mounted) setState(() => _state = state);
     });
@@ -101,9 +115,26 @@ class _RecordingPlayerPageState extends ConsumerState<RecordingPlayerPage> {
     _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) => unawaited(_save()));
   }
 
+  void _privateModeChanged() {
+    if (_allowed || _leavingForPrivacy) return;
+    _leaveForPrivacy();
+  }
+
+  void _leaveForPrivacy() {
+    if (_leavingForPrivacy) return;
+    _leavingForPrivacy = true;
+    _saveTimer?.cancel();
+    unawaited(_session.stop().catchError((Object _) {}));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) AppNavigator.offAllNamed(RoutePath.kInitial);
+    });
+  }
+
   Future<void> _open() async {
-    final saved = int.tryParse(await _meta.get(recordingPositionKey(_path)) ?? '') ?? 0;
-    if (!mounted) return;
+    if (!_allowed || _leavingForPrivacy) return;
+    final path = _path;
+    final saved = int.tryParse(await _meta.get(recordingPositionKey(path)) ?? '') ?? 0;
+    if (!mounted || !_allowed || _leavingForPrivacy || path != _path) return;
     final start = saved > 5000 ? Duration(milliseconds: saved) : null;
     await _session.open(
       PlaybackRequest(
@@ -111,12 +142,16 @@ class _RecordingPlayerPageState extends ConsumerState<RecordingPlayerPage> {
         // A file URL: a bare path with Chinese folder names would reach mpv
         // percent-encoded and not be found.
         plan: PlaybackPlan.of(
-          LivePlayUrlResolution.lines([LivePlayLine(recordingUrl(_path))]),
+          LivePlayUrlResolution.lines([LivePlayLine(recordingUrl(path))]),
           onDemand: true,
           start: start,
         ),
       ),
     );
+    if (!_allowed || _leavingForPrivacy) {
+      unawaited(_session.stop().catchError((Object _) {}));
+      return;
+    }
     if (_speed != 1) await _session.setRate(_speed);
   }
 
@@ -128,8 +163,9 @@ class _RecordingPlayerPageState extends ConsumerState<RecordingPlayerPage> {
   }
 
   Future<void> _go(int index) async {
-    if (index < 0 || index >= widget.files.length || index == _index) return;
+    if (!_allowed || index < 0 || index >= widget.files.length || index == _index) return;
     await _save();
+    if (!mounted || !_allowed || _leavingForPrivacy) return;
     setState(() => _index = index);
     await _open();
   }
@@ -150,6 +186,7 @@ class _RecordingPlayerPageState extends ConsumerState<RecordingPlayerPage> {
 
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     _saveTimer?.cancel();
     unawaited(_save().whenComplete(_session.dispose));
     unawaited(_states?.cancel());
@@ -166,6 +203,7 @@ class _RecordingPlayerPageState extends ConsumerState<RecordingPlayerPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_allowed || _leavingForPrivacy) return const Scaffold();
     final duration = _state.duration;
     final position = _dragging ?? _state.position;
     final playing = _state.status == PlaybackStatus.playing || _state.status == PlaybackStatus.buffering;

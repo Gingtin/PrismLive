@@ -50,16 +50,22 @@
       "type": "array",
       "items": {
         "type": "string",
-        "enum": ["game", "entertainment", "audio", "sports", "fastTv", "news", "lifestyle", "adult"]
+        "enum": ["game", "entertainment", "audio", "sports", "fastTv", "news", "lifestyle", "private", "adult"]
       }
     },
     "networkMode": {
       "type": "string",
       "enum": ["direct", "proxyRecommended", "proxyRequired"]
     },
+    "isPrivate": {
+      "type": "boolean",
+      "default": false,
+      "description": "User-added private content, hidden until private mode is unlocked"
+    },
     "isNsfw": {
       "type": "boolean",
-      "default": false
+      "deprecated": true,
+      "description": "Legacy private-mode flag; use isPrivate"
     },
     "entryPoint": {
       "type": "string",

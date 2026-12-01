@@ -7,7 +7,8 @@ import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/features/home/home_menu.dart';
 import 'package:pure_live/features/popular/popular_catalog.dart';
-import 'package:pure_live/features/privacy/nsfw_privacy_manager.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
 
@@ -24,7 +25,7 @@ class CommandItem {
     this.platformId,
     this.proxyMode = ProxyBadgeMode.direct,
     this.shortcut,
-    this.isNsfw = false,
+    this.isPrivate = false,
   });
 
   /// Unique item identifier.
@@ -54,8 +55,8 @@ class CommandItem {
   /// Execution callback.
   final VoidCallback onExecute;
 
-  /// Whether this item represents adult / NSFW content.
-  final bool isNsfw;
+  /// Whether this item represents user-added private content.
+  final bool isPrivate;
 }
 
 /// Desktop Command Palette (`Cmd/Ctrl + K`) for instant source jump,
@@ -141,13 +142,13 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
     }
 
     // 2. Platform jumping
-    final isUnlocked = NsfwPrivacyManager.instance.isUnlocked;
+    final isUnlocked = PrivateModeManager.instance.isUnlocked;
     final allPlatforms = isUnlocked ? SiteIds.descriptors.keys : SiteIds.supported;
     for (final id in allPlatforms) {
       final desc = SiteIds.descriptorOf(id);
-      if (desc.isNsfw && !isUnlocked) continue;
-      // Filter out pending plugins or disabled platforms to avoid dead entries, unless adult source unlocked
-      if (!desc.supportStatus.isPlayable && !desc.isNsfw) continue;
+      if (desc.isPrivate && !isUnlocked) continue;
+      // Filter out pending plugins or disabled platforms to avoid dead entries, unless a private source is unlocked.
+      if (!desc.supportStatus.isPlayable && !desc.isPrivate) continue;
 
       if (_query.isEmpty || desc.matchesQuery(_query)) {
         final mode = switch (desc.networkMode) {
@@ -165,7 +166,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
             category: '直播平台与源',
             platformId: id,
             proxyMode: mode,
-            isNsfw: desc.isNsfw,
+            isPrivate: desc.isPrivate,
             onExecute: () {
               Navigator.of(context).pop();
               AppNavigator.router.go(RoutePath.kInitial);
@@ -480,9 +481,9 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                                                 const SizedBox(width: 6),
                                                 ProxyBadge(mode: item.proxyMode, compact: true),
                                               ],
-                                              if (item.isNsfw) ...[
+                                              if (item.isPrivate) ...[
                                                 const SizedBox(width: 6),
-                                                const NsfwBadge(compact: true),
+                                                PrivateBadge(label: i18n('private_content_badge'), compact: true),
                                               ],
                                             ],
                                           ),

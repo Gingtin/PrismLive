@@ -9,6 +9,8 @@ import 'package:pure_live/app/desktop/display_geometry.dart';
 import 'package:pure_live/app/desktop/projection_channel.dart';
 import 'package:pure_live/app/intake/system_intake.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
@@ -16,6 +18,7 @@ import 'package:window_manager/window_manager.dart';
 
 /// Opens a wall selection in the receiver's existing window.
 void navigateProjectionRoom(LiveRoom room) {
+  if (!isRoomVisible(room)) return;
   // Keep the receiver's home under its first room. Replacing the only root
   // match gives consecutive rooms the same GoRouter page key, preserving the
   // old StatefulWidget/player even though the route's arguments have changed.
@@ -31,6 +34,7 @@ final class ProjectionRuntime {
   Timer? _displays;
   String? _display;
   String? _requestedDisplay;
+  LiveRoom? _room;
   bool _moving = false;
   bool _closed = false;
 
@@ -38,6 +42,7 @@ final class ProjectionRuntime {
   static Future<ProjectionRuntime?> start(AppServices services) async {
     if (!services.launch.projection || services.launch.isPrimary) return null;
     final runtime = ProjectionRuntime._();
+    PrivateModeManager.instance.addListener(runtime._privateModeChanged);
     runtime._receiver = await ProjectionReceiver.start(
       file: File(p.join(instanceFolder(services.dataRoot, services.launch.instanceId).path, 'projection.json')),
       onOpen: runtime._open,
@@ -52,18 +57,27 @@ final class ProjectionRuntime {
   }
 
   Future<void> _open(ProjectionSelection selection) async {
-    if (_closed) return;
+    if (_closed || !isRoomVisible(selection.room)) return;
     final context = await appNavigatorReady();
-    if (_closed || context == null || !context.mounted) return;
+    if (_closed || context == null || !context.mounted || !isRoomVisible(selection.room)) return;
     // Repeated cell choices do not focus the window or change its virtual
     // desktop. The user may move it with Task View / Mission Control once.
     if (_requestedDisplay != selection.display) {
       await _move(selection.display);
       _requestedDisplay = selection.display;
     }
-    if (_closed) return;
+    if (_closed || !isRoomVisible(selection.room)) return;
+    _room = selection.room;
     navigateProjectionRoom(selection.room);
     await WidgetsBinding.instance.endOfFrame;
+  }
+
+  void _privateModeChanged() {
+    final room = _room;
+    if (_closed || room == null || isRoomVisible(room)) return;
+    _room = null;
+    AppNavigator.offAllNamed(RoutePath.kInitial);
+    unawaited(windowManager.hide().catchError((Object _) {}));
   }
 
   Future<void> _move(String key) async {
@@ -107,6 +121,7 @@ final class ProjectionRuntime {
   Future<void> dispose() async {
     if (_closed) return;
     _closed = true;
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     _displays?.cancel();
     await _receiver?.dispose();
   }

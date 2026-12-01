@@ -59,6 +59,8 @@ import 'package:pure_live/features/live_play/player/room_swipe.dart';
 import 'package:pure_live/features/live_play/record/record_panel.dart';
 import 'package:pure_live/features/live_play/replay/room_replay_controls.dart';
 import 'package:pure_live/features/live_play/switch_room/room_switch_panel.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/overlay_window.dart';
 import 'package:pure_live/platform/screen_orientation.dart';
@@ -238,6 +240,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     super.initState();
     StreamFrameSniffer.instance.pause();
     RoomCommands.current.value = _commands;
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     DesktopWindow.fullScreen.addListener(_windowFullScreenChanged);
     OverlayWindow.active.addListener(_overlayShown);
     _swipe = RoomSwipeController(onSwitch: _swipeTo, vsync: this);
@@ -249,6 +252,13 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     };
     if (room == null) {
       _problem = i18n('get_room_info_failed_retry');
+      return;
+    }
+    if (!isRoomVisible(room)) {
+      _closingOnPurpose = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) AppNavigator.offAllNamed(RoutePath.kInitial);
+      });
       return;
     }
     final site = ref.read(sitesProvider).maybeOf(room.platform);
@@ -368,6 +378,19 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     // F.1c (3.x `LivePlayBackScope`): Android hands every back to the room
     // while it is open, before Flutter could pop it.
     if (_platform.android) unawaited(RoomBackChannel.instance.hold(this, _nativeBack));
+  }
+
+  void _privateModeChanged() {
+    final room = _controller?.room;
+    if (!mounted || room == null || isRoomVisible(room)) return;
+    _closingOnPurpose = true;
+    _intoMini = false;
+    _intoOverlay = false;
+    _runtime?.retiring.value = true;
+    if (_pip || PictureInPicture.active.value) unawaited(PictureInPicture.closeTask());
+    if (OverlayWindow.active.value) unawaited(OverlayWindow.close());
+    unawaited(_controller?.session.stop().catchError((Object _) {}));
+    AppNavigator.offAllNamed(RoutePath.kInitial);
   }
 
   /// The parts of [room] on [site], playing on [session].
@@ -537,13 +560,14 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
   /// same player, staying in fullscreen, like a swipe; the portrait
   /// fullscreen then swipes through [group], the list it was picked from.
   void _pickRoom(LiveRoom room, List<LiveRoom> group) {
+    if (!isRoomVisible(room)) return;
     final sites = ref.read(sitesProvider);
     if (sites.maybeOf(room.platform) == null) {
       AppNavigator.toast(i18n('platform_retired'));
       return;
     }
     final usable = [
-      for (final item in group)
+      for (final item in visibleRooms(group))
         if (sites.maybeOf(item.platform) != null) item,
     ];
     _playlist = usable.isEmpty ? null : RoomPlaylist(usable, current: room);
@@ -555,6 +579,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
   /// starts on it. Swipes meanwhile wait their turn, and only the last room
   /// starts.
   void _switchRoom(LiveRoom room, {bool automatic = false}) {
+    if (!isRoomVisible(room)) return;
     final old = _runtime;
     final site = ref.read(sitesProvider).maybeOf(room.platform);
     if (old == null || site == null) return;
@@ -662,6 +687,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     _controller?.removeListener(_syncAutoRoomSwitch);
     unawaited(_autoRoomStates?.cancel());
     if (identical(RoomCommands.current.value, _commands)) RoomCommands.current.value = null;
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     DesktopWindow.fullScreen.removeListener(_windowFullScreenChanged);
     OverlayWindow.active.removeListener(_overlayShown);
     unawaited(RoomBackChannel.instance.release(this));

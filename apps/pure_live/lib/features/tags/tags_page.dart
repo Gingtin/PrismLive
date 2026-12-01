@@ -8,6 +8,7 @@ import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/tags/tag_editor_dialog.dart';
 import 'package:pure_live/features/tags/tag_tile.dart';
 import 'package:pure_live/i18n/i18n.dart';
@@ -15,18 +16,37 @@ import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 
 /// The tags, in order, again after every change.
-final StreamProvider<List<StoreTag>> tagListProvider = StreamProvider.autoDispose<List<StoreTag>>(
-  (ref) => ref.watch(storeProvider).tags.watchAll(),
-);
+final StreamProvider<List<StoreTag>> tagListProvider = StreamProvider.autoDispose<List<StoreTag>>((ref) {
+  ref.watch(privateModeUnlockedProvider);
+  final follows = ref.watch(tagFollowsProvider).value ?? const <LiveRoom>[];
+  final assignments = ref.watch(tagAssignmentsProvider).value ?? const <String, List<String>>{};
+  final visibleKeys = {for (final room in follows) room.identityKey};
+  final usedTags = {
+    for (final entry in assignments.entries)
+      if (visibleKeys.contains(entry.key)) ...entry.value,
+  };
+  final assignedTags = {for (final entry in assignments.values) ...entry};
+  return ref
+      .watch(storeProvider)
+      .tags
+      .watchAll()
+      .map(
+        (tags) => [
+          for (final tag in tags)
+            if (usedTags.contains(tag.id) || !assignedTags.contains(tag.id)) tag,
+        ],
+      );
+});
 
 /// Every room's tag ids, again after every change.
 final StreamProvider<Map<String, List<String>>> tagAssignmentsProvider =
     StreamProvider.autoDispose<Map<String, List<String>>>((ref) => ref.watch(storeProvider).tags.watchAssignments());
 
 /// The followed rooms, again after every change (for the room counts).
-final StreamProvider<List<LiveRoom>> tagFollowsProvider = StreamProvider.autoDispose<List<LiveRoom>>(
-  (ref) => ref.watch(storeProvider).follows.watchAll(),
-);
+final StreamProvider<List<LiveRoom>> tagFollowsProvider = StreamProvider.autoDispose<List<LiveRoom>>((ref) {
+  ref.watch(privateModeUnlockedProvider);
+  return ref.watch(storeProvider).follows.watchAll().map(visibleRooms);
+});
 
 /// Follow groups (tags) (3.x `lib/modules/tags`, docs/A-界面设计/A09-浏览界面/A09.10-标签管理).
 ///

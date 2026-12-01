@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:test/test.dart';
@@ -17,10 +19,7 @@ void main() {
         isTrue,
         reason: 'UUIDv7 must match RFC 9562 format with version 7 and variant 1',
       );
-      expect(
-        RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$').hasMatch(id2),
-        isTrue,
-      );
+      expect(RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$').hasMatch(id2), isTrue);
     });
 
     test('hybridLogicalClock produces monotonic timestamps', () {
@@ -80,9 +79,10 @@ void main() {
 
       await store.followAreas.add(area);
 
-      final rows = await store.database.rows('SELECT sync_id, updated_at, is_deleted FROM follow_areas WHERE identity = ?', [
-        area.identityKey,
-      ]);
+      final rows = await store.database.rows(
+        'SELECT sync_id, updated_at, is_deleted FROM follow_areas WHERE identity = ?',
+        [area.identityKey],
+      );
       expect(rows, hasLength(1));
       final syncId = rows.single.read<String>('sync_id');
       final updatedAt = rows.single.read<int>('updated_at');
@@ -95,32 +95,30 @@ void main() {
     });
   });
 
-  group('LocalFirstSyncManager & NSFW Isolation Gate', () {
-    test('exportDelta strictly excludes NSFW rooms and areas (100% physical filter)', () async {
+  group('LocalFirstSyncManager & Private Content Isolation Gate', () {
+    test('exportDelta strictly excludes private rooms and areas (100% physical filter)', () async {
       final store = await memoryStore();
 
       // Add normal rooms
       final normalRoom = LiveRoom(platform: 'bilibili', roomId: '12345', nick: 'Normal Streamer');
       await store.follows.add(normalRoom);
 
-      // Add NSFW room (stripchat is marked isNsfw: true in sites.dart)
-      final nsfwRoom = LiveRoom(platform: 'stripchat', roomId: '99999', nick: 'Private Cam');
-      await store.follows.add(nsfwRoom);
+      // Add a user-marked private room
+      final privateRoom = LiveRoom(platform: 'huya', roomId: '99999', nick: 'Private Streamer', isPrivate: true);
+      await store.follows.add(privateRoom);
 
-      // Add normal history and NSFW history
+      // Add normal history and private history
       await store.history.record(normalRoom);
-      await store.history.record(nsfwRoom);
+      await store.history.record(privateRoom);
 
-      // Add normal area and NSFW area
+      // Add normal area
       const normalArea = LiveArea(platform: 'huya', areaId: '10', areaName: '网游');
-      const nsfwArea = LiveArea(platform: 'chaturbate', areaId: 'female', areaName: 'Female');
       await store.followAreas.add(normalArea);
-      await store.followAreas.add(nsfwArea);
 
       // Verify that database indeed contains both records internally
       expect(await store.follows.all(), hasLength(2));
       expect(await store.history.all(), hasLength(2));
-      expect(await store.followAreas.all(), hasLength(2));
+      expect(await store.followAreas.all(), hasLength(1));
 
       // Now run exportDelta
       final delta = await store.syncManager.exportDelta();
@@ -129,18 +127,147 @@ void main() {
       final history = (delta['history']! as List).cast<Map<String, Object?>>();
       final areas = (delta['followAreas']! as List).cast<Map<String, Object?>>();
 
-      // NSFW records MUST be completely absent from delta
+      // Private records MUST be completely absent from delta
       expect(follows, hasLength(1));
       expect((follows.first['room']! as Map)['platform'], 'bilibili');
-      expect(follows.any((f) => (f['room']! as Map)['platform'] == 'stripchat'), isFalse);
+      expect(follows.any((f) => (f['room']! as Map)['isPrivate'] == true), isFalse);
 
       expect(history, hasLength(1));
       expect((history.first['room']! as Map)['platform'], 'bilibili');
-      expect(history.any((h) => (h['room']! as Map)['platform'] == 'stripchat'), isFalse);
+      expect(history.any((h) => (h['room']! as Map)['isPrivate'] == true), isFalse);
 
       expect(areas, hasLength(1));
       expect((areas.first['area']! as Map)['platform'], 'huya');
-      expect(areas.any((a) => (a['area']! as Map)['platform'] == 'chaturbate'), isFalse);
+    });
+
+    test('exportDelta uses global private identities for tags and room_tags', () async {
+      final store = await memoryStore();
+      final publicRoom = LiveRoom(platform: 'bilibili', roomId: 'public-room');
+      final privateRoom = LiveRoom(platform: 'huya', roomId: 'private-room-secret', isPrivate: true);
+      final adultRoom = LiveRoom(platform: 'douyu', roomId: 'adult-room-secret', restriction: LiveRestriction.adult);
+      await store.follows.add(publicRoom);
+      await store.follows.add(privateRoom);
+      await store.history.record(adultRoom);
+      final publicTag = (await store.tags.add('Public tag'))!;
+      final privateTag = (await store.tags.add('private-tag-secret'))!;
+      final mixedTag = (await store.tags.add('mixed-tag-secret'))!;
+      await store.tags.setTagsOf(publicRoom, [publicTag.id, mixedTag.id]);
+      await store.tags.setTagsOf(privateRoom, [privateTag.id, mixedTag.id]);
+      await store.database.run('UPDATE follows SET updated_at = CASE WHEN identity = ? THEN 1 ELSE 2 END', [
+        privateRoom.identityKey,
+      ]);
+      await store.database.run('UPDATE history SET updated_at = 1');
+      await store.database.run('UPDATE tags SET updated_at = 2');
+      await store.database.run('UPDATE room_tags SET updated_at = 2');
+
+      final delta = await store.syncManager.exportDelta(sinceHlc: 1);
+      final encoded = jsonEncode(delta);
+      final tags = (delta['tags']! as List).cast<Map<String, Object?>>();
+      final roomTags = (delta['roomTags']! as List).cast<Map<String, Object?>>();
+
+      expect(delta['follows'], hasLength(1));
+      expect(delta['history'], isEmpty);
+      expect(tags.map((tag) => tag['name']), ['Public tag']);
+      expect(roomTags, hasLength(1));
+      expect(roomTags.single['room'], publicRoom.identityKey);
+      expect(roomTags.single['tagId'], publicTag.id);
+      expect(encoded, isNot(contains('private-room-secret')));
+      expect(encoded, isNot(contains('adult-room-secret')));
+      expect(encoded, isNot(contains('private-tag-secret')));
+      expect(encoded, isNot(contains('mixed-tag-secret')));
+      await store.close();
+    });
+
+    test('legacy isNsfw room JSON stays private on export', () async {
+      final store = await memoryStore();
+      final room = LiveRoom(platform: 'huya', roomId: 'legacy-private').toJson()..['isNsfw'] = true;
+      await store.database.run(
+        'INSERT INTO follows (identity, position, room, sync_id, updated_at, is_deleted) VALUES (?, 0, ?, ?, ?, 0)',
+        [
+          LiveRoom.identityKeyFor(platform: 'huya', roomId: 'legacy-private'),
+          jsonEncode(room),
+          generateUuidV7(),
+          hybridLogicalClock(),
+        ],
+      );
+
+      final delta = await store.syncManager.exportDelta();
+      final backup = await BackupService(store).exportAll();
+      expect(delta['follows'], isEmpty);
+      expect((backup['favorite']! as Map)['favoriteRooms']! as List, isEmpty);
+      expect(jsonEncode(backup), isNot(contains('legacy-private')));
+      await store.close();
+    });
+
+    test('extra private IPTV identities filter legacy rooms and areas in both directions', () async {
+      final store = await memoryStore();
+      final privateRoom = LiveRoom(platform: 'iptv', roomId: 'secret-channel', nick: 'Local secret');
+      final publicRoom = LiveRoom(platform: 'iptv', roomId: 'public-channel', nick: 'Public');
+      const privateArea = LiveArea(
+        platform: 'iptv',
+        areaType: 'secret-list',
+        areaId: 'secret-channel',
+        areaName: 'Local secret area',
+      );
+      const publicArea = LiveArea(platform: 'iptv', areaType: 'public-list', areaId: 'public-channel');
+      await store.follows.add(privateRoom);
+      await store.follows.add(publicRoom);
+      await store.history.record(privateRoom);
+      await store.followAreas.add(privateArea);
+      await store.followAreas.add(publicArea);
+      final manager = LocalFirstSyncManager(
+        store,
+        extraPrivateIdentities: () async => (roomKeys: {privateRoom.identityKey}, areaKeys: {privateArea.identityKey!}),
+      );
+
+      final delta = await manager.exportDelta();
+      final follows = (delta['follows']! as List).cast<Map<String, Object?>>();
+      final areas = (delta['followAreas']! as List).cast<Map<String, Object?>>();
+      expect(follows.single['identity'], publicRoom.identityKey);
+      expect(delta['history'], isEmpty);
+      expect(areas.single['identity'], publicArea.identityKey);
+      expect(jsonEncode(delta), isNot(contains('secret-channel')));
+      expect(jsonEncode(delta), isNot(contains('secret-list')));
+
+      final updatedAt = hybridLogicalClock() + 1000000;
+      final incoming = <String, Object?>{
+        'follows': [
+          {
+            'identity': privateRoom.identityKey,
+            'room': LiveRoom(platform: 'iptv', roomId: 'secret-channel', nick: 'Injected').toJson(),
+            'updatedAt': updatedAt,
+            'isDeleted': true,
+          },
+        ],
+        'history': [
+          {
+            'identity': privateRoom.identityKey,
+            'room': LiveRoom(platform: 'iptv', roomId: 'secret-channel', nick: 'Injected').toJson(),
+            'updatedAt': updatedAt,
+          },
+        ],
+        'followAreas': [
+          {
+            'identity': privateArea.identityKey,
+            'area': const LiveArea(
+              platform: 'iptv',
+              areaType: 'secret-list',
+              areaId: 'secret-channel',
+              areaName: 'Injected',
+            ).toJson(),
+            'updatedAt': updatedAt,
+            'isDeleted': true,
+          },
+        ],
+      };
+      expect(await manager.applyDelta(incoming), 0);
+      expect((await store.follows.all()).singleWhere((room) => room.roomId == 'secret-channel').nick, 'Local secret');
+      expect((await store.history.all()).single.nick, 'Local secret');
+      expect(
+        (await store.followAreas.all()).singleWhere((area) => area.areaId == 'secret-channel').areaName,
+        'Local secret area',
+      );
+      await store.close();
     });
 
     test('applyDelta applies remote changes and enforces LWW', () async {
@@ -163,6 +290,62 @@ void main() {
       expect(reapplied, 0);
     });
 
+    test('applyDelta cannot overwrite local private rooms with public changes', () async {
+      final store = await memoryStore();
+      final privateFollow = LiveRoom(platform: 'huya', roomId: '900', nick: 'Local Follow', isPrivate: true);
+      final privateHistory = LiveRoom(
+        platform: 'douyu',
+        roomId: '901',
+        nick: 'Local History',
+        restriction: LiveRestriction.adult,
+      );
+      await store.follows.add(privateFollow);
+      await store.history.record(privateHistory);
+      final updatedAt = hybridLogicalClock() + 1000000;
+      final incomingPrivate = LiveRoom(platform: 'huya', roomId: '902', isPrivate: true);
+      final delta = <String, Object?>{
+        'follows': [
+          {
+            'identity': privateFollow.identityKey,
+            'room': LiveRoom(platform: 'huya', roomId: '900', nick: 'Injected Follow').toJson(),
+            'updatedAt': updatedAt,
+            'isDeleted': true,
+          },
+          {
+            'identity': incomingPrivate.identityKey,
+            'room': incomingPrivate.toJson(),
+            'updatedAt': updatedAt,
+            'isDeleted': false,
+          },
+          {
+            'identity': incomingPrivate.identityKey,
+            'room': LiveRoom(platform: 'huya', roomId: '902', nick: 'Injected Public Duplicate').toJson(),
+            'updatedAt': updatedAt,
+            'isDeleted': false,
+          },
+        ],
+        'history': [
+          {
+            'identity': privateHistory.identityKey,
+            'room': LiveRoom(platform: 'douyu', roomId: '901', nick: 'Injected History').toJson(),
+            'updatedAt': updatedAt,
+            'isDeleted': false,
+          },
+        ],
+      };
+
+      expect(await store.syncManager.applyDelta(delta), 0);
+      final follows = await store.follows.all();
+      final history = await store.history.all();
+      expect(follows, hasLength(1));
+      expect(follows.single.isPrivate, isTrue);
+      expect(follows.single.nick, 'Local Follow');
+      expect(history, hasLength(1));
+      expect(history.single.effectiveRestriction, LiveRestriction.adult);
+      expect(history.single.nick, 'Local History');
+      await store.close();
+    });
+
     test('exportEncryptedDelta and applyEncryptedDelta roundtrip', () async {
       final storeSender = await memoryStore();
       final storeReceiver = await memoryStore();
@@ -175,10 +358,7 @@ void main() {
       expect(encryptedBytes, isNotEmpty);
 
       // Decrypt and apply on receiver
-      final modifiedCount = await storeReceiver.syncManager.applyEncryptedDelta(
-        encryptedBytes,
-        syncPassphrase,
-      );
+      final modifiedCount = await storeReceiver.syncManager.applyEncryptedDelta(encryptedBytes, syncPassphrase);
 
       expect(modifiedCount, 1);
       final receivedFollows = await storeReceiver.follows.all();
@@ -186,15 +366,15 @@ void main() {
       expect(receivedFollows.first.roomId, '520');
     });
 
-    test('BackupService exportAll and exportFollows 100% exclude NSFW', () async {
+    test('BackupService exportAll and exportFollows 100% exclude private content', () async {
       final store = await memoryStore();
       final backup = BackupService(store);
 
       await store.follows.add(LiveRoom(platform: 'bilibili', roomId: '1', nick: 'Bili'));
-      await store.follows.add(LiveRoom(platform: 'stripchat', roomId: '2', nick: 'Strip'));
+      await store.follows.add(LiveRoom(platform: 'huya', roomId: '2', nick: 'Private', isPrivate: true));
 
       await store.history.record(LiveRoom(platform: 'douyu', roomId: '3', nick: 'Douyu'));
-      await store.history.record(LiveRoom(platform: 'chaturbate', roomId: '4', nick: 'Chaturbate'));
+      await store.history.record(LiveRoom(platform: 'huya', roomId: '4', nick: 'Private', isPrivate: true));
 
       final allBackup = await backup.exportAll();
       final favSection = allBackup['favorite']! as Map<String, Object?>;

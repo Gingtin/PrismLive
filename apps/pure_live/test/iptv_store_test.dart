@@ -173,9 +173,11 @@ void main() {
     final guide = await importer.importGuide(bytes: utf8.encode(_guide), name: 'zsdc', source: 'https://f/epg.xml');
     expect(guide.status, IptvImportStatus.imported);
     selected = guide.id!;
-    expect((await importer.importPlaylistText(_playlist, 'cn.m3u')).status, IptvImportStatus.imported);
+    expect((await importer.importPlaylistText(_playlist, 'cn.m3u', isPrivate: true)).status, IptvImportStatus.imported);
     final playlist = (await library.playlists()).single;
+    expect(playlist.isPrivate, isTrue);
     final channels = await library.channels(playlist.id);
+    expect(channels.every((channel) => channel.isPrivate), isTrue);
     final mappings = await library.mappings(playlist.id);
     expect(mappings, isNotEmpty);
     await store.close();
@@ -205,7 +207,10 @@ void main() {
 
     // A sync after the reopen keeps the ids and follows the file order.
     importer = importerOver(library);
-    expect((await importer.importPlaylistText(_reordered, 'cn.m3u', force: true)).status, IptvImportStatus.imported);
+    expect(
+      (await importer.importPlaylistText(_reordered, 'cn.m3u', force: true, isPrivate: true)).status,
+      IptvImportStatus.imported,
+    );
     final current = (await library.playlists()).single;
     expect(
       [for (final channel in await library.channels(current.id)) channel.id],
@@ -227,6 +232,51 @@ void main() {
     expect(await library.channels(current.id), isEmpty);
     expect(await store.meta.get(StoreIptvLibrary.schemaKey), '${StoreIptvLibrary.schemaVersion}');
     await store.close();
+  });
+
+  test('IPTV schema v1 upgrades legacy private playlist and channel markers without losing rows', () async {
+    final initial = await LiveStore.open(directory, cipher: FakeCipher());
+    await initial.meta.set(StoreIptvLibrary.schemaKey, '1');
+    await initial.close();
+
+    sqlite3.open(p.join(directory.path, LiveStore.fileName))
+      ..execute(
+        'CREATE TABLE iptv_playlists (id TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, name TEXT NOT NULL, '
+        'format TEXT NOT NULL, source TEXT NOT NULL, sort_order INTEGER NOT NULL, last_refresh INTEGER, '
+        'created_at INTEGER, auto_update INTEGER NOT NULL)',
+      )
+      ..execute(
+        'CREATE TABLE iptv_channels (id TEXT NOT NULL PRIMARY KEY, playlist_id TEXT NOT NULL, position INTEGER NOT NULL, '
+        'name TEXT NOT NULL, stream_url TEXT NOT NULL, tvg_id TEXT, tvg_name TEXT, tvg_logo TEXT, group_title TEXT, '
+        'channel_number INTEGER, stream_type TEXT NOT NULL, catchup_mode TEXT, catchup_source TEXT, catchup_days REAL, '
+        'catchup_correction_hours REAL, http_headers TEXT, favorite INTEGER NOT NULL, hidden INTEGER NOT NULL, '
+        'sort_order INTEGER NOT NULL, auto_update INTEGER NOT NULL)',
+      )
+      ..execute(
+        'INSERT INTO iptv_playlists (id, position, name, format, source, sort_order, auto_update) '
+        "VALUES ('legacy', 0, 'legacy', 'm3u', 'https://f/index.nsfw.m3u', 0, 1)",
+      )
+      ..execute(
+        'INSERT INTO iptv_playlists (id, position, name, format, source, sort_order, auto_update) '
+        "VALUES ('public', 1, 'public', 'm3u', 'https://f/public.m3u', 0, 1)",
+      )
+      ..execute(
+        'INSERT INTO iptv_channels (id, playlist_id, position, name, stream_url, group_title, stream_type, favorite, hidden, sort_order, auto_update) '
+        "VALUES ('private-channel', 'legacy', 0, 'Private', 'https://f/private', 'xxx', 'live', 0, 0, 0, 1)",
+      )
+      ..execute(
+        'INSERT INTO iptv_channels (id, playlist_id, position, name, stream_url, group_title, stream_type, favorite, hidden, sort_order, auto_update) '
+        "VALUES ('public-channel', 'public', 1, 'Public', 'https://f/public', 'News', 'live', 0, 0, 0, 1)",
+      )
+      ..close();
+
+    final store = await LiveStore.open(directory, cipher: FakeCipher());
+    addTearDown(store.close);
+    final library = StoreIptvLibrary(store);
+    expect((await library.playlists()).firstWhere((playlist) => playlist.id == 'legacy').isPrivate, isTrue);
+    final channels = await library.channels('legacy');
+    expect(channels.where((channel) => channel.isPrivate).map((channel) => channel.id), ['private-channel']);
+    expect(await store.meta.get(StoreIptvLibrary.schemaKey), '${StoreIptvLibrary.schemaVersion}');
   });
 
   test("3.x's pure_live_tv.db is imported once, read-only, with its channel ids", () async {

@@ -7,6 +7,7 @@ import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/startup.dart';
 import 'package:pure_live/features/account/account_services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/shared/rooms/room_cards.dart';
@@ -21,11 +22,13 @@ LiveRoom _room({
   String id = '1',
   LiveStatus status = LiveStatus.live,
   LiveRestriction? restriction,
+  bool isPrivate = false,
   DateTime? startedAt,
   String title = 'title',
 }) => LiveRoom(
   platform: platform,
   roomId: id,
+  isPrivate: isPrivate,
   title: title,
   nick: 'anchor',
   link: 'https://www.douyu.com/$id',
@@ -127,6 +130,7 @@ void main() {
       WidgetTester tester, {
       List<RoomMenuAction> actions = const [],
       Size size = const Size(393, 852),
+      LiveRoom? room,
     }) async {
       tester.view
         ..physicalSize = size
@@ -148,7 +152,7 @@ void main() {
             home: Scaffold(
               body: Builder(
                 builder: (context) => TextButton(
-                  onPressed: () => showRoomMenu(context, store: store, room: _room(), actions: actions),
+                  onPressed: () => showRoomMenu(context, store: store, room: room ?? _room(), actions: actions),
                   child: const Text('open menu'),
                 ),
               ),
@@ -163,6 +167,18 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pumpAndSettle();
     }
+
+    testWidgets('private mode: locking closes an open private room menu', (tester) async {
+      PrivateModeManager.instance.unlockForTesting();
+      addTearDown(PrivateModeManager.instance.lock);
+      await pumpMenu(tester, room: _room(isPrivate: true));
+      await tester.tap(find.text('open menu'));
+      await settle(tester);
+      expect(find.byKey(const ValueKey('room-menu')), findsOneWidget);
+      PrivateModeManager.instance.lock();
+      await settle(tester);
+      expect(find.byKey(const ValueKey('room-menu')), findsNothing);
+    });
 
     testWidgets('U.4a c10, c11: the dialog: streamer, platform and room, the title, share and tags, close and follow', (
       tester,

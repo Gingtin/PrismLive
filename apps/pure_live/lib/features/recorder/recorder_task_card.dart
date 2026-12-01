@@ -280,7 +280,13 @@ class _RecorderTaskCardState extends State<RecorderTaskCard> {
                       onStop: () => run(actions.stop),
                       onLimit: actions.limit,
                       // "播放" while the file is there (the panel's rule).
-                      onPlay: output != null ? () => unawaited(playRecording(output)) : null,
+                      onPlay: output != null
+                          ? () {
+                              if (widget.task() case final task?) {
+                                unawaited(playRecording(output, isPrivate: recordTaskIsPrivate(task)));
+                              }
+                            }
+                          : null,
                       onFolder: () {
                         if (widget.task() case final task?) actions.folder(task);
                       },

@@ -12,6 +12,8 @@ import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/live_play/buttons/record_button.dart';
 import 'package:pure_live/features/live_play/player/recording_badge.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/recorder/logic/recorder_view.dart';
 import 'package:pure_live/features/recorder/recorder_page.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
@@ -27,7 +29,14 @@ final class _NoFfmpeg implements FfmpegRunner {
   Future<FfmpegExecution> start(List<String> arguments) => throw UnsupportedError('no FFmpeg in tests');
 }
 
-RecordTask _task(String roomId, RecordStatus status, {String? stage, String? error, String nick = '主播'}) => RecordTask(
+RecordTask _task(
+  String roomId,
+  RecordStatus status, {
+  String? stage,
+  String? error,
+  String nick = '主播',
+  bool isPrivate = false,
+}) => RecordTask(
   taskId: 'bilibili_$roomId',
   roomId: roomId,
   platform: 'bilibili',
@@ -36,6 +45,7 @@ RecordTask _task(String roomId, RecordStatus status, {String? stage, String? err
   avatar: '',
   cover: '',
   createTime: DateTime(2026, 9, 1, 20, 30),
+  isPrivate: isPrivate,
   status: status,
   lastErrorStage: stage,
   lastError: error,
@@ -355,6 +365,45 @@ void main() {
     ], reason: 'preparing is not "录制中" any more');
     expect(recordJoinProgress(_task('1', RecordStatus.processing)..mergeProgress = double.nan), isNull);
     expect(recordJoinProgress(_task('1', RecordStatus.processing)..mergeProgress = 1.2), 1);
+  });
+
+  test('private mode: recording centre filters only the visible tasks and keeps real slot accounting', () {
+    final tasks = [_task('public', RecordStatus.stopped), _task('private', RecordStatus.running, isPrivate: true)];
+    expect(visibleRecordTasks(tasks, unlocked: false), [tasks.first]);
+    expect(visibleRecordTasks(tasks, unlocked: true), tasks);
+    expect(recorderCounts(recorderStates(visibleRecordTasks(tasks, unlocked: false), capacity: 1)).all, 1);
+    expect(recordSlotsInUse(tasks), 1);
+  });
+
+  testWidgets('private mode: the recording centre hides private tasks while locked and restores them on unlock', (
+    tester,
+  ) async {
+    PrivateModeManager.instance.unlockForTesting();
+    addTearDown(PrivateModeManager.instance.lock);
+    await _pump(
+      tester,
+      (route) => RecorderPage(route: route),
+      tasks: [
+        _task('public', RecordStatus.stopped, nick: '公开主播'),
+        _task('private', RecordStatus.stopped, nick: '私密主播', isPrivate: true),
+      ],
+    );
+    expect(find.text('私密主播'), findsOneWidget);
+    PrivateModeManager.instance.lock();
+    await _settle(tester);
+    expect(find.text('私密主播'), findsNothing);
+    expect(find.text('公开主播'), findsOneWidget);
+    expect(
+      (tester.widget<Text>(find.byKey(const ValueKey('recorder-filter-all-label'))).textSpan!).toPlainText(),
+      contains('1'),
+    );
+    PrivateModeManager.instance.unlockForTesting();
+    await _settle(tester);
+    expect(find.text('私密主播'), findsOneWidget);
+    expect(
+      (tester.widget<Text>(find.byKey(const ValueKey('recorder-filter-all-label'))).textSpan!).toPlainText(),
+      contains('2'),
+    );
   });
 
   testWidgets('without FFmpeg the centre says recording is unavailable', (tester) async {

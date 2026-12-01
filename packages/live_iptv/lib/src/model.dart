@@ -39,7 +39,7 @@ final class IptvEntry {
     this.catchupDays,
     this.catchupCorrectionHours,
     Map<String, String> httpHeaders = const {},
-    this.isNsfw = false,
+    this.isPrivate = false,
   }) : httpHeaders = HttpHeaderPolicy.normalize(httpHeaders);
 
   /// Display name.
@@ -81,8 +81,8 @@ final class IptvEntry {
   /// Request headers the stream needs, normalized (lower-case names).
   final Map<String, String> httpHeaders;
 
-  /// Whether this entry contains adult / NSFW content.
-  final bool isNsfw;
+  /// Whether this entry belongs to user-added private content.
+  final bool isPrivate;
 
   /// The best display name: `tvg-name`, else [name].
   String get displayName => tvgName ?? name;
@@ -102,7 +102,7 @@ final class IptvEntry {
     double? catchupDays,
     double? catchupCorrectionHours,
     Map<String, String>? httpHeaders,
-    bool? isNsfw,
+    bool? isPrivate,
   }) => IptvEntry(
     name: name ?? this.name,
     streamUrl: streamUrl ?? this.streamUrl,
@@ -117,7 +117,7 @@ final class IptvEntry {
     catchupDays: catchupDays ?? this.catchupDays,
     catchupCorrectionHours: catchupCorrectionHours ?? this.catchupCorrectionHours,
     httpHeaders: httpHeaders ?? this.httpHeaders,
-    isNsfw: isNsfw ?? this.isNsfw,
+    isPrivate: isPrivate ?? this.isPrivate,
   );
 
   /// Every field, for de-duplicating identical lines.
@@ -135,7 +135,7 @@ final class IptvEntry {
     catchupDays,
     catchupCorrectionHours,
     HttpHeaderPolicy.encode(httpHeaders),
-    isNsfw,
+    isPrivate,
   ]);
 }
 
@@ -164,8 +164,8 @@ final class IptvChannel {
   /// What the playlist says.
   final IptvEntry entry;
 
-  /// Whether this channel represents adult / NSFW content.
-  bool get isNsfw => entry.isNsfw;
+  /// Whether this channel belongs to user-added private content.
+  bool get isPrivate => entry.isPrivate;
 
   /// 3.x column, kept across syncs (no 3.x screen sets it).
   final bool favorite;
@@ -249,7 +249,7 @@ final class IptvPlaylist {
     this.lastRefresh,
     this.createdAt,
     this.autoUpdate = true,
-    this.isNsfw = false,
+    this.isPrivate = false,
   });
 
   /// The built-in "hot" playlist behind the recommendations (3.x
@@ -281,8 +281,8 @@ final class IptvPlaylist {
   /// Whether automatic sync may refresh it.
   final bool autoUpdate;
 
-  /// Whether this playlist contains adult / NSFW channels.
-  final bool isNsfw;
+  /// Whether this playlist contains user-added private channels.
+  final bool isPrivate;
 
   /// Whether [source] is a network URL.
   bool get isRemote => isHttpUrl(source);
@@ -297,7 +297,7 @@ final class IptvPlaylist {
     String? source,
     DateTime? lastRefresh,
     bool? autoUpdate,
-    bool? isNsfw,
+    bool? isPrivate,
   }) => IptvPlaylist(
     id: id,
     name: name ?? this.name,
@@ -307,7 +307,7 @@ final class IptvPlaylist {
     lastRefresh: lastRefresh ?? this.lastRefresh,
     createdAt: createdAt,
     autoUpdate: autoUpdate ?? this.autoUpdate,
-    isNsfw: isNsfw ?? this.isNsfw,
+    isPrivate: isPrivate ?? this.isPrivate,
   );
 
   @override
@@ -321,10 +321,10 @@ final class IptvPlaylist {
       other.lastRefresh == lastRefresh &&
       other.createdAt == createdAt &&
       other.autoUpdate == autoUpdate &&
-      other.isNsfw == isNsfw;
+      other.isPrivate == isPrivate;
 
   @override
-  int get hashCode => Object.hash(id, name, format, source, sortOrder, lastRefresh, createdAt, autoUpdate, isNsfw);
+  int get hashCode => Object.hash(id, name, format, source, sortOrder, lastRefresh, createdAt, autoUpdate, isPrivate);
 }
 
 /// A saved programme guide source (3.x's `EpgSources` row).

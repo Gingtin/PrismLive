@@ -20,6 +20,8 @@ import 'package:pure_live/app/desktop/tray.dart';
 import 'package:pure_live/app/desktop/uninstall_shutdown.dart';
 import 'package:pure_live/app/launch_args.dart';
 import 'package:pure_live/app/recording.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_observer.dart';
@@ -107,6 +109,7 @@ abstract final class DesktopWindow {
   /// it right away. Says "新窗口启动失败，请重试" and returns false when the
   /// window did not start.
   static Future<bool> openNewWindow({LiveRoom? room}) async {
+    if (room != null && !isRoomVisible(room)) return false;
     final launcher = newWindowLauncher;
     if (launcher == null) return false;
     try {
@@ -374,6 +377,7 @@ final class DesktopShell with WindowListener {
       });
     }
     liveRouteObserver.topPage.addListener(_retitle);
+    PrivateModeManager.instance.addListener(_retitle);
     if (_dataRoot case final root?) _shared = SharedDataWatch(_store, root)..start();
     if (primary) {
       // The Mac's menu bar icon can be turned off (A18.2 c7, K2).
@@ -537,9 +541,13 @@ final class DesktopShell with WindowListener {
     );
   }
 
-  /// The window's name follows the room on top (c11).
+  /// The window's name follows the room on top (c11), never a locked
+  /// private room.
   void _retitle() {
-    final title = nativeWindowTitle(i18nOr('app_name', 'PureLive'), roomNameOf(liveRouteObserver.topPage.value));
+    final page = liveRouteObserver.topPage.value;
+    final room = page?.arguments;
+    final roomName = room is LiveRoom && isRoomVisible(room) ? roomNameOf(page) : null;
+    final title = nativeWindowTitle(i18nOr('app_name', 'PureLive'), roomName);
     if (title == _title) return;
     _title = title;
     unawaited(windowManager.setTitle(title).catchError((Object _) {}));
@@ -646,6 +654,7 @@ final class DesktopShell with WindowListener {
     windowManager.removeListener(this);
     _exitListener?.dispose();
     liveRouteObserver.topPage.removeListener(_retitle);
+    PrivateModeManager.instance.removeListener(_retitle);
     _saveTimer?.cancel();
     await _settings?.cancel();
     await _recordings?.cancel();

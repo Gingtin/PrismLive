@@ -11,6 +11,9 @@ import 'package:pure_live/features/live_play/logic/mini_window.dart';
 import 'package:pure_live/features/live_play/logic/reconnect_watch.dart';
 import 'package:pure_live/features/live_play/logic/room_controller.dart';
 import 'package:pure_live/features/live_play/logic/room_orientation.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/platform/overlay_window.dart';
 import 'package:pure_live/routes/route_observer.dart';
 import 'package:pure_live/routes/route_path.dart';
 
@@ -201,11 +204,20 @@ final class FloatingRoom extends ChangeNotifier {
   void _attachRoutes() {
     if (_routesAttached) return;
     _routesAttached = true;
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     liveRouteObserver.addListener((event) {
       // 3.x closed the floating window when multi-view opened
       // (`multiview_controller.dart:281-282`).
       if (event.kind == RouteEventKind.push && event.name == RoutePath.kMultiview) unawaited(close());
     });
+  }
+
+  void _privateModeChanged() {
+    final runtime = _runtime;
+    if (runtime == null || isRoomVisible(runtime.controller.room)) return;
+    if (OverlayWindow.active.value) unawaited(OverlayWindow.close());
+    if (PictureInPicture.active.value) unawaited(PictureInPicture.closeTask());
+    unawaited(close());
   }
 
   /// Where the picture was on screen when the room page handed its room
@@ -225,7 +237,7 @@ final class FloatingRoom extends ChangeNotifier {
   /// where the room page showed the picture (the window comes out of it).
   void show(RoomRuntime runtime, {Rect? from}) {
     if (identical(runtime, _runtime)) return;
-    if (!canShow) {
+    if (!isRoomVisible(runtime.controller.room) || !canShow) {
       unawaited(_release(runtime));
       return;
     }
@@ -241,7 +253,7 @@ final class FloatingRoom extends ChangeNotifier {
   /// nothing of [room] floats.
   RoomRuntime? claim(LiveRoom room) {
     final runtime = _runtime;
-    if (runtime == null) return null;
+    if (runtime == null || !isRoomVisible(room)) return null;
     _runtime = null;
     notifyListeners();
     if (runtime.holds(room) && !runtime.disposed) return runtime;

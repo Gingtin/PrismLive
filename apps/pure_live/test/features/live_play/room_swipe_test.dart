@@ -207,7 +207,7 @@ void main() {
         _room('7'),
       ]);
       expect(arguments, isA<LiveRoomArgs>());
-      final args = arguments as LiveRoomArgs;
+      final args = arguments! as LiveRoomArgs;
       expect(args.room, room);
       expect(args.playlist.map((item) => item.roomId), ['5', '6', '7'], reason: 'retired platforms and no id left out');
       expect(AppNavigator.liveRoomArguments(room, const []), same(room));

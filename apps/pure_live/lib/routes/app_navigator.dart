@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart' show AppToast;
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/rooms/room_identity.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// How a short message is shown (3.x `ToastUtil.show`); the app sets it to
@@ -120,16 +122,36 @@ abstract final class AppNavigator {
     return room;
   }
 
-  /// The live room's route arguments: [room] with the usable rooms of
+  /// Resolves a room against local privacy metadata before navigation. The app
+  /// installs one process-wide resolver for launch, shortcut, and swipe opens.
+  static RoomPrivacyResolver? roomResolver;
+
+  /// The room's route arguments: [room] with the visible, usable rooms of
   /// [playlist] (U.2b2), or [room] alone when that leaves nothing to switch
-  /// to.
-  static Object liveRoomArguments(LiveRoom room, List<LiveRoom> playlist) {
+  /// to. Null means [room] must not be shown in the current private mode.
+  static Object? liveRoomArguments(LiveRoom room, List<LiveRoom> playlist) {
+    if (!isRoomVisible(room)) return null;
     final playable = [
-      for (final item in playlist)
+      for (final item in visibleRooms(playlist))
         if (_usable(item)) item,
     ];
     final others = playable.where((item) => !item.hasSameIdentity(room));
     return others.isEmpty ? room : LiveRoomArgs(room: room, playlist: List.unmodifiable(playable));
+  }
+
+  /// Resolves the room and every swipe target against local privacy metadata
+  /// before building route arguments. Hidden or unverifiable targets are left
+  /// out; an unverifiable current room is rejected.
+  static Future<Object?> resolveLiveRoomArguments(LiveRoom room, List<LiveRoom> playlist) async {
+    final resolved = await _resolveRoom(room);
+    if (resolved == null) return null;
+    if (roomResolver == null) return liveRoomArguments(resolved, playlist);
+    final resolvedPlaylist = <LiveRoom>[];
+    for (final item in playlist) {
+      final candidate = await _resolveRoom(item);
+      if (candidate != null) resolvedPlaylist.add(candidate);
+    }
+    return liveRoomArguments(resolved, resolvedPlaylist);
   }
 
   /// Opens the live room (3.x `toLiveRoomDetail`); a second call while one
@@ -138,14 +160,20 @@ abstract final class AppNavigator {
   /// from, in its order (U.2b2: the portrait fullscreen swipes through it).
   static Future<void> toLiveRoomDetail({required LiveRoom liveRoom, List<LiveRoom> playlist = const []}) async {
     if (_openingLiveRoom) return;
-    final room = _openable(liveRoom);
-    if (room == null) return;
+    if (!_usable(liveRoom)) {
+      _openable(liveRoom);
+      return;
+    }
     _openingLiveRoom = true;
     try {
+      final args = await resolveLiveRoomArguments(liveRoom, playlist);
+      if (args == null) return;
+      final room = _openable(args is LiveRoomArgs ? args.room : args as LiveRoom);
+      if (room == null) return;
       // 3.x awaited `Get.toNamed`, which completes when the room closes, so
       // it ignored every other room while one was open. Here a second tap
       // is ignored only while the room's page is coming in.
-      unawaited(toNamed<void>(RoutePath.kLivePlay, arguments: liveRoomArguments(room, playlist)));
+      unawaited(toNamed<void>(RoutePath.kLivePlay, arguments: args));
     } on Object catch (error, stack) {
       log('Open live room failed', name: 'AppNavigator', error: error, stackTrace: stack);
       toast(i18n('get_room_info_failed_retry'));
@@ -160,9 +188,27 @@ abstract final class AppNavigator {
   /// Replaces the current live room with [liveRoom] (3.x
   /// `offAndToRoomDetail`).
   static Future<void> offAndToRoomDetail({required LiveRoom liveRoom}) async {
-    final room = _openable(liveRoom);
+    final args = await resolveLiveRoomArguments(liveRoom, const []);
+    if (args == null) return;
+    final room = _openable(args is LiveRoomArgs ? args.room : args as LiveRoom);
     if (room == null) return;
-    unawaited(offAndToNamed<void>(RoutePath.kLivePlay, arguments: room));
+    unawaited(offAndToNamed<void>(RoutePath.kLivePlay, arguments: args));
+  }
+
+  static Future<LiveRoom?> _resolveRoom(LiveRoom room) async {
+    try {
+      LiveRoom? resolved = room;
+      if (roomResolver case final resolve?) {
+        resolved = await resolve(room);
+      }
+      if (resolved == null || !resolved.hasSameIdentity(room) || !isRoomVisible(resolved)) {
+        return null;
+      }
+      return resolved;
+    } on Object {
+      // A failed local identity lookup must not fall back to an unverified room.
+      return null;
+    }
   }
 
   /// Opens multi-view (3.x `toMultiview`).

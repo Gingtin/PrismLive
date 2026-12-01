@@ -3,8 +3,12 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
+import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/routes/route_path.dart';
 import 'package:pure_live/shared/record/recording_player_page.dart';
 
 import '../features/live_play/live_play_support.dart';
@@ -50,6 +54,52 @@ void main() {
     expect(Uri.parse(recordingUrl('/sdcard/Records/老实憨厚的笑笑/a b.mp4')).toFilePath(), '/sdcard/Records/老实憨厚的笑笑/a b.mp4');
     expect(recordingPositionKey('/a/b.mp4'), recordingPositionKey('/a/b.mp4'));
     expect(recordingPositionKey('/a/b.mp4'), isNot(recordingPositionKey('/a/c.mp4')));
+  });
+
+  testWidgets('private mode: locking stops a private recording and closes its page', (tester) async {
+    currentStrings = await tester.runAsync(loadStrings);
+    final services = (await tester.runAsync(testServices))!;
+    addTearDown(() => tester.runAsync(services.close));
+    final engine = FakeEngine();
+    final router = GoRouter(
+      initialLocation: '/recording',
+      routes: [
+        GoRoute(
+          path: RoutePath.kInitial,
+          builder: (_, _) => const Scaffold(body: Text('home')),
+        ),
+        GoRoute(
+          path: '/recording',
+          builder: (_, _) => const RecordingPlayerPage(files: ['/private/a.mp4'], index: 0, isPrivate: true),
+        ),
+      ],
+    );
+    AppNavigator.router = router;
+    addTearDown(() {
+      AppNavigator.router = null;
+      router.dispose();
+      PrivateModeManager.instance.lock();
+    });
+    PrivateModeManager.instance.unlockForTesting();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          appServicesProvider.overrideWithValue(services),
+          playbackSessionFactoryProvider.overrideWithValue(({config}) => fakeSession(engine)),
+        ],
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+    expect(engine.opens, hasLength(1));
+    expect(find.text('a.mp4'), findsOneWidget);
+
+    PrivateModeManager.instance.lock();
+    await tester.pumpAndSettle();
+    expect(engine.stops, greaterThan(0));
+    expect(find.text('home'), findsOneWidget);
+    expect(find.byType(RecordingPlayerPage), findsNothing);
   });
 
   testWidgets('V01.8: the player shows the seek bar, speed and the other recordings of the room', (tester) async {

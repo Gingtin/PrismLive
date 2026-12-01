@@ -1,7 +1,8 @@
 # 棱镜直播 (PrismLive) 软件运行与架构状态报告 (PROJECT_STATUS.md)
 
 > **文档性质**：本项目全局动态状态白皮书。每次进行功能演进、架构重构、缺陷修复或质量巡检时，均需**实时同步更新此文件**，记录最新软件运行状态、模块健康度与工程门禁数据。  
-> **更新时间**：2026-11-24  
+> **更新时间**：2026-11-30
+> **当前变更**：L01.5 私密模式与用户添加内容（开发中，待真机验证；未提交）
 > **当前软件名称**：**棱镜直播 (PrismLive)**（全库已彻底统一，零历史遗留旧名）  
 > **当前版本基线**：5.6.5+ / 4.x NextGen Master Spec 2.0 对齐  
 > **代码仓库**：`https://github.com/Gingtin/PrismLive.git` (`master` 分支)
@@ -16,11 +17,11 @@
 | **ARMv8 (arm64-v8a) 专项构建** | 完整编译 Rust 原生底座 (`aarch64-linux-android`) 并打包进独立 64 位 APK | `tools/release/build_armv8.ps1` & `just build-armv8` | ✅ **Rust 核心成功打出 `libpurelive_core_rs.so` (2.51MB)；Flutter 纯 64 位 Release APK (94.45MB) 构建通过，已导出至 `build/release/PrismLive-arm64-v8a-release.apk`** |
 | **安装包体积基线** | 严密追踪各 ABI 产物体积，为 Phase 2 Rust 瘦身 (<55MB) 提供对照基准 | 本地实测 Split APK 体积 | 📊 **Debug**: arm64 246.4MB / v7a 215.8MB / x86_64 240.9MB<br>📊 **Release**: arm64 94.5MB (含完整 Rust 核心) / v7a 80.6MB / x86_64 101.6MB |
 | **架构单向依赖 (DAG)** | `packages/*` 纯 Dart，严禁导入 Flutter 或反向依赖 | `python tools/arch_lint/check_architecture.py` | ✅ **0 违规，严格单向无环依赖 (DAG)** |
-| **静态分析 (Analyze)** | `apps/pure_live` + `packages/*` + `tools/*` 零报错、零告警 | `dart analyze apps/pure_live/ packages/ tools/` | ✅ **No issues found! (0 错误, 0 警告, 0 提示)** |
-| **全工作区单测覆盖** | 覆盖 core/iptv/net/store/media/bridge/runtime/cli/danmaku/privacy 核心断言 | `dart test` & `flutter test` 多包全跑 | ✅ **live_core (3758/3758) 100%**<br>✅ **live_store (131/131) 100%**<br>✅ **live_danmaku (23/23) 100%**<br>✅ **live_iptv (75/75) 100%**<br>✅ **live_net (88/88) 100%**<br>✅ **live_media (58/58) 100%**<br>✅ **live_bridge (3/3) 100%**<br>✅ **live_player / decoder_budget (8/8) 100%**<br>✅ **live_plugin_runtime (8/8) 100%**<br>✅ **purelive_core_rs (6/6) 100%**<br>✅ **live_cli (70/70) 100%**<br>✅ **stream_frame_sniffer_debounce (2/2) 100%**<br>✅ **live_ui (250/250) 100%**<br>✅ **nsfw_privacy (7/7) 100% 零暴露与全量可用性断言通过** |
-| **可用性状态机与防空壳** | 55+ 主流直播源与 13 个成人扩展源区分就绪/实验/插件扩展，严禁空壳报错入口 | `SourceSupportStatus` 枚举、插件沙箱与多重过滤 | ✅ **全量源目录完整注册；13 个成人源明确标注 proxyRequired 与 supportStatus；未就绪源在 UI 中折叠防误触** |
-| **NSFW 四重隔离与合规** | 默认零暴露，18 岁弹窗认证，PIN 保护，系统防截屏护盾与零痕迹内存 | `NsfwPrivacyManager`、`NsfwBadge`、Android `FLAG_SECURE` | ✅ **18🈲 高对比度徽标 (7.2:1) 实装；退后台黑屏防窥；锁屏/老板键内存瞬时归零** |
-| **IPTV 隐私分流源生态** | 官方成人电视频道源隔离，支持用户自定义隐私 M3U 订阅 | `curatedNsfwPresets` (`xxx.m3u`, `index.nsfw.m3u`) 与并发探针 | ✅ **未解锁 0 泄露；解锁态展示隐私分组；导入流继承 isNsfw 属性与并发测速** |
+| **静态分析 (Analyze)** | `apps/pure_live` + 本轮改动包零报错、零告警；根目录基线单独记录 | `flutter analyze --no-pub apps/pure_live` + 各包 analyze | ✅ **应用与六个改动包通过**<br>🚧 根目录仍有 `fixtures/` 与 `third_party/` 既有基线问题 |
+| **全工作区单测覆盖** | 覆盖 core/iptv/net/store/media/bridge/runtime/cli/danmaku/privacy 核心断言 | `dart test` & `flutter test` 多包全跑 | 历史全量结果见第 4 节；本轮以各包定向回归和最终门禁结果为准，不沿用旧测试计数 |
+| **可用性状态机与防空壳** | 55+ 公开直播源区分就绪/实验/插件扩展，严禁空壳报错入口 | `SourceSupportStatus` 枚举、插件沙箱与多重过滤 | ✅ **只注册公开平台；未就绪源在 UI 中折叠防误触** |
+| **私密模式隔离** | 默认零暴露，可选 PIN，系统防截屏护盾与零痕迹内存 | `PrivateModeManager`、`PrivateBadge`、Android `FLAG_SECURE` | 🚧 **源码与自动回归已改造；真机验证待完成** |
+| **IPTV 私密订阅** | 仅保留公开预设；私密订阅由用户主动添加并持久化 | schema v2 `is_private` 与导入取消机制 | 🚧 **私密订阅、频道及旧库迁移已实现；待真机验证** |
 | **6h 自动化巡检看板** | 平台可用性与 IPTV 高稳源自动化定期验活与告警 | `.github/workflows/site-probe.yml` (cron: `0 */6 * * *`) | ✅ **Node 24 工作流上线，生成 JSON/Markdown 巡检报告与产物归档** |
 | **离线用例回放库** | 离线单测与 CI 零网络秒级回归验证 | `tools/live_cli/fixtures/` & `OfflineFixtureStore` | ✅ **Bilibili / 斗鱼 / 虎牙 / 抖音 / 快手 / Twitch / YouTube / IPTV 固化离线测试** |
 | **安卓真机/模拟器验证** | Android Emulator (`127.0.0.1:16384`) 运行 `v4dev` | `flutter run -d 127.0.0.1:16384` | ✅ **UI 交互、底栏 Dock、抽屉筛选、FLAG_SECURE 防窥实机正常** |
@@ -43,24 +44,24 @@ PrismLive/
 │       └── lib/features/
 │           ├── popular/widgets/     # PinnedDock (常用置顶槽), SourcePickerSheet (智能分类抽屉)
 │           ├── command_palette/     # CommandPalette (Cmd/Ctrl + K 全局极速命令面板)
-│           ├── settings/            # 设置中心与「内容与隐私」分区 (NSFW 扩展源开关与 18 岁确认)
-│           └── privacy/             # BossKey (Cmd/Ctrl + Shift + H 老板键), NsfwPrivacyManager
+│           ├── settings/            # 设置中心与「内容与隐私」分区（私密模式与用户添加内容）
+│           └── privacy/             # BossKey (Cmd/Ctrl + Shift + H 老板键), PrivateModeManager
 ├── packages/
 │   ├── live_bridge/                 # [Pure Dart] Rust 原生底座 FFI 绑定包与单例生命周期管理
 │   ├── live_plugin_runtime/         # [Pure Dart] QuickJS-NG 签名沙箱加载器、Ed25519 验签器与 4-方法契约调度
-│   ├── live_core/                   # [Pure Dart] 领域契约、SourceDescriptor (55+主流源及13个成人扩展源可用性状态机)、解析接口
-│   ├── live_iptv/                   # [Pure Dart] M3U/TXT/EPG 解析器、并发探针、2026 GitHub 高稳推荐源及独立 NSFW 预设源
-│   ├── live_ui/                     # [Flutter] StyleSeed 2.0 Tokens、ProxyBadge、NsfwBadge (18🈲 高对比度徽标)
+│   ├── live_core/                   # [Pure Dart] 领域契约、SourceDescriptor（公开平台可用性状态机）、解析接口
+│   ├── live_iptv/                   # [Pure Dart] M3U/TXT/EPG 解析器、并发探针、公开推荐源与用户私密订阅
+│   ├── live_ui/                     # [Flutter] StyleSeed 2.0 Tokens、ProxyBadge、PrivateBadge（私密内容徽标）
 │   ├── live_net/                    # [Pure Dart] 统一网络层、代理分流模型、连接池
 │   ├── live_media/                  # [Pure Dart] 媒体控制契约与环回中继抽象
 │   ├── live_player/                 # [Flutter] 基于 libmpv (media_kit) 的精简解码与渲染
 │   ├── live_danmaku/                # [Pure Dart + Canvas] 弹幕协议解析与图集渲染层
-│   ├── live_store/                  # [Pure Dart] 本地优先存储、Drift 数据库与加密存储 (NSFW 物理隔离)
+│   ├── live_store/                  # [Pure Dart] 本地优先存储、Drift 数据库与加密存储（私密数据同步隔离）
 │   └── live_record/                 # [Pure Dart] 录制契约与调度 (对接 live_bridge Stream Tee 零拷贝录制)
 ├── rust/
 │   └── purelive_core_rs/            # [Rust cdylib] 跨平台高性能底座 (Tokio, Rustls, 本地环回中继, Stream Tee, 支持 aarch64-linux-android 编译)
 ├── plugins/
-│   ├── sites/                       # [Verified Bundles] 24 个平台已签名热更插件包 (manifest.json + index.js)
+│   ├── sites/                       # [Verified Bundles] 19 个公开平台已签名热更插件包 (manifest.json + index.js)
 │   └── registry_schema/             # [JSON Schema] 社区与官方插件清单描述规范
 ├── tools/
 │   ├── live_cli/                    # [Pure Dart CLI] 平台巡检探针、抓包录制与离线 Fixture 回放
@@ -77,70 +78,48 @@ PrismLive/
 
 ## 3. 已实施的核心架构与功能特性清单
 
-### 3.1 55+ 国内外主流源与 13 个成人扩展源目录契约 (`live_core`)
+### 3.1 公开直播源目录契约与用户私密来源 (`live_core`)
 - **实现文件**：`packages/live_core/lib/src/source_descriptor.dart`, `packages/live_core/lib/src/sites.dart`
 - **核心能力**：
-  - 定义了强类型契约 `SourceDescriptor`，强制包含：`id`, `name`, `region` (`domestic`, `international`, `eastAsia`, `southeastAsia`, `other`), `categories` (`game`, `entertainment`, `audio`, `sports`, `fastTv`, `news`, `lifestyle`, `adult`), `networkMode` (`direct`, `proxyRecommended`, `proxyRequired`), `supportStatus` (`ready`, `experimental`, `pluginPending`, `disabled`), `isNsfw`。
-  - 在 `SiteIds.descriptors` 中完整注册 **55+ 主流直播平台**与 **13 个独立成人扩展源**：
-    - 主流源：30+ 个原生主力站、4 个实验性/需代理站点，以及 24 个已配备独立签名热更插件沙箱接入的扩展源。
-    - 成人扩展源 (13 个)：`chaturbate`、`stripchat`、`bongacams`、`cam4`、`myfreecams`、`camsoda`、`flirt4free`、`streamate`、`xlovecam`、`dreamcam`、`stripchat_vr`、`dreamcam_vr`、`sexchathu`。全部标注 `isNsfw: true`、`networkMode: NetworkMode.proxyRequired`、`categories: {SourceCategory.adult}` 与 `supportStatus`。
-  - 每个源的代理属性、地区属性与可用性状态清晰透明，为网络层分流、UI 过滤与徽标渲染提供统一数据底座。
+  - 强类型 `SourceDescriptor` 包含地区、分类、网络模式、可用性状态与 `isPrivate`。
+  - 内置目录只注册公开平台；原内置私密平台描述符已删除。
+  - 用户可主动添加带 `isPrivate` 标记的来源或插件；未知平台仍生成公开 fallback。
 
-### 3.2 代理状态三色徽标与 18🈲 视觉指示系统 (`live_ui`)
-- **实现文件**：
-  - `packages/live_ui/lib/src/widgets/proxy_badge.dart`
-  - `packages/live_ui/lib/src/widgets/nsfw_badge.dart`
+### 3.2 代理状态徽标与私密内容徽标 (`live_ui`)
+- **实现文件**：`packages/live_ui/lib/src/widgets/proxy_badge.dart`, `packages/live_ui/lib/src/widgets/private_badge.dart`
 - **核心能力**：
-  - **ProxyBadge**：
-    - `direct`：国内直连，不展示多余徽标，保证界面清爽。
-    - `proxyRecommended`：琥珀色地球胶囊徽标，标注「建议代理」，提示可能存在偶发卡顿或跨国弱网。
-    - `proxyRequired`：钴蓝色护盾胶囊徽标，标注「需代理」，明确告知需要科学网络环境。
-  - **NsfwBadge (18🈲 徽标)**：
-    - 采用深红/玫瑰红高对比度背景色 (`#B91C1C`)，搭配白色加粗文本「18🈲」，对比度达 7.2:1（严格满足 WCAG AA ≥ 4.5:1）。
-    - 支持紧凑图标模式与药丸标签模式，在 `RoomCard`、`LiveRoomCard`、`PinnedDock`、`SourcePickerSheet`、`CommandPalette` 及 IPTV 频道列表中凡是 `isNsfw == true` 强制紧邻 `ProxyBadge` 渲染。
+  - **ProxyBadge** 区分直连、建议代理和需要代理。
+  - **PrivateBadge** 使用中性“私密”文案，不再使用敏感或年龄标识。
+  - 房间卡片、置顶 Dock、来源选择、命令面板和 IPTV 频道统一依据私密标记渲染。
 
 ### 3.3 常用置顶槽与多维智能分类抽屉 (`pure_live` Popular)
-- **实现文件**：
-  - `apps/pure_live/lib/features/popular/widgets/pinned_dock.dart`
-  - `apps/pure_live/lib/features/popular/widgets/source_picker_sheet.dart`
-  - `apps/pure_live/lib/features/popular/popular_page.dart`
+- **实现文件**：`apps/pure_live/lib/features/popular/widgets/pinned_dock.dart`, `apps/pure_live/lib/features/popular/widgets/source_picker_sheet.dart`
 - **核心能力**：
-  - **Pinned Dock**：首屏常驻 5~8 个用户常用或主打就绪平台胶囊，右侧常驻「全量源」入口；未解锁状态下严格隐藏成人源。
-  - **Source Picker Sheet**：
-    - 顶部支持中文、英文、拼音首字母即时毫秒级检索。
-    - 二级筛选胶囊 Filter Chips：一键切换「全部」、「国内」、「国际」、「需代理」、「直连」；解锁态动态注入「18🈲」筛选胶囊。
-    - 平台卡片右上角集成 `ProxyBadge` 与 `NsfwBadge`，点击即切换平台并平滑滚动到对应内容；未实现解析器的 `pluginPending` 源自动折叠避免空壳报错。
+  - 置顶 Dock 展示公开常用平台，锁定时隐藏用户添加的私密来源。
+  - 来源抽屉支持检索与分类筛选，解锁后才显示私密内容。
+  - 未就绪平台继续折叠，避免空壳报错入口。
 
 ### 3.4 桌面端全局命令面板与一键老板键 (`CommandPalette` & `BossKey`)
-- **实现文件**：
-  - `apps/pure_live/lib/features/command_palette/command_palette.dart`
-  - `apps/pure_live/lib/features/privacy/boss_key.dart`
-  - `apps/pure_live/lib/features/privacy/nsfw_privacy_manager.dart`
-  - `apps/pure_live/lib/app/commands.dart`
+- **实现文件**：`apps/pure_live/lib/features/command_palette/command_palette.dart`, `apps/pure_live/lib/features/privacy/boss_key.dart`, `apps/pure_live/lib/features/privacy/private_mode_manager.dart`
 - **核心能力**：
-  - **全局命令面板**：桌面端快捷键 `Cmd/Ctrl + K` 随时唤出，支持模糊搜索平台、频道与快捷操作，方向键选中回车秒级导航；默认智能过滤不可播源与未解锁的 NSFW 源。
-  - **老板键与隐私防护**：快捷键 `Cmd/Ctrl + Shift + H` 瞬间静音（Volume 0）、暂停播放器、调用 `NsfwPrivacyManager.instance.lock()` 清空内存沙盒并退出当前 NSFW 播放流，关闭所有弹窗并返回首页，桌面端联动最小化窗口；移动端支持晃动隐身防护。
+  - 命令面板默认过滤不可播源和锁定状态下的私密内容。
+  - 老板键静音、停止当前播放、锁定私密模式、关闭弹窗并返回首页；桌面端联动最小化窗口。
 
-### 3.5 2026 GitHub 开源精选高稳 IPTV / EPG 预设与成人分流源 (`live_iptv`)
+### 3.5 公开 IPTV 预设与用户添加私密订阅 (`live_iptv`)
 - **实现文件**：`packages/live_iptv/lib/src/importer.dart`, `apps/pure_live/lib/features/iptv/`
 - **核心能力**：
-  - **常规高可用源目录 (`curatedPresets`)**：收录 2026 实测自动验活更新的活跃源（`vbskycn/iptv`、`fanmingming/live`、`Free-TV/IPTV`、`Romaxa55/world_ip_tv`、`suzukua/epg`），严格保持 0 成人源泄漏。
-  - **独立成人分流源目录 (`curatedNsfwPresets`)**：收录 iptv-org 官方独立分流源：
-    - `https://iptv-org.github.io/iptv/categories/xxx.m3u`（成人电视频道分类源）
-    - `https://iptv-org.github.io/iptv/index.nsfw.m3u`（含成人频道的全球全量源）
-    - 全部标注 `isNsfw: true` 与 `networkMode: NetworkMode.proxyRequired`。
-  - **隐私 M3U 导入入口**：在 IPTV 管理页面，仅在 NSFW 解锁态展示上述预设及「导入隐私 M3U 源 (18+)」通道，导入内容自动继承 `isNsfw: true` 并对接并发测速探针剔除死链。
+  - 只保留公开高可用预设，不再内置私密播放列表。
+  - 用户在私密模式解锁后可手动添加私密订阅，导入内容持久化 `isPrivate` / `is_private`。
+  - 导入下载或批量处理期间一旦锁定，立即取消提交并停止后续来源。
 
-### 3.6 NSFW 四重隔离完整合规落地 (`pure_live` Privacy)
-- **实现文件**：
-  - `apps/pure_live/lib/features/privacy/nsfw_privacy_manager.dart`
-  - `apps/pure_live/android/app/src/main/kotlin/com/mystyle/purelive/MainActivity.kt`
-  - `apps/pure_live/test/features/privacy/nsfw_privacy_test.dart`
-- **四重隔离落地实装**：
-  1. **入口与认证隔离**：默认全局 `isUnlocked == false`，未认证时在源检索、热门列表、分类、命令面板与 IPTV 中强制过滤 100% NSFW 项；支持 6 位 PIN 码（SHA-256 + 随机盐安全哈希，严禁明文），支持锁定后立即清除。
-  2. **系统级防窥护盾**：通过 Android 原生 `MainActivity.kt` 的 MethodChannel `com.mystyle.purelive/privacy_shield` 动态注入 `WindowManager.LayoutParams.FLAG_SECURE`。进入 NSFW 分区或播放器时自动加固，最近任务切退后台时自动黑屏防窥、彻底杜绝系统截屏与录屏；离开分区或触发老板键时瞬间安全还原。
-  3. **零痕迹内存缓存隔离**：NSFW 访问令牌与抓帧缩略图严格驻留在 volatile 内存 LRU 队列中，严禁落盘本地相册或持久数据库；调用 `lock()` 锁屏或 App 进程结束时瞬间清空；在 `live_store` 同步逻辑中物理排除。
-  4. **零暴露自动化测试保障**：配置针对 Hard Invariant #5 的单元测试集 `nsfw_privacy_test.dart` (7/7 tests passed)，100% 验证未解锁状态下 0 泄漏断言，解锁态全量 13 源与 IPTV 预设可用性断言，以及锁屏即时归零。
+### 3.6 私密模式隔离 (`pure_live` Privacy)
+- **实现文件**：`apps/pure_live/lib/features/privacy/private_mode_manager.dart`, `apps/pure_live/android/app/src/main/kotlin/com/mystyle/purelive/MainActivity.kt`, `apps/pure_live/test/features/privacy/private_mode_test.dart`
+- **核心能力**：
+  1. **入口隔离**：默认锁定，来源、房间、历史、关注、标签、IPTV、录制、搜索、多画面和外部入口统一过滤私密内容；支持带盐 PIN。
+  2. **系统防窥**：Android `FLAG_SECURE` 与后台黑屏继续保护私密界面。
+  3. **内存清理**：锁定清除临时凭据和缩略图；老板键和活跃播放页立即响应锁定。
+  4. **持久化保护**：SQLite schema v2 保存私密标记；备份与同步排除私密数据，恢复时保留本地私密数据。
+  5. **验证状态**：自动回归正在收尾，真机验证尚未完成，任务保持“开发中”。
 
 ### 3.7 Rust 原生底座与 Stream Tee 零拷贝录制 (`purelive_core_rs` & `live_bridge`)
 - **实现文件**：
@@ -157,7 +136,7 @@ PrismLive/
 ### 3.8 QuickJS-NG 签名沙箱加载器与多平台插件热更 (`packages/live_plugin_runtime` & `plugins/sites/`)
 - **实现文件**：
   - `packages/live_plugin_runtime/` (Pure Dart Package in Workspace)
-  - `plugins/sites/` (24 个签名插件包，含 manifest.json 与 index.js)
+  - `plugins/sites/` (19 个公开签名插件包，含 manifest.json 与 index.js)
   - `plugins/registry_schema/plugin_manifest.schema.json`
 - **核心能力**：
   - **RFC 8032 Ed25519 签名验证器 (`ed25519.dart`)**：纯 Dart 独立实现的 Curve25519 与 SHA-512 签名验签算法，经 RFC 8032 官方测试用例 100% 验证，内置官方公钥指纹。
@@ -165,7 +144,7 @@ PrismLive/
   - **受限宿主 API 注入 (`plugin_host_api.dart`)**：仅向插件暴露受域名白名单严格约束的 `host.http.get` / `host.http.post`，以及基础密码学工具 `host.crypto` (MD5, SHA-256, HMAC-SHA256, Base64)。
   - **标准 4-方法契约模型 (`plugin_contract.dart`)**：`meta()`、`getRoomInfo(roomId)`、`getPlayQualities(roomId)`、`getDanmakuConfig(roomId)`，统一输出反序列化为领域模型。
   - **防篡改与优雅降级回退 (`live_plugin_manager.dart`)**：热更脚本签名失效或被篡改时，立即拦截并自动平滑降级至上一版已验证签名副本，保障系统持续稳定。
-  - **全量点亮 24 个扩展站点**：批量生成花椒、企鹅体育、央视频咪咕、Facebook、DLive、Rumble、Vimeo、NHK World、Chaturbate 等平台的签名插件包。
+  - **公开插件包**：保留 19 个公开平台的签名插件；原内置私密插件已删除，私密插件仅由用户主动添加。
 
 ### 3.9 tools/live_cli 离线用例库与 6 小时自动化巡检 (`tools/live_cli` & `.github/workflows/site-probe.yml`)
 - **实现文件**：
@@ -200,7 +179,7 @@ PrismLive/
   - **Local-First 数据表演进**：`follows`、`history`、`follow_areas`、`tags`、`room_tags`、`block_rules` 增加 `sync_id` (RFC 9562 UUIDv7)、`updated_at` (UTC HLC 混合逻辑时钟)、`is_deleted` (软删除标记)。
   - **增量变更日志 (ChangeLog Delta) 与 LWW 合并**：支持按时钟水位线 `updated_at > sinceHlc` 提取差量日志，导入时通过 Last-Write-Wins (LWW) 冲突解决，保证多设备离线编辑后最终一致。
   - **AES-256-GCM 端到端加密同步包**：同步包全量通过 AES-256-GCM 进行认证加密（16 字节 Auth Tag、12 字节随机 IV、16 字节 Salt），主密钥通过 PBKDF2-HMAC-SHA256 由用户口令派生，恒定时间验签防止密文或元数据被篡改。
-  - **Hard Invariant #5 物理隔离落地**：在 `exportDelta`、`exportAll`、`exportFollows` 与 `applyDelta` 全流程中，**100% 物理剔除** `SiteIds.descriptorOf(platform).isNsfw == true` 的隐私房间与历史记录，严防私密记录同步至云端或外发设备。
+  - **私密数据隔离**：同步与备份导出排除私密房间、历史、关注、标签、搜索词、IPTV 和多画面内容；恢复时保留本地私密数据，不用公开备份覆盖。
 
 ### 3.12 四分屏硬解码预算调度器与 300ms 快速滚动防抖 (`live_player` & `pure_live`)
 - **实现文件**：
@@ -227,6 +206,7 @@ PrismLive/
 
 | 时间戳 | 对应提交 | 任务概要与改动明细 | 验证状态 |
 | :--- | :--- | :--- | :--- |
+| **2026-11-30** | *本轮 (L01.5，未提交)* | **私密模式与用户添加内容**：删除内置私密平台、插件和 IPTV 预设；统一中性文案；私密 IPTV 标记持久化；锁定过滤播放、录制、搜索、备份、同步、多画面和外部入口；恢复保留本地私密数据。 | 🚧 自动回归收尾中<br>⏳ 待真机验证 |
 | **2026-11-24** | *本轮 (ARMv8 纯 64 位全栈构建)* | **ARMv8 (arm64-v8a) 原生版本全栈编译构建与自动化工具链落地**：<br>1. **Rust 核心交叉编译**：使用 Android NDK 30.0.16248370 LLVM Clang 编译 `purelive_core_rs` 产出 `libpurelive_core_rs.so` (2.51MB)。<br>2. **打包与 ABI 验证**：成功生成 `app-arm64-v8a-release.apk` (94.45MB)，经 Zip 深度自检内部 13 个 `.so` 均纯正属于 `lib/arm64-v8a/`，自动归档至 `build/release/`。<br>3. **全自动发版脚本**：落地 `tools/release/build_armv8.ps1`、`tools/release/build_armv8.sh` 并集成 `justfile` (`just build-armv8`)。<br>4. **环境防腐**：在 `.gitignore` 补充 `jniLibs/` 避免二进制直接落盘污染仓库。 | ✅ Rust aarch64 编译通过<br>✅ Release APK 构建成功 (94.45MB)<br>✅ 仅含 arm64-v8a 纯 64 位符号<br>✅ build_armv8.ps1 验证通过 |
 | **2026-11-24** | `66c9046d` | **Android CI 修复升级、13 个 NSFW 源扩充、IPTV 隐私分流与 18🈲 徽标防窥闭环**：<br>1. **CI 修复与现代化**：根治 `build.gradle.kts` 手写 splits 冲突，实测本地 `--split-per-abi` 成功打出 3 架构 APK；工作流全线升级 Node 24 原生 Action（checkout@v6, setup-java@v5, upload-artifact@v7）并引入 Gradle 缓存、构建失败堆栈输出与 release arm64-v8a 体积门禁。<br>2. **13 个 NSFW 源与可用性状态机**：扩充 8 个成人平台至 13 个，全部标注 `categories: {SourceCategory.adult}`、`networkMode: NetworkMode.proxyRequired`、`isNsfw: true` 与 `supportStatus`，杜绝空壳报错。<br>3. **官方 NSFW IPTV 预设与隐私导入**：`live_iptv` 引入 `curatedNsfwPresets` (`xxx.m3u`, `index.nsfw.m3u`)，支持「导入隐私 M3U 源 (18+)」并在未解锁时 100% 隔离。<br>4. **18🈲 徽标与 UI 联动**：实现 `NsfwBadge`（深红 `#B91C1C`，白字 `18🈲`，对比度 7.2:1），在卡片、底栏 Dock、抽屉与命令面板联动；设置页提供 18 岁确认与老板键即时锁定。<br>5. **零暴露单测与全库门禁**：`nsfw_privacy_test.dart` (7/7) 全绿，全库 `dart analyze` 0 告警，`check_architecture.py` 0 违规，`live_ui` (250/250) 全绿。 | ✅ split APK 编译全部成功<br>✅ nsfw_privacy 7/7 绿灯<br>✅ live_ui 250/250 绿灯<br>✅ live_core 3758/3758 绿灯<br>✅ live_iptv 75/75 绿灯<br>✅ Arch Lint 0 违规<br>✅ Dart Analyze 0 告警 |
 | **2026-11-24** | `50dfd4de` | **P2.2 QuickJS-NG 签名沙箱加载器与 P2.3 6h 巡检离线用例库**：<br>1. **构建 `packages/live_plugin_runtime`**：实现 RFC 8032 Ed25519 纯 Dart 验签器、域名白名单宿主注入 (`host.http`, `host.crypto`)、零信任沙箱安全审查、标准 4-方法契约模型与被篡改时自动降级回退。<br>2. **批量点亮 24 个扩展平台**：在 `plugins/sites/` 生成全部 24 个平台的签名插件包 (`manifest.json` + `index.js`)，更新 `sites.dart` 状态机。<br>3. **构建 `tools/live_cli` 离线用例库**：固化 B站、斗鱼、虎牙、抖音、快手、Twitch、YouTube、IPTV 静态 JSON 响应，单测秒级跑通。<br>4. **上线 `.github/workflows/site-probe.yml`**：Node 24 原生规范，支持 6 小时自动巡检与工件归档。<br>5. **全库门禁**：DAG 0 违规，Dart analyze 0 告警，单测全绿。 | ✅ live_plugin_runtime 8/8 绿灯<br>✅ live_cli 70/70 绿灯<br>✅ Arch Lint 0 违规<br>✅ Dart Analyze 0 告警 |
@@ -245,17 +225,18 @@ PrismLive/
    - ✅ **100% 达成**：55+ 平台可用性状态机落地，带盐 PIN 码 + Android 原生 FLAG_SECURE 防窥黑屏 + 内存 LRU 零落盘四重隐私隔离。
 3. **P2 阶段（Rust 原生底座与 QuickJS-NG 插件热更）**：
    - ✅ **P2.1 原生底座**：Rustls JA3 客户端、环回中继、Stream Tee 零拷贝录制、IDR 切片 Remuxer 全线跑通。
-   - ✅ **P2.2 插件沙箱**：Ed25519 签名验证、白名单网络代理、4-方法契约模型，24 个扩展源插件包全量生成并点亮。
+   - ✅ **P2.2 插件沙箱**：Ed25519 签名验证、白名单网络代理、4-方法契约模型；当前保留 19 个公开插件包。
    - ✅ **P2.3 探活巡检**：`tools/live_cli` 离线用例库固化，GitHub Actions 6 小时自动化探活工作流上线。
 4. **P3 阶段（极致性能、Local-First 同步与多端闭环）**：
    - ✅ **P3.1 弹幕引擎下沉**：Rust 2-gram SimHash 64-bit 刷屏去重（0.004ms/条）+ 单层 Impeller CustomPainter 预渲染稳帧。
-   - ✅ **P3.2 Local-First 同步与隔离**：UUIDv7、UTC HLC 软删除、ChangeLog Delta 增量日志打包、AES-256-GCM + PBKDF2 端到端加密、NSFW 数据 100% 物理隔离。
+   - ✅ **P3.2 Local-First 同步与隔离**：UUIDv7、UTC HLC 软删除、ChangeLog Delta 增量日志打包、AES-256-GCM + PBKDF2 端到端加密、私密数据导出隔离与本地恢复保护。
    - ✅ **P3.3 多画面与滚动限流**：DecoderBudgetManager 4-stream 移动端硬解配额调度，列表快速滑动 300ms 防抖截帧削减能耗。
-5. **NextGen Master Spec 2.0 完整落地与深度加固**：
-   - ✅ **13 个 NSFW 源扩充**：5 个现有成人源 + 8 个新源全部注册并赋予 `proxyRequired`、`isNsfw: true` 与可用性状态机。
-   - ✅ **官方独立 NSFW IPTV 预设**：`curatedNsfwPresets` 收录 iptv-org `xxx.m3u` 与 `index.nsfw.m3u`，仅解锁态展示并支持隐私源导入。
-   - ✅ **18🈲 徽标与四重隐私防窥**：`NsfwBadge` 高对比度视觉系统，设置页 18 岁安全弹窗，老板键一键锁屏与 Android 原生 `FLAG_SECURE` 防截屏防退后台窥视。
-   - ✅ **零暴露自动化断言保障**：`nsfw_privacy_test.dart` 7/7 项断言全部绿灯，全库 `dart analyze` 0 告警，`check_architecture.py` 0 违规。
+5. **L01.5 私密模式与用户添加内容（开发中）**：
+   - 🚧 **移除内置私密内容**：删除内置私密平台、签名插件和 IPTV 预设，只保留公开目录。
+   - 🚧 **统一中性表述**：用户界面统一为“私密模式 / 私密内容 / 添加私密订阅”。
+   - 🚧 **用户主动添加**：私密来源、插件和 IPTV 订阅由用户自行添加，SQLite 持久化私密标记。
+   - 🚧 **全链路隔离**：锁定过滤播放、录制、搜索、历史、关注、标签、备份、同步、多画面和外部入口；恢复不删除本地私密数据。
+   - ⏳ **验证**：自动回归收尾中，真机验证尚未完成，不标记完成。
 6. **ARMv8 (arm64-v8a) 纯 64 位独立产物编译闭环**：
    - ✅ **Rust + Flutter 全栈构建**：NDK LLVM 自动交叉编译生成 `libpurelive_core_rs.so` (2.51MB)，打包进 Flutter 独立 Release APK (94.45MB)。
    - ✅ **全自动化发版工具链**：落地 `build_armv8.ps1`、`build_armv8.sh` 与 `just build-armv8`。

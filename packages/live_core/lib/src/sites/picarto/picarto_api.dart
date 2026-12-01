@@ -154,7 +154,7 @@ abstract final class PicartoApi {
     areaType: 'directory',
     typeName: 'Picarto',
     areaId: 'live',
-    areaName: '公开直播（不含成人内容）',
+    areaName: '公开直播',
   );
 
   /// Channel names: letters, digits and `_`, 1–50 characters.

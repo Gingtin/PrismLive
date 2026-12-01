@@ -27,7 +27,7 @@ abstract class LiveSite {
   /// Display name (`斗鱼`).
   String get name;
 
-  /// Metadata descriptor for this source (region, categories, proxy network mode, nsfw).
+  /// Metadata descriptor for this source (region, categories, proxy network mode, privacy).
   SourceDescriptor get descriptor => SiteIds.descriptorOf(id);
 
   /// Categories with their areas.

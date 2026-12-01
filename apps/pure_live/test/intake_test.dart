@@ -7,16 +7,21 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:live_core/live_core.dart';
+import 'package:live_iptv/live_iptv.dart';
 import 'package:live_store/live_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/intake/clipboard_rooms.dart';
 import 'package:pure_live/app/intake/share_intake.dart';
 import 'package:pure_live/app/intake/system_intake.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/platform/share_channel.dart';
 import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_observer.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/app_prompts.dart';
+import 'package:pure_live/shared/rooms/room_identity.dart';
 import 'package:pure_live/shared/rooms/room_prompt.dart';
 import 'package:pure_live/shared/rooms/share_code.dart';
 
@@ -72,6 +77,12 @@ void main() {
         0x39,
       ]);
       expect(decodeRoomShareCode(other)?.roomId, '12345');
+    });
+
+    test('private classification round-trips while public rooms stay public', () {
+      final privateRoom = LiveRoom(platform: SiteIds.douyu, roomId: 'private', isPrivate: true);
+      expect(decodeRoomShareCode(encodeRoomShareCode(privateRoom))?.isPrivate, isTrue);
+      expect(decodeRoomShareCode(encodeRoomShareCode(_douyu))?.isPrivate, isFalse);
     });
 
     test('needs the magic, a platform and a usable room id (3.x isUsableCommand)', () {
@@ -218,6 +229,233 @@ void main() {
       expect(reads, 0);
       await tester.pump(const Duration(milliseconds: 200));
       expect(reads, 1);
+    });
+  });
+
+  group('external room privacy (L01.5)', () {
+    late AppServices services;
+
+    setUp(() async {
+      services = await testServices();
+      await loadStrings();
+      PrivateModeManager.instance.lock();
+    });
+
+    tearDown(() async {
+      PrivateModeManager.instance.lock();
+      await services.close();
+    });
+
+    Future<LiveRoom?> resolve(LiveRoom room) =>
+        resolveRoomIdentity(room, store: services.store, iptv: services.iptvImporter?.library);
+
+    ShareIntake intakeFor({required List<LiveRoom> prompted, required List<LiveRoom> opened, List<String>? notes}) =>
+        ShareIntake(
+          links: LinkParser(services.sites, NoNetworkHttp()),
+          importer: services.iptvImporter,
+          resolve: resolve,
+          navigator: () async => _Context(),
+          openRoom: (room) async => opened.add(room),
+          openRoute: (_, _) async {},
+          notify: (message) {
+            notes?.add(message);
+          },
+          prompt: (_, room) async {
+            prompted.add(room);
+            return RoomPromptChoice.enter;
+          },
+          release: (_) async {},
+        );
+
+    test('a private follow is neither prompted nor opened while locked', () async {
+      final stored = LiveRoom(
+        platform: SiteIds.douyu,
+        roomId: 'follow-private',
+        nick: 'stored follow',
+        isPrivate: true,
+      );
+      await services.store.follows.add(stored);
+      final external = LiveRoom(platform: SiteIds.douyu, roomId: stored.roomId);
+      final code = encodeRoomShareCode(external);
+      final prompted = <LiveRoom>[];
+      final opened = <LiveRoom>[];
+
+      ClipboardRoomWatcher watcher() => ClipboardRoomWatcher(
+        settings: services.store.settings,
+        resolve: resolve,
+        prompt: (room) async {
+          prompted.add(room);
+          return RoomPromptChoice.enter;
+        },
+        open: (room) async => opened.add(room),
+        read: () async => code,
+      );
+
+      final locked = watcher();
+      addTearDown(locked.dispose);
+      await locked.check();
+      expect(prompted, isEmpty);
+      expect(opened, isEmpty);
+
+      PrivateModeManager.instance.unlockForTesting();
+      final unlocked = watcher();
+      addTearDown(unlocked.dispose);
+      await unlocked.check();
+      expect(prompted.single.isPrivate, isTrue);
+      expect(opened.single.isPrivate, isTrue);
+      expect(opened.single.nick, 'stored follow');
+    });
+
+    test('a private history room is rejected before a shared code is offered', () async {
+      final stored = LiveRoom(
+        platform: SiteIds.huya,
+        roomId: 'history-private',
+        title: 'stored history',
+        isPrivate: true,
+      );
+      await services.store.history.record(stored);
+      final external = LiveRoom(platform: SiteIds.huya, roomId: stored.roomId);
+      final payload = SharedPayload(text: encodeRoomShareCode(external));
+      final prompted = <LiveRoom>[];
+      final opened = <LiveRoom>[];
+      final intake = intakeFor(prompted: prompted, opened: opened);
+
+      expect(await intake.ingest(payload), ShareOutcome.unsupported);
+      expect(prompted, isEmpty);
+      expect(opened, isEmpty);
+
+      PrivateModeManager.instance.unlockForTesting();
+      expect(await intake.ingest(payload), ShareOutcome.opened);
+      await pumpEventQueue();
+      expect(prompted.single.isPrivate, isTrue);
+      expect(opened.single.isPrivate, isTrue);
+      expect(opened.single.title, 'stored history');
+    });
+
+    test('IPTV channel and playlist privacy are resolved without network access', () async {
+      final library = services.iptvImporter!.library;
+      const playlist = IptvPlaylist(
+        id: 'private-playlist',
+        name: 'Private playlist',
+        format: IptvPlaylistFormat.m3u,
+        source: 'https://example.invalid/private.m3u',
+      );
+      final channel = IptvChannel(
+        id: 'private-channel',
+        playlistId: playlist.id,
+        entry: IptvEntry(name: 'Private channel', streamUrl: 'https://example.invalid/live', isPrivate: true),
+      );
+      await library.savePlaylist(playlist, [channel], expected: null);
+      final external = LiveRoom(platform: SiteIds.iptv, roomId: channel.id);
+      final payload = SharedPayload(text: encodeRoomShareCode(external));
+      final prompted = <LiveRoom>[];
+      final opened = <LiveRoom>[];
+      final intake = intakeFor(prompted: prompted, opened: opened);
+
+      expect(await intake.ingest(payload), ShareOutcome.unsupported, reason: 'private channel');
+      expect(prompted, isEmpty);
+      expect(opened, isEmpty);
+
+      PrivateModeManager.instance.unlockForTesting();
+      expect(await intake.ingest(payload), ShareOutcome.opened);
+      await pumpEventQueue();
+      expect(prompted.single.isPrivate, isTrue);
+      expect(opened.single.isPrivate, isTrue);
+
+      PrivateModeManager.instance.lock();
+      await library.savePlaylist(playlist.copyWith(isPrivate: true), [
+        channel.withEntry(channel.entry.copyWith(isPrivate: false)),
+      ], expected: playlist);
+      expect(await intake.ingest(payload), ShareOutcome.unsupported, reason: 'private playlist');
+      expect(prompted, hasLength(1));
+      expect(opened, hasLength(1));
+
+      PrivateModeManager.instance.unlockForTesting();
+      expect(await intake.ingest(payload), ShareOutcome.opened);
+      await pumpEventQueue();
+      expect(prompted.last.isPrivate, isTrue);
+      expect(opened.last.isPrivate, isTrue);
+    });
+
+    test('shortcut privacy flags are parsed and enforced', () async {
+      final prompted = <LiveRoom>[];
+      final opened = <LiveRoom>[];
+      final intake = intakeFor(prompted: prompted, opened: opened);
+      const payload = SharedPayload(room: {'platform': 'douyu', 'roomId': 'shortcut-private', 'isPrivate': 'true'});
+
+      expect(await intake.ingest(payload), ShareOutcome.unsupported);
+      expect(opened, isEmpty);
+
+      PrivateModeManager.instance.unlockForTesting();
+      expect(await intake.ingest(payload), ShareOutcome.opened);
+      await pumpEventQueue();
+      expect(opened.single.isPrivate, isTrue);
+    });
+
+    test('unknown rooms stay public and adult restrictions become private', () async {
+      final unknown = LiveRoom(platform: SiteIds.douyu, roomId: 'unknown');
+      final resolvedUnknown = await resolve(unknown);
+      expect(resolvedUnknown, isNotNull);
+      expect(resolvedUnknown!.isPrivate, isFalse);
+
+      final adult = LiveRoom(platform: SiteIds.douyu, roomId: 'adult', restriction: LiveRestriction.adult);
+      expect(await resolve(adult), isNull);
+
+      PrivateModeManager.instance.unlockForTesting();
+      final resolvedAdult = await resolve(adult);
+      expect(resolvedAdult, isNotNull);
+      expect(resolvedAdult!.isPrivate, isTrue);
+    });
+
+    test('a locked private room is dismissed before entering the prompt queue', () async {
+      final prompts = AppPrompts(listenRoutes: (_) {});
+      final choice = await showRoomPrompt(
+        _Context(),
+        room: LiveRoom(platform: SiteIds.douyu, roomId: 'prompt-private', isPrivate: true),
+        prompts: prompts,
+      );
+      expect(choice, RoomPromptChoice.dismiss);
+      expect(prompts.isShowing, isFalse);
+      expect(prompts.waiting, 0);
+    });
+
+    test('resolved route arguments drop locally private swipe targets', () async {
+      final privateRoom = LiveRoom(platform: SiteIds.huya, roomId: 'swipe-private', isPrivate: true);
+      await services.store.follows.add(privateRoom);
+      final publicRoom = LiveRoom(platform: SiteIds.douyu, roomId: 'swipe-public');
+      final externalPrivate = LiveRoom(platform: privateRoom.platform, roomId: privateRoom.roomId);
+      AppNavigator.roomResolver = resolve;
+      addTearDown(() => AppNavigator.roomResolver = null);
+
+      final locked = await AppNavigator.resolveLiveRoomArguments(publicRoom, [publicRoom, externalPrivate]);
+      expect(locked, same(publicRoom));
+      expect(await AppNavigator.resolveLiveRoomArguments(externalPrivate, [externalPrivate]), isNull);
+
+      PrivateModeManager.instance.unlockForTesting();
+      final unlocked = await AppNavigator.resolveLiveRoomArguments(publicRoom, [publicRoom, externalPrivate]);
+      expect(unlocked, isA<LiveRoomArgs>());
+      final args = unlocked! as LiveRoomArgs;
+      expect(args.playlist.map((room) => room.roomId), ['swipe-public', 'swipe-private']);
+      expect(args.playlist.last.isPrivate, isTrue);
+      final privateArgs = await AppNavigator.resolveLiveRoomArguments(externalPrivate, [externalPrivate]);
+      expect(privateArgs, isA<LiveRoom>());
+      expect((privateArgs! as LiveRoom).isPrivate, isTrue);
+    });
+
+    test('route arguments reject and filter private rooms according to lock state', () {
+      final privateRoom = LiveRoom(platform: SiteIds.douyu, roomId: 'private', isPrivate: true);
+      final publicRoom = LiveRoom(platform: SiteIds.douyu, roomId: 'public');
+      expect(AppNavigator.liveRoomArguments(privateRoom, [privateRoom, publicRoom]), isNull);
+
+      PrivateModeManager.instance.unlockForTesting();
+      final arguments = AppNavigator.liveRoomArguments(privateRoom, [privateRoom, publicRoom]);
+      expect(arguments, isA<LiveRoomArgs>());
+      final args = arguments! as LiveRoomArgs;
+      expect(args.room.isPrivate, isTrue);
+      expect(args.playlist.map((room) => room.roomId), ['private', 'public']);
+
+      PrivateModeManager.instance.lock();
+      expect(AppNavigator.liveRoomArguments(publicRoom, [privateRoom, publicRoom]), same(publicRoom));
     });
   });
 
@@ -368,6 +606,31 @@ void main() {
     await ShareChannel(android: true).setRecentRooms(sent.last);
     expect(calls.single.method, 'setRecentRooms');
     expect((calls.single.arguments as List).first, {'platform': 'huya', 'roomId': '2', 'title': '', 'nick': '乙'});
+  });
+
+  test('launcher shortcuts follow private-mode lock and unlock', () async {
+    PrivateModeManager.instance.lock();
+    addTearDown(PrivateModeManager.instance.lock);
+    final history = StreamController<List<LiveRoom>>();
+    final sent = <List<RecentRoomShortcut>>[];
+    final subscription = recentRoomShortcuts(history.stream).listen(sent.add);
+    final publicRoom = LiveRoom(platform: 'douyu', roomId: '1', nick: 'Public');
+    final privateRoom = LiveRoom(platform: 'huya', roomId: '2', nick: 'Private', isPrivate: true);
+    final otherPublicRoom = LiveRoom(platform: 'bilibili', roomId: '3', nick: 'Other');
+    history.add([publicRoom, privateRoom, otherPublicRoom]);
+    await pumpEventQueue();
+    PrivateModeManager.instance.unlockForTesting();
+    await pumpEventQueue();
+    PrivateModeManager.instance.lock();
+    await pumpEventQueue();
+    await subscription.cancel();
+    await history.close();
+
+    expect(sent.map((rooms) => rooms.map((room) => room.roomId).toList()), [
+      ['1', '3'],
+      ['1', '2'],
+      ['1', '3'],
+    ]);
   });
 
   testWidgets('a page opened from outside replaces the same page on top instead of stacking (F02 c2)', (tester) async {

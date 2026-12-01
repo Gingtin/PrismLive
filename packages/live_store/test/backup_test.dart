@@ -219,6 +219,232 @@ void main() {
     expect(await store.tags.tagsOf(LiveRoom(platform: 'bilibili', roomId: '3')), ['x']);
   });
 
+  test('export excludes private tags, assignments, and local events', () async {
+    final publicRoom = LiveRoom(platform: 'bilibili', roomId: '1', nick: 'Public');
+    final privateRoom = LiveRoom(platform: 'huya', roomId: '2', nick: 'Secret Private', isPrivate: true);
+    final adultRoom = LiveRoom(
+      platform: 'douyu',
+      roomId: '3',
+      nick: 'Secret Adult',
+      restriction: LiveRestriction.adult,
+    );
+    await store.follows.add(publicRoom);
+    await store.follows.add(privateRoom);
+    await store.follows.add(LiveRoom(platform: 'douyu', roomId: '3', nick: 'Public duplicate'));
+    await store.history.record(adultRoom);
+    final publicTag = (await store.tags.add('Public tag'))!;
+    final privateTag = (await store.tags.add('private-secret-tag'))!;
+    final mixedTag = (await store.tags.add('mixed-secret-tag'))!;
+    await store.tags.setTagsOf(publicRoom, [publicTag.id, mixedTag.id]);
+    await store.tags.setTagsOf(privateRoom, [privateTag.id, mixedTag.id]);
+    await store.localEvents.add(
+      LocalEvent(
+        at: DateTime.utc(2026),
+        kind: LocalEventKind.chat,
+        platform: 'bilibili',
+        roomId: '1',
+        roomName: 'Public',
+        text: 'public chat',
+      ),
+    );
+    await store.localEvents.add(
+      LocalEvent(
+        at: DateTime.utc(2026, 1, 2),
+        kind: LocalEventKind.chat,
+        platform: 'huya',
+        roomId: '2',
+        roomName: 'Secret Private',
+        text: 'private-secret-chat',
+      ),
+    );
+    await store.localEvents.add(
+      LocalEvent(
+        at: DateTime.utc(2026, 1, 3),
+        kind: LocalEventKind.gift,
+        platform: 'douyu',
+        roomId: '3',
+        roomName: 'Secret Adult',
+        giftId: 'adult-secret-gift',
+      ),
+    );
+
+    final file = await backup.exportAll();
+    final encoded = jsonEncode(file);
+    final tags = file['tags']! as Map<String, Object?>;
+    final events = (file[LocalEventStore.backupSection]! as Map<String, Object?>)['events']! as List;
+
+    expect(encoded, isNot(contains('private-secret-tag')));
+    expect(encoded, isNot(contains('mixed-secret-tag')));
+    expect(encoded, isNot(contains('private-secret-chat')));
+    expect(encoded, isNot(contains('adult-secret-gift')));
+    expect(encoded, isNot(contains('huya:2')));
+    expect(encoded, isNot(contains('douyu:3')));
+    expect((tags['tags']! as List).map((tag) => (tag as Map)['name']), ['Public tag']);
+    expect((tags['roomTagsMap']! as Map).keys, unorderedEquals([publicRoom.identityKey]));
+    expect((tags['roomTagsMap']! as Map)[publicRoom.identityKey], [publicTag.id]);
+    expect(events, hasLength(1));
+    expect(jsonEncode(events), contains('public chat'));
+  });
+
+  test('extra private IPTV identities filter legacy room and area JSON', () async {
+    final privateRoom = LiveRoom(platform: 'iptv', roomId: 'secret-channel', nick: 'Secret channel');
+    final publicRoom = LiveRoom(platform: 'iptv', roomId: 'public-channel', nick: 'Public channel');
+    const privateArea = LiveArea(
+      platform: 'iptv',
+      areaType: 'secret-list',
+      areaId: 'secret-channel',
+      areaName: 'Secret area',
+    );
+    const publicArea = LiveArea(platform: 'iptv', areaType: 'public-list', areaId: 'public-channel');
+    await store.follows.add(privateRoom);
+    await store.follows.add(publicRoom);
+    await store.history.record(privateRoom);
+    await store.followAreas.add(privateArea);
+    await store.followAreas.add(publicArea);
+    final privateTag = (await store.tags.add('secret-iptv-tag'))!;
+    await store.tags.setTagsOf(privateRoom, [privateTag.id]);
+    await store.localEvents.add(
+      LocalEvent(
+        at: DateTime.utc(2026, 3),
+        kind: LocalEventKind.chat,
+        platform: 'iptv',
+        roomId: 'secret-channel',
+        text: 'secret-iptv-chat',
+      ),
+    );
+    backup = BackupService(
+      store,
+      extraPrivateIdentities: () async => (roomKeys: {privateRoom.identityKey}, areaKeys: {privateArea.identityKey!}),
+    );
+
+    final all = jsonEncode(await backup.exportAll());
+    final follows = jsonEncode(await backup.exportFollows());
+    for (final encoded in [all, follows]) {
+      expect(encoded, isNot(contains('secret-channel')));
+      expect(encoded, isNot(contains('secret-list')));
+      expect(encoded, isNot(contains('secret-iptv-tag')));
+      expect(encoded, isNot(contains('secret-iptv-chat')));
+      expect(encoded, contains('public-channel'));
+    }
+  });
+
+  test('restore keeps legacy private IPTV entries known to the extra identity source', () async {
+    final privateRoom = LiveRoom(platform: 'iptv', roomId: 'secret-channel', nick: 'Local secret');
+    const privateArea = LiveArea(
+      platform: 'iptv',
+      areaType: 'secret-list',
+      areaId: 'secret-channel',
+      areaName: 'Local secret area',
+    );
+    await store.follows.add(privateRoom);
+    await store.history.record(privateRoom);
+    await store.followAreas.add(privateArea);
+    backup = BackupService(
+      store,
+      extraPrivateIdentities: () async => (roomKeys: {privateRoom.identityKey}, areaKeys: {privateArea.identityKey!}),
+    );
+    final file = v3Backup()
+      ..['favorite'] = {
+        'favoriteRooms': [v3Room('iptv', 'secret-channel', nick: 'Injected secret'), v3Room('iptv', 'public-channel')],
+        'favoriteAreas': [
+          privateArea.toJson(),
+          const LiveArea(platform: 'iptv', areaType: 'public-list', areaId: 'public-channel').toJson(),
+        ],
+      }
+      ..['history'] = {
+        'historyRooms': [v3Room('iptv', 'secret-channel', nick: 'Injected secret'), v3Room('iptv', 'public-history')],
+      };
+
+    await backup.restoreAll(file);
+    expect((await store.follows.find('iptv', 'secret-channel'))!.nick, 'Local secret');
+    expect(await store.follows.find('iptv', 'public-channel'), isNotNull);
+    expect((await store.history.all()).singleWhere((room) => room.roomId == 'secret-channel').nick, 'Local secret');
+    expect((await store.history.all()).any((room) => room.roomId == 'public-history'), isTrue);
+    expect((await store.followAreas.all()).map((area) => area.identityKey), contains(privateArea.identityKey));
+
+    await backup.restoreFollows(file);
+    expect((await store.follows.find('iptv', 'secret-channel'))!.nick, 'Local secret');
+    expect(await store.follows.find('iptv', 'public-channel'), isNotNull);
+    expect((await store.followAreas.all()).map((area) => area.identityKey), contains(privateArea.identityKey));
+  });
+
+  test('restore keeps local private tags, assignments, follows, and events', () async {
+    final privateRoom = LiveRoom(platform: 'huya', roomId: '900', nick: 'Local Secret', isPrivate: true);
+    final publicRoom = LiveRoom(platform: 'bilibili', roomId: '10');
+    await store.follows.add(privateRoom);
+    await store.follows.add(publicRoom);
+    final privateTag = (await store.tags.add('Local private tag'))!;
+    await store.tags.setTagsOf(privateRoom, [privateTag.id]);
+    final privateEventId = await store.localEvents.add(
+      LocalEvent(
+        at: DateTime.utc(2026, 2),
+        kind: LocalEventKind.chat,
+        platform: 'huya',
+        roomId: '900',
+        roomName: 'Local Secret',
+        text: 'local private chat',
+      ),
+    );
+    final file = v3Backup()
+      ..['favorite'] = {
+        'favoriteRooms': [v3Room('huya', '900', nick: 'Injected Public'), v3Room('bilibili', '11')],
+        'favoriteAreas': <Object?>[],
+      }
+      ..['tags'] = {
+        'tags': [
+          {'id': privateTag.id, 'name': 'Hijacked', 'description': '', 'order': 0},
+          {'id': 'incoming-public', 'name': 'Incoming public', 'description': '', 'order': 1},
+          {'id': 'incoming-private', 'name': 'Incoming private', 'description': '', 'order': 2},
+        ],
+        'roomTagsMap': {
+          privateRoom.identityKey: ['incoming-private'],
+          'bilibili:11': ['incoming-public', privateTag.id],
+        },
+      }
+      ..['localEvents'] = {
+        'events': [
+          LocalEvent(
+            at: DateTime.utc(2026, 2, 2),
+            kind: LocalEventKind.chat,
+            platform: 'bilibili',
+            roomId: '11',
+            text: 'incoming public chat',
+          ).toJson(),
+          LocalEvent(
+            id: privateEventId,
+            at: DateTime.utc(2026, 2, 3),
+            kind: LocalEventKind.chat,
+            platform: 'bilibili',
+            roomId: '11',
+            text: 'id collision',
+          ).toJson(),
+          LocalEvent(
+            at: DateTime.utc(2026, 2, 4),
+            kind: LocalEventKind.chat,
+            platform: 'huya',
+            roomId: '900',
+            text: 'incoming private chat',
+          ).toJson(),
+        ],
+      };
+
+    await backup.restoreAll(file);
+
+    final restoredPrivateRoom = await store.follows.find('huya', '900');
+    expect(restoredPrivateRoom, isNotNull);
+    expect(restoredPrivateRoom!.isPrivate, isTrue);
+    expect(restoredPrivateRoom.nick, 'Local Secret');
+    final tags = await store.tags.all();
+    expect(tags.map((tag) => tag.name), containsAll(['Local private tag', 'Incoming public']));
+    expect(tags.any((tag) => tag.name == 'Hijacked'), isFalse);
+    expect(tags.any((tag) => tag.name == 'Incoming private'), isFalse);
+    expect(await store.tags.tagsOf(privateRoom), [privateTag.id]);
+    final events = await store.localEvents.all();
+    expect(events.any((event) => event.id == privateEventId && event.text == 'local private chat'), isTrue);
+    expect(events.any((event) => event.text == 'incoming public chat'), isTrue);
+    expect(events.any((event) => event.text == 'incoming private chat'), isFalse);
+  });
+
   test('one restore at a time', () async {
     final first = backup.restoreAll(v3Backup());
     await expectLater(backup.restoreAll(v3Backup()), throwsStateError);

@@ -297,7 +297,7 @@ abstract final class Fc2LiveApi {
   /// `fc2live_chat_notice`, is gone ([legacyChatNotice]).
   static const Map<String, String> noticeText = {
     'fc2live_access_restricted': '该 FC2 直播需要登录、积分、门票或付费；界面保留受限状态，不将其显示成未开播。',
-    'fc2live_adult_notice': '该房间由平台标记为成人内容，不进入普通公开目录。',
+    'fc2live_adult_notice': '该房间由平台标记为私密内容，不进入普通公开目录。',
   };
 
   /// 3.x's notice of every other room (`fc2live_chat_notice`): that
@@ -676,7 +676,7 @@ abstract final class Fc2LiveApi {
             : restriction != LiveRestriction.none
             ? Fc2LiveState.restricted
             : Fc2LiveState.live,
-        isAdult: _int(channel['adult'], 'memberApi adult') == 1,
+        isAdult: _int(channel['adult'], 'memberApi restricted') == 1,
       ),
       version: version.isEmpty ? null : version,
     );

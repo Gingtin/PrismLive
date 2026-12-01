@@ -60,7 +60,7 @@ final class RoomCardData {
     this.isOffline = false,
     this.introLine,
     this.proxyMode,
-    this.isNsfw = false,
+    this.isPrivate = false,
   });
 
   /// Platform id; the badge shows it in capitals (3.x).
@@ -115,8 +115,8 @@ final class RoomCardData {
   /// Network proxy requirement mode for this room's platform.
   final ProxyBadgeMode? proxyMode;
 
-  /// Whether this room contains adult / NSFW content.
-  final bool isNsfw;
+  /// Whether this room is user-added private content.
+  final bool isPrivate;
 
   @override
   bool operator ==(Object other) =>
@@ -135,7 +135,7 @@ final class RoomCardData {
       other.platformName == platformName &&
       other.isOffline == isOffline &&
       other.introLine == introLine &&
-      other.isNsfw == isNsfw;
+      other.isPrivate == isPrivate;
 
   @override
   int get hashCode => Object.hash(
@@ -153,6 +153,6 @@ final class RoomCardData {
     platformName,
     isOffline,
     introLine,
-    isNsfw,
+    isPrivate,
   );
 }

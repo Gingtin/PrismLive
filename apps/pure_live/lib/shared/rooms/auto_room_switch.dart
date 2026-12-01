@@ -4,6 +4,7 @@ import 'package:live_core/live_core.dart';
 import 'package:live_media/live_media.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 
 /// Room reservations shared by the cells of one multi-view.
 final class AutoRoomSwitchGroup {
@@ -235,7 +236,7 @@ final class AutoRoomSwitch {
     final current = _room!;
     _attempted.add(current.identityKey);
     try {
-      final follows = await store.follows.all().timeout(lookupTimeout);
+      final follows = visibleRooms(await store.follows.all().timeout(lookupTimeout));
       if (!_current(epoch)) return;
       final at = follows.indexWhere(current.hasSameIdentity);
       final ordered = at < 0 ? follows : [...follows.skip(at + 1), ...follows.take(at + 1)];
@@ -262,7 +263,7 @@ final class AutoRoomSwitch {
           continue;
         }
         if (!_current(epoch)) return;
-        if (!detail.isLiveNow || detail.isRestricted || !_group.available(_owner, detail)) {
+        if (!isRoomVisible(detail) || !detail.isLiveNow || detail.isRestricted || !_group.available(_owner, detail)) {
           _checking = null;
           continue;
         }

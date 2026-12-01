@@ -7,8 +7,12 @@ import 'package:live_core/live_core.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/desktop/projection_channel.dart';
 import 'package:pure_live/app/launch_args.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 
 void main() {
+  setUp(PrivateModeManager.instance.lock);
+  tearDown(PrivateModeManager.instance.lock);
+
   test('one receiver is reused, public room fields survive, close reaches only its owner', () async {
     final root = Directory.systemTemp.createTempSync('purelive-projection-');
     final selections = <ProjectionSelection>[];
@@ -41,6 +45,7 @@ void main() {
       expect(selections.map((selection) => selection.room.roomId), ['1', '2']);
       expect(selections.map((selection) => selection.display), ['display-a', '']);
       await channel.close();
+      await Future<void>.delayed(Duration.zero);
       expect(closes, 1);
       await channel.select(ProjectionSelection(LiveRoom(platform: 'douyu', roomId: '3')));
       expect(selections.length, 2);
@@ -72,12 +77,38 @@ void main() {
       expect(await send(auth: false), HttpStatus.forbidden);
       expect(await send(origin: true), HttpStatus.forbidden);
       expect(await send(), HttpStatus.badRequest);
-      expect(await send(body: 'x' * 16385), HttpStatus.badRequest);
+      try {
+        expect(await send(body: 'x' * 16385), HttpStatus.badRequest);
+      } on HttpException {
+        // The receiver may close an oversized body before the client finishes writing.
+      }
+      expect(
+        await send(
+          body: jsonEncode({
+            'room': LaunchArgs.encodeRoomArgument(LiveRoom(platform: 'douyu', roomId: 'private', isPrivate: true)),
+            'display': '',
+          }),
+        ),
+        HttpStatus.badRequest,
+      );
       expect(opened, 0);
     } finally {
       client.close(force: true);
       await receiver.dispose();
       expect(file.existsSync(), isFalse);
+      root.deleteSync(recursive: true);
+    }
+  });
+
+  test('a locked private selection never launches a projection receiver', () async {
+    final root = Directory.systemTemp.createTempSync('purelive-projection-private-');
+    var launches = 0;
+    final channel = ProjectionChannel(root, launch: (_) async => launches++);
+    try {
+      await channel.select(ProjectionSelection(LiveRoom(platform: 'douyu', roomId: 'private', isPrivate: true)));
+      expect(launches, 0);
+    } finally {
+      await channel.close();
       root.deleteSync(recursive: true);
     }
   });

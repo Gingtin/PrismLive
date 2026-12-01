@@ -1,4 +1,5 @@
 import 'package:live_record/live_record.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/shared/record/record_state.dart';
 
 /// The recording centre's filters (docs/A-界面设计/A10-录制界面/A10.1-录制中心, c6, choice U1 A):
@@ -35,6 +36,12 @@ enum RecorderFilter {
     failed => state == RecordCardState.failed,
   };
 }
+
+/// The tasks private mode currently allows the recording centre to show.
+List<RecordTask> visibleRecordTasks(Iterable<RecordTask> tasks, {bool? unlocked}) => [
+  for (final task in tasks)
+    if ((unlocked ?? PrivateModeManager.instance.isUnlocked) || !recordTaskIsPrivate(task)) task,
+];
 
 /// The card state of each of [tasks] when [capacity] recordings may run at
 /// once (a queued task with a free slot shows as preparing).

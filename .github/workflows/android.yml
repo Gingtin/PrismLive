@@ -57,7 +57,7 @@ jobs:
           dart test packages/live_iptv
           dart test packages/live_store
           flutter test packages/live_ui
-          flutter test apps/pure_live/test/features/privacy/nsfw_privacy_test.dart
+          flutter test apps/pure_live/test/features/privacy/private_mode_test.dart
 
       - name: Build Android APK
         working-directory: apps/pure_live

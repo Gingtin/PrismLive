@@ -44,6 +44,7 @@ final class LiveUiStrings {
     this.copy = '复制',
     this.copied = '已复制到剪贴板',
     this.followed = '已关注',
+    this.privateContent = '私密',
   });
 
   /// Simplified Chinese (3.x `zh.json`).
@@ -101,6 +102,7 @@ final class LiveUiStrings {
     copy: 'Copy',
     copied: 'Copied to clipboard',
     followed: 'Followed',
+    privateContent: 'Private',
   );
 
   /// Empty state title (`status_empty_title`).
@@ -211,6 +213,9 @@ final class LiveUiStrings {
 
   /// The heart of a followed room's card (`followed`, V02.12).
   final String followed;
+
+  /// The badge of user-added private content (`private_content_badge`).
+  final String privateContent;
 }
 
 /// Request headers for an image address (3.x `networkImageHeaders`: some

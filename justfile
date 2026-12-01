@@ -16,7 +16,7 @@ test:
     dart test packages/live_iptv
     dart test packages/live_store
     flutter test packages/live_ui
-    flutter test apps/pure_live/test/features/privacy/nsfw_privacy_test.dart
+    flutter test apps/pure_live/test/features/privacy/private_mode_test.dart
     flutter test packages/live_player/test/decoder_budget_manager_test.dart
 
 # 3. Android build with specified target ABI (default: arm64-v8a)

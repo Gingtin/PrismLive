@@ -7,6 +7,7 @@ import 'package:live_record/live_record.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/shared/record/record_look.dart';
@@ -75,7 +76,12 @@ class _RecordButtonState extends ConsumerState<RecordButton> {
       if (mounted) setState(() {});
     });
     _notices = recorder?.notices.listen((notice) {
-      if (!mounted || notice.task.platform != widget.room.platform || notice.task.roomId != widget.room.roomId) return;
+      if (!mounted ||
+          !isRoomVisible(widget.room) ||
+          notice.task.platform != widget.room.platform ||
+          notice.task.roomId != widget.room.roomId) {
+        return;
+      }
       if (recordNoticeText(notice) case final text?) AppNavigator.toast(text);
     });
   }
@@ -88,6 +94,7 @@ class _RecordButtonState extends ConsumerState<RecordButton> {
   }
 
   void _pressed() {
+    if (!isRoomVisible(widget.latest?.call() ?? widget.room)) return;
     if (!widget.enabled) {
       AppNavigator.toast(i18n('archive_record_unavailable'));
       return;
@@ -97,6 +104,7 @@ class _RecordButtonState extends ConsumerState<RecordButton> {
 
   @override
   Widget build(BuildContext context) {
+    if (!isRoomVisible(widget.room)) return const SizedBox.shrink();
     final recording = ref.watch(recordingProvider);
     if (recording == null || !recording.available) return const SizedBox.shrink();
     final task = recording.taskFor(widget.room);

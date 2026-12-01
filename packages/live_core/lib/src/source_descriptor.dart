@@ -53,8 +53,8 @@ enum SourceCategory {
   /// Lifestyle, vlog and live e-commerce.
   lifestyle('lifestyle', '生活日常'),
 
-  /// Adult/NSFW (strictly isolated).
-  adult('adult', '成人内容');
+  /// User-added private content, hidden until private mode is unlocked.
+  privateContent('private', '私密内容');
 
   new(this.code, this.label);
 
@@ -114,9 +114,7 @@ enum SourceSupportStatus {
   final String label;
 
   /// Whether the source can be selected and played right now.
-  bool get isPlayable =>
-      this == SourceSupportStatus.ready ||
-      this == SourceSupportStatus.experimental;
+  bool get isPlayable => this == SourceSupportStatus.ready || this == SourceSupportStatus.experimental;
 }
 
 /// Metadata descriptor for a live platform, IPTV feed, or custom plugin.
@@ -130,7 +128,7 @@ class SourceDescriptor {
     required this.categories,
     required this.networkMode,
     this.supportStatus = SourceSupportStatus.ready,
-    this.isNsfw = false,
+    this.isPrivate = false,
     this.isNative = false,
     this.websiteUrl,
     this.description,
@@ -145,7 +143,7 @@ class SourceDescriptor {
     Set<SourceCategory> categories = const {SourceCategory.entertainment},
     NetworkMode networkMode = NetworkMode.direct,
     SourceSupportStatus supportStatus = SourceSupportStatus.ready,
-    bool isNsfw = false,
+    bool isPrivate = false,
   }) {
     return SourceDescriptor(
       id: id,
@@ -154,7 +152,7 @@ class SourceDescriptor {
       categories: categories,
       networkMode: networkMode,
       supportStatus: supportStatus,
-      isNsfw: isNsfw,
+      isPrivate: isPrivate,
     );
   }
 
@@ -176,9 +174,9 @@ class SourceDescriptor {
   /// Availability and implementation support state.
   final SourceSupportStatus supportStatus;
 
-  /// Whether this source is strictly categorized as NSFW (Adult Content).
-  /// Under Hard Invariant #5, NSFW sources must be 100% hidden by default.
-  final bool isNsfw;
+  /// Whether this source is user-added private content.
+  /// Private sources stay hidden until private mode is unlocked.
+  final bool isPrivate;
 
   /// Whether this is a Core Native implemented source (vs Sandbox Plugin).
   final bool isNative;
@@ -213,7 +211,7 @@ class SourceDescriptor {
     Set<SourceCategory>? categories,
     NetworkMode? networkMode,
     SourceSupportStatus? supportStatus,
-    bool? isNsfw,
+    bool? isPrivate,
     bool? isNative,
     String? websiteUrl,
     String? description,
@@ -226,7 +224,7 @@ class SourceDescriptor {
       categories: categories ?? this.categories,
       networkMode: networkMode ?? this.networkMode,
       supportStatus: supportStatus ?? this.supportStatus,
-      isNsfw: isNsfw ?? this.isNsfw,
+      isPrivate: isPrivate ?? this.isPrivate,
       isNative: isNative ?? this.isNative,
       websiteUrl: websiteUrl ?? this.websiteUrl,
       description: description ?? this.description,
@@ -242,12 +240,11 @@ class SourceDescriptor {
           id == other.id &&
           networkMode == other.networkMode &&
           supportStatus == other.supportStatus &&
-          isNsfw == other.isNsfw;
+          isPrivate == other.isPrivate;
 
   @override
-  int get hashCode => Object.hash(id, networkMode, supportStatus, isNsfw);
+  int get hashCode => Object.hash(id, networkMode, supportStatus, isPrivate);
 
   @override
-  String toString() =>
-      'SourceDescriptor($id, $name, $region, $networkMode, $supportStatus, nsfw=$isNsfw)';
+  String toString() => 'SourceDescriptor($id, $name, $region, $networkMode, $supportStatus, private=$isPrivate)';
 }

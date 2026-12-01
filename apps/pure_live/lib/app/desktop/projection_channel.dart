@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:live_core/live_core.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/launch_args.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 
 /// A random identifier for a window or a local control capability.
 String projectionNonce() {
@@ -88,13 +89,15 @@ final class ProjectionReceiver {
           throw const FormatException('invalid selection');
         }
         final room = LaunchArgs.roomFromArgs([argument]);
-        if (room == null || !SiteIds.isSupported(room.platform)) throw const FormatException('invalid room');
+        if (room == null || !SiteIds.isSupported(room.platform) || !isRoomVisible(room)) {
+          throw const FormatException('invalid room');
+        }
         // Requests are applied in arrival order even if window positioning awaits
         // a native result. A failed callback does not poison the next request.
         final done = Completer<void>();
         _tail = _tail.then((_) async {
           try {
-            if (!_disposed) await _open(ProjectionSelection(room, display: display));
+            if (!_disposed && isRoomVisible(room)) await _open(ProjectionSelection(room, display: display));
             done.complete();
           } on Object catch (error, stack) {
             done.completeError(error, stack);
@@ -167,6 +170,10 @@ final class ProjectionChannel {
   /// Sends [selection], starting a receiver only when the old one is gone.
   Future<void> select(ProjectionSelection selection) {
     if (_closed) return Future<void>.value();
+    if (!isRoomVisible(selection.room)) {
+      _pending = null;
+      return Future<void>.value();
+    }
     _pending = selection;
     return _drain ??= _run().whenComplete(() => _drain = null);
   }
@@ -175,6 +182,7 @@ final class ProjectionChannel {
     while (!_closed && _pending != null) {
       final selection = _pending!;
       _pending = null;
+      if (!isRoomVisible(selection.room)) continue;
       if (_file == null || _exited) {
         await _start();
       } else if (!await _request('GET', '/ready')) {
@@ -183,6 +191,7 @@ final class ProjectionChannel {
         throw const SocketException('Projection receiver unavailable');
       }
       if (_closed) break;
+      if (!isRoomVisible(selection.room)) continue;
       if (!await _request(
         'POST',
         '/room',

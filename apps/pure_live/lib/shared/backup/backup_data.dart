@@ -1,19 +1,28 @@
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_store/live_store.dart';
 import 'package:pure_live/app/iptv_library.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/multiview/logic/multiview_session.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/search/search_history.dart';
 import 'package:pure_live/shared/backup/backup_iptv.dart';
 
 /// The one backup service of the pages (local files and WebDAV share it, so
 /// its "one restore at a time" lock covers both).
-final Provider<BackupService> backupServiceProvider = Provider<BackupService>(
-  (ref) => BackupService(ref.watch(storeProvider)),
-);
+final Provider<BackupService> backupServiceProvider = Provider<BackupService>((ref) {
+  final store = ref.watch(storeProvider);
+  return backupServiceFor(store);
+});
+
+/// A backup service that also knows the app's private IPTV identities.
+BackupService backupServiceFor(LiveStore store, {IptvLibrary? iptv}) {
+  final library = iptv ?? StoreIptvLibrary(store);
+  return BackupService(store, extraPrivateIdentities: () => privateIptvIdentities(library));
+}
 
 /// What a backup holds or a restore applies.
 enum BackupScope {
@@ -46,17 +55,22 @@ Future<Map<String, Object?>> exportBackup(
 }) async {
   if (scope == BackupScope.follows) return await service.exportFollows();
   final data = {...await service.exportAll(includeSensitiveData: includeSensitiveData)};
-  data[searchSection] = {'history': await _storedSearchWords(store)};
+  data[searchSection] = {
+    'history': [for (final entry in await SearchHistory.publicEntries(store.meta)) entry.toJson()],
+  };
   data[iptvLibrarySection] = await exportIptvLibrary(iptv ?? StoreIptvLibrary(store));
-  if (await readMultiviewSession(store.meta) case final session?) data[multiviewSection] = {'session': session};
+  if (await readMultiviewSession(store.meta) case final session?) {
+    final publicSession = _publicMultiviewSession(session);
+    if (publicSession != null) data[multiviewSection] = {'session': publicSession};
+  }
   return data;
 }
 
-/// Applies [json] for [scope]; a full restore also replaces the search
-/// words, the IPTV playlists and the multi-view's last arrangement when the
-/// file has them (3.x's files have none: they stay). Throws
-/// [FormatException] for a file that is not a backup and [StateError] when
-/// another restore runs.
+/// Applies [json] for [scope]; a full restore also replaces the public search
+/// words (keeping local private ones), the IPTV playlists and the multi-view's
+/// last arrangement when the file has them (3.x's files have none: they stay).
+/// Throws [FormatException] for a file that is not a backup and [StateError]
+/// when another restore runs.
 Future<void> restoreBackup(
   BackupService service,
   LiveStore store,
@@ -66,10 +80,38 @@ Future<void> restoreBackup(
 }) async {
   if (scope == BackupScope.follows) return await service.restoreFollows(json);
   await service.restoreAll(json);
-  final words = searchWordsIn(json);
-  if (words != null) await store.meta.set(SearchHistory.key, jsonEncode(words));
+  if (searchWordsIn(json) case final words?) {
+    await SearchHistory.restorePublicWords(store.meta, words);
+  }
   if (iptvBackupIn(json) case final library?) await restoreIptvLibrary(iptv ?? StoreIptvLibrary(store), library);
-  if (multiviewSessionIn(json) case final session?) await writeMultiviewSession(store.meta, session);
+  if (multiviewSessionIn(json) case final session?) {
+    await _restoreMultiviewSession(store.meta, session);
+  }
+}
+
+Future<void> _restoreMultiviewSession(MetaStore meta, Map<String, Object?> session) async {
+  final publicSession = _publicMultiviewSession(session);
+  if (publicSession == null) return;
+  final current = await readMultiviewSession(meta);
+  final currentRooms = current?['rooms'] as List? ?? const [];
+  final incomingRooms = publicSession['rooms']! as List;
+  final rooms = <Object?>[...currentRooms];
+  Map<String, Object?> roomMap(Object? room) =>
+      room is Map ? {for (final MapEntry(:key, :value) in room.entries) '$key': value} : const {};
+  bool privateAt(int index) => index < rooms.length && _isPrivateRoomMap(roomMap(rooms[index]));
+  for (var i = 0; i < incomingRooms.length; i++) {
+    var target = i;
+    if (privateAt(target)) {
+      target = rooms.indexWhere((room) => !_isPrivateRoomMap(roomMap(room)), i);
+      if (target < 0) target = rooms.length;
+    }
+    if (target < rooms.length) {
+      rooms[target] = incomingRooms[i];
+    } else {
+      rooms.add(incomingRooms[i]);
+    }
+  }
+  await writeMultiviewSession(meta, {...publicSession, 'rooms': rooms});
 }
 
 /// The multi-view arrangement of a backup, or null when the file has none.
@@ -78,43 +120,102 @@ Map<String, Object?>? multiviewSessionIn(Map<String, Object?> json) {
   return section is Map ? multiviewSessionOf(section['session']) : null;
 }
 
-/// The rooms of an arrangement, by identity (empty cells left out).
-List<String> _multiviewRooms(Map<String, Object?>? session) => [
-  for (final room in session?['rooms'] as List? ?? const [])
-    if (room is Map && room['platform'] is String && room['roomId'] is String)
-      '${(room['platform'] as String).trim().toLowerCase()}:${(room['roomId'] as String).trim().toLowerCase()}',
-];
+/// The rooms of an arrangement, by identity (empty and private cells left out).
+List<String> _multiviewRooms(Map<String, Object?>? session) {
+  final rooms = session?['rooms'];
+  if (rooms is! List) return const [];
+  return [
+    for (final room in rooms)
+      if (room is Map<String, Object?> &&
+          _isPublicRoomMap(room) &&
+          room['platform'] is String &&
+          room['roomId'] is String)
+        '${(room['platform']! as String).trim().toLowerCase()}:${(room['roomId']! as String).trim().toLowerCase()}',
+  ];
+}
 
-/// The search words of a backup, cleaned like the search page keeps them
-/// (trimmed, cut, case-insensitively unique, at most [SearchHistory.limit]),
-/// or null when the file has none.
+Map<String, Object?>? _publicMultiviewSession(Map<String, Object?>? session) {
+  final checked = multiviewSessionOf(session);
+  if (checked == null) return null;
+  final rooms = checked['rooms'];
+  if (rooms is! List) return null;
+  return {
+    ...checked,
+    'rooms': [
+      for (final room in rooms.whereType<Map<String, Object?>>())
+        if (_isPublicRoomMap(room)) room,
+    ],
+  };
+}
+
+bool _isPublicRoomMap(Map<String, Object?> room) {
+  try {
+    return !isPrivateRoom(LiveRoom.fromJson(room));
+  } on FormatException {
+    return false;
+  }
+}
+
+bool _isPrivateRoomMap(Map<String, Object?> room) {
+  try {
+    return isPrivateRoom(LiveRoom.fromJson(room));
+  } on FormatException {
+    return false;
+  }
+}
+
+/// The public search words of a backup, cleaned like the search page keeps
+/// them (trimmed, cut, case-insensitively unique, at most [SearchHistory.limit]).
+/// Legacy strings and entries without an explicit public marker are ignored.
+/// Null means the file has no usable public search section; an empty list is
+/// a valid public history that clears the current public words on restore.
 List<String>? searchWordsIn(Map<String, Object?> json) {
   final section = json[searchSection];
   if (section is! Map || section['history'] is! List) return null;
-  return _cleanWords((section['history']! as List).whereType<String>());
+  final history = section['history']! as List;
+  if (history.isEmpty) return const [];
+  final privateWords = <String>{};
+  final publicWords = <String>[];
+  for (final value in history) {
+    final entry = SearchHistoryEntry.fromJson(value);
+    if (entry == null) continue;
+    final word = _cleanSearchWord(entry.word);
+    if (word == null) continue;
+    if (entry.isPrivate) {
+      privateWords.add(word.toLowerCase());
+    } else {
+      publicWords.add(word);
+    }
+  }
+  if (publicWords.isEmpty) return null;
+  final words = _cleanWords([
+    for (final word in publicWords)
+      if (!privateWords.contains(word.toLowerCase())) word,
+  ]);
+  return words.isEmpty ? null : words;
+}
+
+String? _cleanSearchWord(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return null;
+  return text.length > SearchHistory.maxLength ? text.substring(0, SearchHistory.maxLength) : text;
 }
 
 List<String> _cleanWords(Iterable<String> words) {
   final seen = <String>{};
   final result = <String>[];
-  for (final word in words) {
-    var text = word.trim();
-    if (text.isEmpty) continue;
-    if (text.length > SearchHistory.maxLength) text = text.substring(0, SearchHistory.maxLength);
-    if (!seen.add(text.toLowerCase())) continue;
-    result.add(text);
+  for (final raw in words) {
+    final word = _cleanSearchWord(raw);
+    if (word == null || !seen.add(word.toLowerCase())) continue;
+    result.add(word);
     if (result.length == SearchHistory.limit) break;
   }
   return result;
 }
 
-Future<List<String>> _storedSearchWords(LiveStore store) async {
-  try {
-    final decoded = jsonDecode(await store.meta.get(SearchHistory.key) ?? '[]');
-    return decoded is List ? _cleanWords(decoded.whereType<String>()) : const [];
-  } on FormatException {
-    return const [];
-  }
+Future<List<String>> _storedPublicSearchWords(LiveStore store) async {
+  final entries = await SearchHistory.publicEntries(store.meta);
+  return [for (final entry in entries) entry.word];
 }
 
 /// One part of the data a restore replaces.
@@ -263,16 +364,31 @@ Future<RestorePreview> previewRestore(
   };
   final followsOnly = snapshot.favoritesOnly;
   final effective = followsOnly ? BackupScope.follows : scope;
+  final iptvLibrary = iptv ?? StoreIptvLibrary(store);
+  final currentService = backupServiceFor(store, iptv: iptvLibrary);
+  final currentJson = effective == BackupScope.follows
+      ? await currentService.exportFollows()
+      : await currentService.exportAll();
+  final current = LegacySnapshot.fromBackup(currentJson);
   final parts = <RestorePart>[];
   final kept = <RestorePartKind>[];
 
   if (snapshot.follows case final rooms?) {
-    parts.add(RestorePart.compare(RestorePartKind.follows, await store.follows.all(), rooms, (r) => r.identityKey));
+    parts.add(
+      RestorePart.compare(RestorePartKind.follows, current.follows ?? const <LiveRoom>[], rooms, (r) => r.identityKey),
+    );
   } else {
     kept.add(RestorePartKind.follows);
   }
   if (snapshot.followAreas case final areas?) {
-    parts.add(RestorePart.compare(RestorePartKind.areas, await store.followAreas.all(), areas, (a) => a.identityKey));
+    parts.add(
+      RestorePart.compare(
+        RestorePartKind.areas,
+        current.followAreas ?? const <LiveArea>[],
+        areas,
+        (a) => a.identityKey,
+      ),
+    );
   } else {
     kept.add(RestorePartKind.areas);
   }
@@ -290,13 +406,16 @@ Future<RestorePreview> previewRestore(
 
   String lower(String value) => value.toLowerCase();
   if (snapshot.history case final rooms?) {
-    parts.add(RestorePart.compare(RestorePartKind.history, await store.history.all(), rooms, (r) => r.identityKey));
+    parts.add(
+      RestorePart.compare(RestorePartKind.history, current.history ?? const <LiveRoom>[], rooms, (r) => r.identityKey),
+    );
   } else {
     kept.add(RestorePartKind.history);
   }
   if (snapshot.tags case final tags?) {
-    final current = await store.tags.all();
-    parts.add(RestorePart.compare(RestorePartKind.tags, current, tags, (t) => lower(t.name)));
+    parts.add(
+      RestorePart.compare(RestorePartKind.tags, current.tags ?? const <StoreTag>[], tags, (t) => lower(t.name)),
+    );
   } else {
     kept.add(RestorePartKind.tags);
   }
@@ -319,16 +438,25 @@ Future<RestorePreview> previewRestore(
     kept.add(RestorePartKind.webdav);
   }
   if (searchWordsIn(json) case final words?) {
-    parts.add(RestorePart.compare(RestorePartKind.search, await _storedSearchWords(store), words, lower));
+    final current = await _storedPublicSearchWords(store);
+    parts.add(RestorePart.compare(RestorePartKind.search, current, words, lower));
   } else {
     kept.add(RestorePartKind.search);
   }
   if (iptvBackupIn(json) case final library?) {
+    final saved = await iptvLibrary.playlists();
+    final privateIds = {
+      for (final playlist in saved)
+        if (playlist.isPrivate) playlist.id,
+    };
     final current = [
-      for (final playlist in await (iptv ?? StoreIptvLibrary(store)).playlists())
-        if (!playlist.isHot) playlist,
+      for (final playlist in saved)
+        if (!playlist.isHot && !playlist.isPrivate) playlist,
     ];
-    final incoming = [for (final entry in library.playlists) entry.playlist];
+    final incoming = [
+      for (final entry in library.playlists)
+        if (!privateIds.contains(entry.playlist.id)) entry.playlist,
+    ];
     parts.add(RestorePart.compare(RestorePartKind.iptv, current, incoming, (playlist) => playlist.id));
   } else {
     kept.add(RestorePartKind.iptv);
@@ -336,7 +464,14 @@ Future<RestorePreview> previewRestore(
   if (LocalEventStore.inBackup(json) case final events?) {
     String key(LocalEvent event) =>
         '${event.kind.name}|${event.at.millisecondsSinceEpoch}|${event.text}|${event.giftId}';
-    parts.add(RestorePart.compare(RestorePartKind.localEvents, await store.localEvents.all(), events, key));
+    parts.add(
+      RestorePart.compare(
+        RestorePartKind.localEvents,
+        LocalEventStore.inBackup(currentJson) ?? const <LocalEvent>[],
+        events,
+        key,
+      ),
+    );
   } else {
     kept.add(RestorePartKind.localEvents);
   }

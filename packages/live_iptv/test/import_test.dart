@@ -53,6 +53,7 @@ void main() {
   late _FakeHttp http;
   late IptvImporter importer;
   var selected = '';
+  var privateUnlocked = false;
   var clock = DateTime.utc(2026, 10, 1, 12);
   var ids = 0;
 
@@ -61,6 +62,7 @@ void main() {
     library = MemoryIptvLibrary();
     http = _FakeHttp();
     selected = '';
+    privateUnlocked = false;
     clock = DateTime.utc(2026, 10, 1, 12);
     ids = 0;
     importer = IptvImporter(
@@ -76,8 +78,13 @@ void main() {
 
   tearDown(() => directory.deleteSync(recursive: true));
 
-  IptvSite site() =>
-      IptvSite(library: library, importer: importer, selectedGuideSourceId: () => selected, now: () => clock);
+  IptvSite site() => IptvSite(
+    library: library,
+    importer: importer,
+    selectedGuideSourceId: () => selected,
+    now: () => clock,
+    isPrivateModeUnlocked: () => privateUnlocked,
+  );
 
   for (final format in ['m3u', 'txt']) {
     test('issue 48: $format imports RTP and preserves it through room resolution', () async {
@@ -153,6 +160,92 @@ void main() {
     );
   });
 
+  test('private subscriptions are explicit, persisted and isolated from same-name public lists', () async {
+    const body = '#EXTM3U\n#EXTINF:-1,Private Channel\nhttps://f/private\n';
+    final publicResult = await importer.importPlaylistText(
+      '#EXTM3U\n#EXTINF:-1,Public Channel\nhttps://f/public\n',
+      'same',
+    );
+    final privateResult = await importer.importPlaylistText(body, 'same', isPrivate: true);
+    expect(publicResult.isImported, isTrue);
+    expect(privateResult.isImported, isTrue);
+    expect(privateResult.id, isNot(publicResult.id));
+    final playlists = await library.playlists();
+    expect(playlists, hasLength(2));
+    expect(playlists.where((playlist) => playlist.isPrivate), hasLength(1));
+    final privatePlaylist = playlists.singleWhere((playlist) => playlist.isPrivate);
+    expect(privatePlaylist.name, 'same');
+    final channels = await library.channels(privatePlaylist.id);
+    expect(channels.single.isPrivate, isTrue);
+    final channelId = channels.single.id;
+
+    final locked = site();
+    final publicCategories = await locked.getCategories(1, 30);
+    expect(publicCategories.single.name, 'same');
+    expect(publicCategories.single.children.single.areaName, 'Public Channel');
+    expect(await locked.getRecommendRooms(), isEmpty);
+    expect(await locked.searchRooms('private'), isEmpty);
+    expect(() => locked.getRoomDetail(roomId: channelId), throwsA(isA<NotFound>()));
+    expect(
+      await locked.getPlayUrls(
+        detail: LiveRoom(data: channelId),
+        quality: const LivePlayQuality(quality: '默认'),
+      ),
+      isEmpty,
+    );
+
+    privateUnlocked = true;
+    final unlocked = site();
+    final unlockedCategories = await unlocked.getCategories(1, 30);
+    expect(unlockedCategories.map((category) => category.name), contains('same'));
+    expect(
+      unlockedCategories.expand((category) => category.children).map((area) => area.areaName),
+      contains('Private Channel'),
+    );
+    final room = await unlocked.getRoomDetail(roomId: channelId);
+    expect(room.isPrivate, isTrue);
+    final quality = (await unlocked.getPlayQualities(detail: room)).single;
+    expect(await unlocked.getPlayUrls(detail: room, quality: quality), ['https://f/private']);
+  });
+
+  test('a private import that locks during download is cancelled before commit', () async {
+    const url = 'https://f/private/list.m3u';
+    http
+      ..bodies[url] = utf8.encode('#EXTM3U\n#EXTINF:-1,Private Channel\nhttps://f/private\n')
+      ..gate = Completer<void>()
+      ..requested = Completer<void>();
+    var unlocked = true;
+
+    final pending = importer.importPlaylistFromUrl(url, name: 'Private', isPrivate: true, canCommit: () => unlocked);
+    await http.requested!.future;
+    unlocked = false;
+    http.gate!.complete();
+
+    final result = await pending;
+    expect(result.status, IptvImportStatus.cancelled);
+    expect(await library.playlists(), isEmpty);
+  });
+
+  test('batch import stops requesting sources after private mode locks', () async {
+    http.bodies['https://f/one.m3u'] = utf8.encode('#EXTM3U\n#EXTINF:-1,One\nhttps://f/one\n');
+    http.bodies['https://f/two.m3u'] = utf8.encode('#EXTM3U\n#EXTINF:-1,Two\nhttps://f/two\n');
+    var unlocked = true;
+
+    final result = await importer.importBatchSources(
+      sources: const [
+        ExtractedSource(name: 'One', url: 'https://f/one.m3u'),
+        ExtractedSource(name: 'Two', url: 'https://f/two.m3u'),
+      ],
+      isPrivate: true,
+      canCommit: () => unlocked,
+      onProgress: (_, _, _) => unlocked = false,
+    );
+
+    expect((result.succeeded, result.failed), (0, 1));
+    expect(http.requests, hasLength(1));
+    expect(await library.playlists(), isEmpty);
+  });
+
   test('unknown rooms: a stream URL plays as it is, anything else is NotFound', () async {
     final iptv = site();
     final room = await iptv.getRoomDetail(roomId: 'udp://239.0.0.1:1234');
@@ -196,10 +289,7 @@ void main() {
     final guide = await importer.importGuide(bytes: utf8.encode(offAirGuide), name: 'g_offair', source: '/tmp/off.xml');
     selected = guide.id!;
 
-    await importer.importPlaylistText(
-      '#EXTM3U\n#EXTINF:-1 tvg-id="cctv1",CCTV-1\nhttp://f/cctv1.m3u8\n',
-      'cctv.m3u',
-    );
+    await importer.importPlaylistText('#EXTM3U\n#EXTINF:-1 tvg-id="cctv1",CCTV-1\nhttp://f/cctv1.m3u8\n', 'cctv.m3u');
     final playlist = (await library.playlists()).single;
     final channel = (await library.channels(playlist.id)).single;
 

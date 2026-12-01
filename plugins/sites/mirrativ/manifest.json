@@ -14,6 +14,6 @@
     "game"
   ],
   "networkMode": "proxyRecommended",
-  "isNsfw": false,
+  "isPrivate": false,
   "entryPoint": "index.js"
 }

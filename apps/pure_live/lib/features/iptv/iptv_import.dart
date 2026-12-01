@@ -6,7 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/features/iptv/iptv_data.dart';
-import 'package:pure_live/features/privacy/nsfw_privacy_manager.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 
 /// What is imported.
@@ -35,8 +35,8 @@ enum IptvImportOrigin {
   /// Smart extraction & batch import (playlists only).
   batch,
 
-  /// Import privacy M3U / NSFW subscription (playlists only, 18+).
-  privacyM3u,
+  /// A user-added private subscription (playlists only).
+  privateSubscription,
 
   /// The built-in default guide (guides only).
   defaultGuide,
@@ -146,12 +146,7 @@ Future<IptvImportOrigin?> chooseImportOrigin(BuildContext context, IptvImportKin
                 i18n(playlist ? 'iptv_origin_network_playlist' : 'iptv_origin_network_guide'),
               ),
               if (playlist) ...[
-                option(
-                  IptvImportOrigin.presets,
-                  AppIcons.settingsPreferPlatform,
-                  '精选预设源',
-                  '央视与各大卫视（每日测速）、赛事与精选源',
-                ),
+                option(IptvImportOrigin.presets, AppIcons.settingsPreferPlatform, '精选预设源', '央视与各大卫视（每日测速）、赛事与精选源'),
                 option(
                   IptvImportOrigin.batch,
                   AppIcons.batchSources,
@@ -164,12 +159,12 @@ Future<IptvImportOrigin?> chooseImportOrigin(BuildContext context, IptvImportKin
                   i18n('iptv_origin_text'),
                   i18n('iptv_origin_text_desc'),
                 ),
-                if (NsfwPrivacyManager.instance.isUnlocked)
+                if (PrivateModeManager.instance.isUnlocked)
                   option(
-                    IptvImportOrigin.privacyM3u,
+                    IptvImportOrigin.privateSubscription,
                     Icons.shield_outlined,
-                    '导入隐私 M3U 源 (18+)',
-                    '导入外部成人/私密订阅源，自动继承 18🈲 隔离并接入测速',
+                    i18n('iptv_origin_private_subscription'),
+                    i18n('iptv_origin_private_subscription_desc'),
                   ),
               ] else
                 option(
@@ -301,13 +296,16 @@ InputDecoration iptvFieldDecoration(
 /// button becomes "重试"; it closes with the result when it succeeds.
 class IptvNetworkImportDialog extends StatefulWidget {
   /// Creates the dialog.
-  const new({required this.kind, required this.run, this.onSwitchToBatch, super.key});
+  const new({required this.kind, required this.run, this.isPrivate = false, this.onSwitchToBatch, super.key});
 
   /// What is imported.
   final IptvImportKind kind;
 
   /// The import.
   final IptvImportRun run;
+
+  /// Whether the imported playlist stays in private mode.
+  final bool isPrivate;
 
   /// Optional callback to open batch import when multi-source text is detected.
   final void Function(String text)? onSwitchToBatch;
@@ -328,12 +326,27 @@ class _NetworkImportDialogState extends State<IptvNetworkImportDialog> {
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
     _url.addListener(_onUrlChanged);
+    if (widget.isPrivate && !PrivateModeManager.instance.isUnlocked) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Navigator.pop(context);
+      });
+    }
+  }
+
+  void _privateModeChanged() {
+    if (!widget.isPrivate || PrivateModeManager.instance.isUnlocked || !mounted) return;
+    _url.clear();
+    _name.clear();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.pop(context);
+    });
   }
 
   void _onUrlChanged() {
     final text = _url.text.trim();
-    if (widget.kind == IptvImportKind.playlist && text.isNotEmpty) {
+    if (!widget.isPrivate && widget.kind == IptvImportKind.playlist && text.isNotEmpty) {
       final sources = IptvSmartExtractor.extract(text);
       if (sources.length == 1) {
         final first = sources.first;
@@ -354,6 +367,7 @@ class _NetworkImportDialogState extends State<IptvNetworkImportDialog> {
 
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
     _url.dispose();
     _name.dispose();
     super.dispose();
@@ -366,6 +380,10 @@ class _NetworkImportDialogState extends State<IptvNetworkImportDialog> {
 
   Future<void> _submit() async {
     if (_running) return;
+    if (widget.isPrivate && !PrivateModeManager.instance.isUnlocked) {
+      Navigator.pop(context);
+      return;
+    }
     final url = _url.text.trim();
     final urlError = url.isEmpty
         ? i18n('enter_download_link')

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:live_core/live_core.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
@@ -39,6 +40,7 @@ bool _opening = false;
 /// platform or a missing id is refused with the same words, and a second
 /// request while one opens is ignored.
 Future<LiveRoom?> openTvRoom(LiveRoom room, {List<LiveRoom> playlist = const []}) async {
+  if (!isRoomVisible(room)) return null;
   if (_opening) return null;
   final platform = room.platform.trim().toLowerCase();
   if (platform.isEmpty || room.roomId.isEmpty || !SiteIds.isSupported(platform)) {
@@ -48,7 +50,7 @@ Future<LiveRoom?> openTvRoom(LiveRoom room, {List<LiveRoom> playlist = const []}
   _opening = true;
   unawaited(Future<void>.delayed(AppNavigator.openGuard, () => _opening = false));
   final playable = [
-    for (final item in playlist)
+    for (final item in visibleRooms(playlist))
       if (SiteIds.isSupported(item.platform.trim().toLowerCase()) && item.roomId.isNotEmpty) item,
   ];
   final shown = ValueNotifier<LiveRoom?>(room);

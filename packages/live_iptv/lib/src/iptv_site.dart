@@ -32,10 +32,12 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
     this.popularPlaylistId = _none,
     this.hotRemoved = _kept,
     this.now = DateTime.now,
+    this.isPrivateModeUnlocked = _unlocked,
   });
 
   static String _none() => '';
   static bool _kept() => false;
+  static bool _unlocked() => true;
 
   /// Storage.
   final IptvLibrary library;
@@ -52,11 +54,13 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
   /// Whether the hot playlist was deleted (it is not imported again).
   final bool Function() hotRemoved;
 
+  /// Whether private playlists and channels may be shown and played.
+  final bool Function() isPrivateModeUnlocked;
+
   /// Clock for the programme on air.
   final DateTime Function() now;
 
-  static final RegExp _lineSuffix =
-      RegExp(r'\s*[-_]?\s*[\(\[（【]?(?:线路|Line)\s*\d+[\)\]）】]?\s*$', caseSensitive: false);
+  static final RegExp _lineSuffix = RegExp(r'\s*[-_]?\s*[\(\[（【]?(?:线路|Line)\s*\d+[\)\]）】]?\s*$', caseSensitive: false);
 
   /// Strips line suffix such as `(线路1)`, `（线路2）`, `【线路3】`, `(Line 1)` to find the common channel base name.
   static String channelBaseName(String name) {
@@ -116,12 +120,12 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
     if (page > 1) return const [];
     return [
       for (final playlist in await library.playlists())
-        if (!playlist.isHot)
+        if (!playlist.isHot && (isPrivateModeUnlocked() || !playlist.isPrivate))
           LiveCategory(
             id: playlist.id,
             name: playlist.name,
             children: [
-              for (final channel in _deduplicateChannels(await library.channels(playlist.id)))
+              for (final channel in _deduplicateChannels(await _visibleChannels(playlist.id)))
                 LiveArea(
                   platform: id,
                   areaType: playlist.id,
@@ -139,28 +143,29 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
   Future<List<LiveRoom>> getCategoryRooms(LiveArea category, {int page = 1, int pageSize = 30}) async {
     if (page > 1) return const [];
     final channel = await library.channel(category.areaId);
-    if (channel == null) return const [];
+    if (channel == null || !await _isVisible(channel)) return const [];
     final guide = await _guide(channel);
-    return [
-      _room(
-        channel,
-        nick: channel.entry.groupTitle ?? '',
-        title: channelBaseName(channel.name),
-        guide: guide,
-      ),
-    ];
+    return [_room(channel, nick: channel.entry.groupTitle ?? '', title: channelBaseName(channel.name), guide: guide)];
   }
 
   @override
   Future<List<LiveRoom>> getRecommendRooms({int page = 1, int pageSize = 30}) async {
     if (page > 1) return const [];
-    final id = shownIptvPlaylist(await library.playlists(), wanted: popularPlaylistId(), hotRemoved: hotRemoved());
+    final playlists = await library.playlists();
+    final visible = [
+      if (isPrivateModeUnlocked())
+        ...playlists
+      else
+        for (final playlist in playlists)
+          if (!playlist.isPrivate) playlist,
+    ];
+    final id = shownIptvPlaylist(visible, wanted: popularPlaylistId(), hotRemoved: hotRemoved());
     if (id == null) return const [];
     if (id == IptvPlaylist.hotId) {
       return await hotRooms();
     }
     final playlist = await library.playlist(id);
-    if (playlist != null && playlist.isRemote) {
+    if (playlist != null && playlist.isRemote && (isPrivateModeUnlocked() || !playlist.isPrivate)) {
       final last = playlist.lastRefresh;
       if (last == null || now().difference(last) > const Duration(seconds: 15)) {
         try {
@@ -174,10 +179,18 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
   /// Forces a sync of the active remote playlist on pull-to-refresh,
   /// pulling fresh streamers and live snapshot covers from upstream.
   Future<void> syncCurrentPlaylist() async {
-    final id = shownIptvPlaylist(await library.playlists(), wanted: popularPlaylistId(), hotRemoved: hotRemoved());
+    final playlists = await library.playlists();
+    final visible = [
+      if (isPrivateModeUnlocked())
+        ...playlists
+      else
+        for (final playlist in playlists)
+          if (!playlist.isPrivate) playlist,
+    ];
+    final id = shownIptvPlaylist(visible, wanted: popularPlaylistId(), hotRemoved: hotRemoved());
     if (id == null || id == IptvPlaylist.hotId) return;
     final playlist = await library.playlist(id);
-    if (playlist != null && playlist.isRemote) {
+    if (playlist != null && playlist.isRemote && (isPrivateModeUnlocked() || !playlist.isPrivate)) {
       try {
         await importer.syncPlaylist(playlist);
       } on Object catch (_) {}
@@ -194,7 +207,7 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
       channels = await library.channels(IptvPlaylist.hotId);
     }
     if (hotRemoved()) return const [];
-    final dedup = _deduplicateChannels(channels);
+    final dedup = _deduplicateChannels(await _visibleChannels(IptvPlaylist.hotId));
     final guides = await _guidesForChannels(dedup);
     return [
       for (final channel in dedup)
@@ -209,7 +222,7 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
   }
 
   Future<List<LiveRoom>> _playlistRooms(String id) async {
-    final channels = _deduplicateChannels(await library.channels(id));
+    final channels = _deduplicateChannels(await _visibleChannels(id));
     final guides = await _guidesForChannels(channels);
     return [
       for (final channel in channels)
@@ -226,7 +239,8 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
   @override
   Future<List<LiveRoom>> searchRooms(String keyword, {int page = 1, int pageSize = 30}) async {
     if (page > 1 || keyword.trim().isEmpty) return const [];
-    final matches = _deduplicateChannels(await library.searchChannels(keyword));
+    final all = await library.searchChannels(keyword);
+    final matches = _deduplicateChannels(await _filterVisibleChannels(all));
     final guides = await _guidesForChannels(matches);
     return [
       for (final channel in matches)
@@ -251,6 +265,7 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
       if (!isSupportedStreamUrl(url, {...M3uParser.schemes, ...TxtParser.schemes})) throw NotFound(id, roomId);
       return LiveRoom(roomId: roomId, platform: id, link: url, data: url, watching: '', liveStatus: LiveStatus.live);
     }
+    if (!await _isVisible(channel)) throw NotFound(id, roomId);
     final guide = await _guide(channel);
     return _room(
       channel,
@@ -267,14 +282,16 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
 
   @override
   Future<List<LivePlayQuality>> getPlayQualities({required LiveRoom detail}) async {
+    if (!isPrivateModeUnlocked() && detail.isPrivate) throw NotFound(id, detail.roomId);
     final primaryUrl = detail.data?.toString().trim() ?? '';
     if (primaryUrl.isEmpty) return const [];
     final urls = <String>[primaryUrl];
     final channel = await library.channel(detail.roomId);
     if (channel != null) {
+      if (!await _isVisible(channel)) throw NotFound(id, detail.roomId);
       final base = channelBaseName(channel.name);
       if (base.isNotEmpty) {
-        final allChannels = await library.channels(channel.playlistId);
+        final allChannels = await _visibleChannels(channel.playlistId);
         for (final other in allChannels) {
           if (other.id != channel.id && channelBaseName(other.name) == base) {
             final u = other.entry.streamUrl.trim();
@@ -288,13 +305,16 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
     final sortedUrls = urls.length > 1
         ? await StreamProbe.sortLinesBySpeed(importer.http, urls, timeout: const Duration(milliseconds: 1000))
         : urls;
-    return [
-      LivePlayQuality(quality: '默认', id: qualityId, sort: 1, data: sortedUrls),
-    ];
+    return [LivePlayQuality(quality: '默认', id: qualityId, sort: 1, data: sortedUrls)];
   }
 
   @override
   Future<List<String>> getPlayUrls({required LiveRoom detail, required LivePlayQuality quality}) async {
+    if (!isPrivateModeUnlocked()) {
+      if (detail.isPrivate) throw NotFound(id, detail.roomId);
+      final channel = await library.channel(detail.roomId);
+      if (channel != null && !await _isVisible(channel)) throw NotFound(id, detail.roomId);
+    }
     final data = quality.data;
     if (data is! List) return const [];
     return [
@@ -307,10 +327,41 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
   Future<bool> getLiveStatus({required String roomId}) async {
     final channel = await library.channel(roomId);
     if (channel != null) {
+      if (!await _isVisible(channel)) throw NotFound(id, roomId);
       final guide = await _guide(channel);
       if (isOffAirProgramme(guide?.programme?.title)) return false;
     }
     return true;
+  }
+
+  Future<List<IptvChannel>> _visibleChannels(String playlistId) async {
+    final channels = await library.channels(playlistId);
+    if (isPrivateModeUnlocked()) return channels;
+    final playlist = await library.playlist(playlistId);
+    if (playlist?.isPrivate == true) return const [];
+    return [
+      for (final channel in channels)
+        if (!channel.isPrivate) channel,
+    ];
+  }
+
+  Future<List<IptvChannel>> _filterVisibleChannels(List<IptvChannel> channels) async {
+    if (isPrivateModeUnlocked()) return channels;
+    final privatePlaylists = {
+      for (final playlist in await library.playlists())
+        if (playlist.isPrivate) playlist.id,
+    };
+    return [
+      for (final channel in channels)
+        if (!channel.isPrivate && !privatePlaylists.contains(channel.playlistId)) channel,
+    ];
+  }
+
+  Future<bool> _isVisible(IptvChannel channel) async {
+    if (isPrivateModeUnlocked()) return true;
+    if (channel.isPrivate) return false;
+    final playlist = await library.playlist(channel.playlistId);
+    return playlist?.isPrivate != true;
   }
 
   Future<Map<String, ({String key, EpgProgramme? programme})>> _guidesForChannels(List<IptvChannel> channels) async {
@@ -341,10 +392,7 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
     for (final prog in onAir) {
       progByKey.putIfAbsent(prog.channelKey, () => prog);
     }
-    return {
-      for (final entry in channelKeys.entries)
-        entry.key: (key: entry.value, programme: progByKey[entry.value]),
-    };
+    return {for (final entry in channelKeys.entries) entry.key: (key: entry.value, programme: progByKey[entry.value])};
   }
 
   Future<({String key, EpgProgramme? programme})?> _guide(IptvChannel channel) async =>
@@ -367,6 +415,7 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
     return LiveRoom(
       roomId: channel.id,
       platform: id,
+      isPrivate: channel.isPrivate,
       title: displayTitle,
       nick: nick,
       avatar: logo,

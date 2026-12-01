@@ -6,6 +6,8 @@ import 'package:flutter/widgets.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_store/live_store.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/rooms/room_identity.dart';
 import 'package:pure_live/shared/rooms/room_prompt.dart';
 import 'package:pure_live/shared/rooms/share_code.dart';
 
@@ -54,6 +56,7 @@ final class ClipboardRoomWatcher {
     required this.settings,
     required this.prompt,
     required this.open,
+    this.resolve,
     this.iptvPrompt,
     this.openIptvBatch,
     this.read = readClipboardText,
@@ -73,6 +76,9 @@ final class ClipboardRoomWatcher {
 
   /// Opens the room the user chose.
   final Future<void> Function(LiveRoom room) open;
+
+  /// Resolves local privacy metadata before a room is offered or opened.
+  final RoomPrivacyResolver? resolve;
 
   /// Optional prompt for IPTV sources.
   final Future<bool> Function(List<ExtractedSource> sources, String text)? iptvPrompt;
@@ -143,7 +149,14 @@ final class ClipboardRoomWatcher {
       final room = decodeRoomShareCode(text);
       if (room == null) return;
       _lastOffered = text;
-      if (await prompt(room) == RoomPromptChoice.enter && !_disposed) await open(room);
+      LiveRoom? resolved = room;
+      if (resolve case final resolve?) {
+        resolved = await resolve(room);
+      }
+      if (_disposed || resolved == null || !resolved.hasSameIdentity(room) || !isRoomVisible(resolved)) return;
+      if (await prompt(resolved) == RoomPromptChoice.enter && !_disposed && isRoomVisible(resolved)) {
+        await open(resolved);
+      }
     } on Object catch (error, stack) {
       log('Clipboard check failed', name: 'ClipboardRoomWatcher', error: error, stackTrace: stack);
     }

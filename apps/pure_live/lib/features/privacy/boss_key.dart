@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:pure_live/app/commands.dart';
 import 'package:pure_live/app/desktop/desktop_window.dart';
-import 'package:pure_live/features/privacy/nsfw_privacy_manager.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
 
@@ -20,8 +20,8 @@ abstract final class BossKey {
       }
     } on Object catch (_) {}
 
-    // 2. Lock NSFW privacy and wipe volatile credentials
-    NsfwPrivacyManager.instance.lock();
+    // 2. Lock private mode and wipe volatile credentials
+    PrivateModeManager.instance.lock();
 
     // 3. Return to clean initial home route
     try {
@@ -38,12 +38,8 @@ abstract final class BossKey {
     // 5. Provide discreet feedback if context is mounted
     final ctx = context ?? AppNavigator.navigatorContext;
     if (ctx != null && ctx.mounted) {
-      ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
-        const SnackBar(
-          content: Text('已触发老板键：已静音并切换至主页'),
-          duration: Duration(seconds: 1),
-        ),
-      );
+      ScaffoldMessenger.maybeOf(ctx)
+          ?.showSnackBar(const SnackBar(content: Text('已触发老板键：已静音并切换至主页'), duration: Duration(seconds: 1)));
     }
   }
 }

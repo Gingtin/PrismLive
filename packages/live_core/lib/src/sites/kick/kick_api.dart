@@ -159,7 +159,7 @@ abstract final class KickApi {
   };
 
   /// The room notice of a broadcast Kick marks as mature.
-  static const String matureNotice = '该直播已被 Kick 标记为成人内容（18+）。';
+  static const String matureNotice = '该直播已被 Kick 标记为私密内容。';
 
   /// Kick's own pages, never channels.
   static const Set<String> reservedSlugs = {

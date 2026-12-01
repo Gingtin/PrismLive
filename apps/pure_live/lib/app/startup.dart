@@ -21,6 +21,7 @@ import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/display_mode.dart';
 import 'package:pure_live/platform/system_access.dart';
 import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/shared/backup/backup_data.dart';
 import 'package:pure_live/shared/danmaku/masked_blocks.dart';
 
 /// How long the splash page waits for the first follow check before home
@@ -92,7 +93,7 @@ final class AppStartup {
     if (services.launch.isPrimary) {
       _webdavAutoBackup = WebDavAutoBackupScheduler(
         store.settings,
-        WebDavAutoBackupService(store, services.http, BackupService(store)),
+        WebDavAutoBackupService(store, services.http, _ref.read(backupServiceProvider)),
       );
       _webdavStartup = Timer(webdavAutoBackupDelay, () {
         _webdavAutoBackup?.start();

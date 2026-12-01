@@ -264,7 +264,7 @@ final class SoopArchiveApi implements SoopArchiveSource {
     if (data is! Map) throw const ApiChanged('soop', 'Archive detail shape');
     if (jsonInt(data['code']) == -6221) throw const NotFound('soop', 'Recording removed');
     if (jsonInt(data['code']) == -6205) throw const StreamUnavailable('soop', 'Recording private');
-    if (data['adult_status'] == 'notLogin') throw const NeedsLogin('soop', 'Recording requires age verification');
+    if (data['adult_status'] == 'notLogin') throw const NeedsLogin('soop', 'Recording requires platform verification');
     if (data['is_paid'] == true || data['is_ppv'] == true) {
       throw const NeedsLogin('soop', 'Paid recording not supported');
     }

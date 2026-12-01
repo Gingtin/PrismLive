@@ -3,11 +3,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:live_core/live_core.dart';
 import 'package:pure_live/app/desktop/projection_runtime.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
 
 void main() {
+  setUp(PrivateModeManager.instance.lock);
+  tearDown(PrivateModeManager.instance.lock);
+
   testWidgets('receiver changes rooms in one window and keeps a base route', (tester) async {
     final opened = <String>[];
     final router = GoRouter(
@@ -40,6 +44,29 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('three'), findsOneWidget);
     expect(opened, ['one', 'two', 'three']);
+  });
+
+  testWidgets('a locked private room never opens in the projection window', (tester) async {
+    final opened = <String>[];
+    final router = GoRouter(
+      routes: [
+        GoRoute(path: '/', builder: (_, _) => const Text('receiver home')),
+        GoRoute(
+          path: RoutePath.kLivePlay,
+          builder: (_, state) => _ReceiverRoom(args: state.extra! as LiveRoomArgs, opened: opened),
+        ),
+      ],
+    );
+    AppNavigator.router = router;
+    addTearDown(() {
+      AppNavigator.router = null;
+      router.dispose();
+    });
+    await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+    navigateProjectionRoom(LiveRoom(platform: 'iptv', roomId: 'private', isPrivate: true));
+    await tester.pumpAndSettle();
+    expect(find.text('receiver home'), findsOneWidget);
+    expect(opened, isEmpty);
   });
 }
 

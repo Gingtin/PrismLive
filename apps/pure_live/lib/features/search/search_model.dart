@@ -4,6 +4,8 @@ import 'dart:developer';
 import 'package:flutter/foundation.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_net/live_net.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/search/search_capability.dart';
 import 'package:pure_live/features/search/search_ranking.dart';
 
@@ -68,13 +70,31 @@ final class SearchModel extends ChangeNotifier {
     this.timeout = searchRequestTimeout,
     this.pageSize = 20,
     bool initialIncludeOffline = true,
-  }) : sites = List.unmodifiable(sites),
+  }) : _allSites = List.unmodifiable(sites),
+       _privateSiteIds = {
+         for (final site in sites)
+           if (site.descriptor.isPrivate || site.descriptor.categories.contains(SourceCategory.privateContent))
+             site.id.trim().toLowerCase(),
+       },
+       _privateModeUnlocked = PrivateModeManager.instance.isUnlocked,
        _includeOffline = initialIncludeOffline {
     if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
   }
 
-  /// The platforms, in the user's order.
-  final List<LiveSite> sites;
+  final List<LiveSite> _allSites;
+  final Set<String> _privateSiteIds;
+
+  /// The platforms visible with the current private-mode state, in the
+  /// user's order.
+  List<LiveSite> get sites => [
+    for (final site in _allSites)
+      if (isRoomVisible(
+            LiveRoom(platform: site.id, roomId: ''),
+            unlocked: _privateModeUnlocked,
+          ) &&
+          (_privateModeUnlocked || !_privateSiteIds.contains(site.id.trim().toLowerCase())))
+        site,
+  ];
 
   /// Orders two rooms by audience.
   final int Function(LiveRoom left, LiveRoom right) audienceCompare;
@@ -89,6 +109,8 @@ final class SearchModel extends ChangeNotifier {
   Set<String> _excluded = const {};
   SearchMode _mode = SearchMode.rooms;
   bool _includeOffline = true;
+  bool _privateModeUnlocked;
+  bool _privateSearch = false;
   SearchSortMode _sort = SearchSortMode.smart;
   String _keyword = '';
   int _page = 0;
@@ -115,7 +137,10 @@ final class SearchModel extends ChangeNotifier {
   int get selected => _selected;
 
   /// The chosen platform, or null for all.
-  LiveSite? get selectedSite => _selected == 0 ? null : sites[_selected - 1];
+  LiveSite? get selectedSite {
+    final visible = sites;
+    return _selected > 0 && _selected <= visible.length ? visible[_selected - 1] : null;
+  }
 
   /// What is searched.
   SearchMode get mode => _mode;
@@ -163,7 +188,9 @@ final class SearchModel extends ChangeNotifier {
   bool get hidesAllOffline =>
       !_includeOffline &&
       resultCount == 0 &&
-      (_mode == SearchMode.rooms ? _rawRooms.isNotEmpty : _rawAnchors.isNotEmpty);
+      (_mode == SearchMode.rooms
+          ? _rawRooms.values.any(_isRoomVisible)
+          : _rawAnchors.values.any((result) => _isRoomVisible(result.toRoom())));
 
   /// Whether [site] can be searched in [mode].
   static bool supports(LiveSite site, SearchMode mode) {
@@ -180,7 +207,10 @@ final class SearchModel extends ChangeNotifier {
     return site != null && SearchCapabilities.of(site.id).webSearch;
   }
 
-  List<LiveSite> get _chosen => _selected == 0 ? allScope : [sites[_selected - 1]];
+  List<LiveSite> get _chosen {
+    final selected = selectedSite;
+    return selected == null ? allScope : [selected];
+  }
 
   /// The platforms left out of "all" (M13.16: the user's search scope).
   Set<String> get excluded => _excluded;
@@ -265,12 +295,41 @@ final class SearchModel extends ChangeNotifier {
     _notify();
   }
 
+  /// Re-filters results after private mode changes. A search made while
+  /// unlocked is cleared completely when the mode locks.
+  void onPrivateModeChanged({required bool unlocked}) {
+    if (_disposed || unlocked == _privateModeUnlocked) return;
+    final selected = selectedSite;
+    _privateModeUnlocked = unlocked;
+    if (selected == null) {
+      if (_selected != 0) _selected = 0;
+    } else {
+      final index = sites.indexOf(selected);
+      _selected = index < 0 ? 0 : index + 1;
+      if (index < 0) _invalidate();
+    }
+    if (!unlocked && _privateSearch) {
+      _privateSearch = false;
+      _invalidate();
+      _reset(searched: false);
+    } else {
+      _apply();
+    }
+    _notify();
+  }
+
+  void _syncPrivateMode() {
+    final unlocked = PrivateModeManager.instance.isUnlocked;
+    if (unlocked != _privateModeUnlocked) onPrivateModeChanged(unlocked: unlocked);
+  }
+
   /// Searches [keyword] on the chosen platforms. A second call for the same
   /// platform, mode and words while the first is running joins it (Enter
   /// and the search button can both fire in one frame).
   Future<void> search(String keyword) {
     final word = keyword.trim();
     if (_disposed || word.isEmpty) return Future.value();
+    _syncPrivateMode();
     final key = (_selected, _mode, word);
     final running = _task;
     if (running != null && _taskKey == key) return running;
@@ -290,6 +349,7 @@ final class SearchModel extends ChangeNotifier {
     final generation = _generation;
     _cancel = CancelToken();
     _keyword = word;
+    _privateSearch = _privateModeUnlocked;
     _reset(searched: true);
     _loading = true;
     _notify();
@@ -299,13 +359,18 @@ final class SearchModel extends ChangeNotifier {
   /// Loads the next page.
   Future<void> loadMore() async {
     if (_disposed || _loading || _loadingMore || !_hasMore || _keyword.isEmpty) return;
+    _syncPrivateMode();
+    if (_loading || _loadingMore || !_hasMore || _keyword.isEmpty) return;
     _loadingMore = true;
     _notify();
     await _searchPage(_keyword, _page + 1, _generation, append: true);
   }
 
   void _reset({required bool searched}) {
-    if (!searched) _keyword = '';
+    if (!searched) {
+      _keyword = '';
+      _privateSearch = false;
+    }
     _page = 0;
     _loading = false;
     _loadingMore = false;
@@ -487,10 +552,14 @@ final class SearchModel extends ChangeNotifier {
     return '${room.platform}:${room.nick.trim()}:${room.title.trim()}';
   }
 
+  bool _isRoomVisible(LiveRoom room) =>
+      isRoomVisible(room, unlocked: _privateModeUnlocked) &&
+      (_privateModeUnlocked || !_privateSiteIds.contains(room.platform.trim().toLowerCase()));
+
   void _apply() {
     final order = [for (final site in sites) site.id];
     _results = SearchRanking.apply(
-      rooms: _rawRooms.values,
+      rooms: _rawRooms.values.where(_isRoomVisible),
       mode: _sort,
       includeOffline: _includeOffline,
       platformOrder: order,
@@ -500,7 +569,7 @@ final class SearchModel extends ChangeNotifier {
     _anchors =
         [
           for (final result in _rawAnchors.values)
-            if (_includeOffline || result.isLive) result,
+            if (_isRoomVisible(result.toRoom()) && (_includeOffline || result.isLive)) result,
         ]..sort((a, b) {
           final live = (b.isLive ? 1 : 0).compareTo(a.isLive ? 1 : 0);
           if (live != 0) return live;

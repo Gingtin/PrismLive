@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/shared/images.dart';
@@ -66,11 +68,12 @@ Future<void> showRoomMenu(
   String? detail,
   List<RoomMenuAction> actions = const [],
 }) async {
+  if (!isRoomVisible(room)) return;
   final picked = await showAppDialog<Object>(
     context: context,
     builder: (dialogContext) => _RoomMenu(follows: store.follows, room: room, detail: detail, actions: actions),
   );
-  if (!context.mounted) return;
+  if (!context.mounted || !isRoomVisible(room)) return;
   switch (picked) {
     case _Choice.follow:
       await followRoom(store, room);
@@ -89,7 +92,7 @@ Future<void> showRoomMenu(
   }
 }
 
-class _RoomMenu extends StatelessWidget {
+class _RoomMenu extends StatefulWidget {
   const new({required this.follows, required this.room, required this.detail, required this.actions});
 
   final FollowStore follows;
@@ -98,7 +101,33 @@ class _RoomMenu extends StatelessWidget {
   final List<RoomMenuAction> actions;
 
   @override
+  State<_RoomMenu> createState() => _RoomMenuState();
+}
+
+class _RoomMenuState extends State<_RoomMenu> {
+  @override
+  void initState() {
+    super.initState();
+    PrivateModeManager.instance.addListener(_privateModeChanged);
+  }
+
+  @override
+  void dispose() {
+    PrivateModeManager.instance.removeListener(_privateModeChanged);
+    super.dispose();
+  }
+
+  void _privateModeChanged() {
+    if (isRoomVisible(widget.room)) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).pop();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final room = widget.room;
+    final follows = widget.follows;
     final name = room.displayNick(platformName(room.platform));
     final title = room.title.trim();
     void pick(Object choice) => Navigator.pop(context, choice);
@@ -112,7 +141,7 @@ class _RoomMenu extends StatelessWidget {
       leading: PlatformLogo(room.platform),
       title: name,
       subtitle: i18n('room_menu_subtitle', args: {'platform': platformName(room.platform), 'id': room.roomId}),
-      detail: detail,
+      detail: widget.detail,
       body: title.isEmpty ? i18n('untitled_room') : title,
       closeLabel: i18n('close'),
       actions: [
@@ -136,7 +165,7 @@ class _RoomMenu extends StatelessWidget {
             onPressed: () => pick(_Choice.refreshCover),
           ),
         ],
-        for (final action in actions)
+        for (final action in widget.actions)
           [
             CardDialogAction(
               key: action.key,

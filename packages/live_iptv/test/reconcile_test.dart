@@ -5,8 +5,8 @@ import 'package:test/test.dart';
 void main() {
   var ids = 0;
   String newId() => 'new-${++ids}';
-  IptvEntry entry(String name, String url, {String? tvgId, String? group}) =>
-      IptvEntry(name: name, streamUrl: url, tvgId: tvgId, groupTitle: group);
+  IptvEntry entry(String name, String url, {String? tvgId, String? group, bool isPrivate = false}) =>
+      IptvEntry(name: name, streamUrl: url, tvgId: tvgId, groupTitle: group, isPrivate: isPrivate);
   IptvChannel saved(String id, IptvEntry entry, {bool autoUpdate = true}) =>
       IptvChannel(id: id, playlistId: 'p', entry: entry, autoUpdate: autoUpdate);
 
@@ -64,5 +64,17 @@ void main() {
     final kept = saved('a', entry('Mine', 'http://f/old'), autoUpdate: false);
     final result = reconcileChannels(playlistId: 'p', previous: [kept], incoming: [entry('Mine', 'http://f/new')]);
     expect(identical(result.single, kept), isTrue);
+  });
+
+  test('a refreshed channel never clears an existing private mark', () {
+    final previous = [saved('a', entry('Private', 'http://f/private', isPrivate: true))];
+    final result = reconcileChannels(
+      playlistId: 'p',
+      previous: previous,
+      incoming: [entry('Private', 'http://f/private')],
+      newId: newId,
+    );
+    expect(result.single.id, 'a');
+    expect(result.single.isPrivate, isTrue);
   });
 }

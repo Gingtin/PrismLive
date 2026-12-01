@@ -15,6 +15,6 @@
     "fastTv"
   ],
   "networkMode": "direct",
-  "isNsfw": false,
+  "isPrivate": false,
   "entryPoint": "index.js"
 }

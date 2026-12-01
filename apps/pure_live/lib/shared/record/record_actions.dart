@@ -4,6 +4,7 @@ import 'package:live_record/live_record.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/recording.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
@@ -74,7 +75,8 @@ Future<void> recordTaskAgain(AppRecording recording, Recorder recorder, RecordTa
 /// Plays the recording at [path] in the app (V01.8), with the other
 /// recordings of its folder before and after it; another app only when the
 /// app has no page to show it on.
-Future<void> playRecording(String path) async {
+Future<void> playRecording(String path, {bool isPrivate = false}) async {
+  if (isPrivate && !PrivateModeManager.instance.isUnlocked) return;
   final context = AppNavigator.navigatorContext;
   if (context == null || !context.mounted) {
     if (!await AppNavigator.openFile(path)) AppNavigator.toast(i18n('record_panel_play_failed'));
@@ -83,7 +85,7 @@ Future<void> playRecording(String path) async {
   final files = recordingsBeside(path);
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => RecordingPlayerPage(files: files, index: files.indexOf(path)),
+      builder: (_) => RecordingPlayerPage(files: files, index: files.indexOf(path), isPrivate: isPrivate),
     ),
   );
 }

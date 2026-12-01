@@ -10,6 +10,7 @@ import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/history/history_limit_dialog.dart';
 import 'package:pure_live/features/history/history_refresh.dart';
 import 'package:pure_live/features/history/history_sections.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
@@ -19,9 +20,10 @@ import 'package:pure_live/shared/rooms/room_menu.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
 /// The history, newest first, again after every change.
-final StreamProvider<List<LiveRoom>> historyRoomsProvider = StreamProvider.autoDispose<List<LiveRoom>>(
-  (ref) => ref.watch(storeProvider).history.watchAll(),
-);
+final StreamProvider<List<LiveRoom>> historyRoomsProvider = StreamProvider.autoDispose<List<LiveRoom>>((ref) {
+  ref.watch(privateModeUnlockedProvider);
+  return ref.watch(storeProvider).history.watchAll().map(visibleRooms);
+});
 
 /// How the page loads a room's current detail on refresh (tests replace it).
 final Provider<HistoryRoomLoader> historyLoaderProvider = Provider<HistoryRoomLoader>(
