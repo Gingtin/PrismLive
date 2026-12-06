@@ -960,7 +960,7 @@ final class Recorder {
               finalizedBytes: finalized,
             );
           }
-          if (attempt.inputIntegrityError) task.inputDamagedKept = true;
+          if (attempt.inputIntegrityError || result.salvaged) task.inputDamagedKept = true;
           task.removePendingAttempt(attempt);
           _update(task);
         } else {

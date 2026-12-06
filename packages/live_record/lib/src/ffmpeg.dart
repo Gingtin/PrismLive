@@ -137,32 +137,38 @@ abstract final class FfmpegCommand {
   }
 
   /// Joins the concat [manifest] file into the MP4 [output] (3.x
-  /// `VideoProcessorService`): stream copy, `-xerror` so demux and mux
-  /// errors fail before the commit, `+faststart`.
-  static List<String> merge({required String manifest, required String output}) => List.unmodifiable([
-    '-y',
-    '-hide_banner',
-    '-loglevel',
-    'warning',
-    '-xerror',
-    '-f',
-    'concat',
-    '-safe',
-    '0',
-    '-i',
-    manifest,
-    '-map',
-    '0:v?',
-    '-map',
-    '0:a?',
-    '-c',
-    'copy',
-    '-movflags',
-    '+faststart',
-    '-f',
-    'mp4',
-    output,
-  ]);
+  /// `VideoProcessorService`): stream copy, `-xerror` unless [tolerant] so
+  /// strict demux/mux errors fail before commit while recovery salvage can still
+  /// produce a seekable `+faststart` MP4.
+  static List<String> merge({required String manifest, required String output, bool tolerant = false}) =>
+      List.unmodifiable([
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'warning',
+        if (!tolerant) '-xerror',
+        '-fflags',
+        '+genpts+discardcorrupt',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        manifest,
+        '-map',
+        '0:v?',
+        '-map',
+        '0:a?',
+        '-c',
+        'copy',
+        '-avoid_negative_ts',
+        'make_non_negative',
+        '-movflags',
+        '+faststart',
+        '-f',
+        'mp4',
+        output,
+      ]);
 
   /// Protocol options before `-i` for [url]: reconnects on network and 5xx
   /// errors only (401/403/404 need a fresh signed URL), read timeout.
@@ -262,6 +268,17 @@ enum FfmpegFailureKind {
   bool any(List<String> markers) => markers.any(value.contains);
   if (any(const ['no space left on device', 'disk quota exceeded', 'not enough space on the disk'])) {
     return (kind: FfmpegFailureKind.storageFull, retryable: false);
+  }
+  if (any(const [
+        'non monotonically increasing dts',
+        'non-monotonous dts',
+        'malformed aac bitstream',
+        'invalid argument',
+        'parameters changed',
+        'dimension changed',
+      ]) &&
+      any(const ['av_interleaved_write_frame', 'error muxing a packet', 'error writing trailer', 'muxer'])) {
+    return (kind: FfmpegFailureKind.inputFormat, retryable: true);
   }
   if (any(const [
     'error opening output',

@@ -17,11 +17,12 @@ final class SpliceTimings {
   /// Creates the limits; defaults follow the spec.
   const new({
     this.renewTimeout = const Duration(seconds: 12),
-    this.connectTimeout = const Duration(seconds: 15),
+    this.connectTimeout = const Duration(seconds: 10),
     this.keyframeSearch = const Duration(seconds: 15),
     this.handoverWait = const Duration(seconds: 10),
     this.retryDelay = const Duration(seconds: 10),
     this.alignmentWindow = const Duration(seconds: 60),
+    this.discontinuityThreshold = const Duration(milliseconds: 500),
     this.shiftGap = const Duration(milliseconds: 40),
   });
 
@@ -43,6 +44,10 @@ final class SpliceTimings {
   /// A new connection whose first video timestamp is further than this from
   /// the delivered position is on another timeline and gets shifted.
   final Duration alignmentWindow;
+
+  /// Backward timestamp jump threshold on an active connection before the
+  /// splicer treats incoming media as a restarted timeline and rebases.
+  final Duration discontinuityThreshold;
 
   /// Step between the last delivered video tag and a shifted keyframe.
   final Duration shiftGap;
@@ -181,6 +186,7 @@ final class FlvSplicer {
   var _offset = 0;
   int? _lastVideo;
   int? _lastAudio;
+  int? _pendingDiscontinuityRaw;
   Uint8List? _videoConfig;
   Uint8List? _audioConfig;
   var _switches = 0;
@@ -212,6 +218,13 @@ final class FlvSplicer {
 
   /// Last delivered video timestamp (output timeline), if any.
   int? get lastVideoTimestamp => _lastVideo;
+
+  int? get _lastMediaTimestamp => switch ((_lastVideo, _lastAudio)) {
+    (final v?, final a?) => v >= a ? v : a,
+    (final v?, null) => v,
+    (null, final a?) => a,
+    (null, null) => null,
+  };
 
   /// Runs until the output ends; throws when the first connection cannot be
   /// opened or is not FLV.
@@ -271,6 +284,10 @@ final class FlvSplicer {
         }
         final current = _ready;
         if (current != null && current.aligned) {
+          if (current.offset != _offset) {
+            await _switchTo(current);
+            continue;
+          }
           final type = FlvTag.type(tag);
           final ts = FlvTag.timestamp(tag) + _offset;
           if (type == FlvTag.video && !FlvTag.isVideoConfig(tag) && ts >= current.switchAt) {
@@ -456,11 +473,14 @@ final class FlvSplicer {
     _oldEnded = false;
 
     final keyRaw = FlvTag.timestamp(candidate.keyframe);
-    if (!candidate.aligned) {
-      final delivered = _lastVideo;
-      candidate.offset = delivered == null ? 0 : delivered + timings.shiftGap.inMilliseconds - keyRaw;
+    final anchor = _lastMediaTimestamp;
+    var shifted = !candidate.aligned;
+    var offset = candidate.offset;
+    if (!candidate.aligned || candidate.offset != _offset || (_lastVideo != null && keyRaw + offset <= _lastVideo!)) {
+      offset = anchor == null ? 0 : anchor + timings.shiftGap.inMilliseconds - keyRaw;
+      shifted = true;
     }
-    final offset = candidate.offset;
+    _pendingDiscontinuityRaw = null;
     _offset = offset;
     _line = candidate.line;
     _switches++;
@@ -487,7 +507,7 @@ final class FlvSplicer {
       SpliceSwitched(
         line: candidate.line,
         switchAt: keyRaw + offset,
-        shifted: !candidate.aligned,
+        shifted: shifted,
         oldEnded: oldEnded,
         waitedForOld: waited,
       ),
@@ -501,13 +521,47 @@ final class FlvSplicer {
       if (_switches == 0) _emit(tag);
       return;
     }
-    final ts = FlvTag.timestamp(tag) + offset;
-    if (ts < 0) return;
+    final raw = FlvTag.timestamp(tag);
+    var effectiveOffset = offset;
+    var ts = raw + effectiveOffset;
     if (FlvTag.isVideoConfig(tag)) {
       _videoConfig = tag;
-    } else if (FlvTag.isAudioConfig(tag)) {
+      final floor = _lastVideo ?? 0;
+      final outTs = ts < floor ? floor : ts;
+      _emit(outTs == raw ? tag : FlvTag.withTimestamp(tag, outTs));
+      return;
+    }
+    if (FlvTag.isAudioConfig(tag)) {
       _audioConfig = tag;
-    } else if (type == FlvTag.video) {
+      final floor = _lastAudio ?? 0;
+      final outTs = ts < floor ? floor : ts;
+      _emit(outTs == raw ? tag : FlvTag.withTimestamp(tag, outTs));
+      return;
+    }
+    if (type == FlvTag.video || type == FlvTag.audio) {
+      final last = type == FlvTag.video ? _lastVideo : _lastAudio;
+      final backwardJump = last != null && ts < last - timings.discontinuityThreshold.inMilliseconds;
+      final forwardJump = last != null && ts > last + timings.alignmentWindow.inMilliseconds;
+      if (backwardJump || forwardJump) {
+        final confirmed =
+            FlvTag.isKeyframe(tag) ||
+            (_pendingDiscontinuityRaw != null &&
+                (raw - _pendingDiscontinuityRaw!).abs() <= timings.alignmentWindow.inMilliseconds);
+        if (!confirmed) {
+          _pendingDiscontinuityRaw = raw;
+          return;
+        }
+        final anchor = _lastMediaTimestamp ?? last;
+        _offset = anchor + timings.shiftGap.inMilliseconds - raw;
+        effectiveOffset = _offset;
+        ts = raw + effectiveOffset;
+        _pendingDiscontinuityRaw = null;
+      } else {
+        _pendingDiscontinuityRaw = null;
+      }
+    }
+    if (ts < 0) return;
+    if (type == FlvTag.video) {
       final last = _lastVideo;
       if (last != null && ts < last) return;
       _lastVideo = ts;
@@ -516,7 +570,7 @@ final class FlvSplicer {
       if (last != null && ts <= last) return;
       _lastAudio = ts;
     }
-    _emit(offset == 0 ? tag : FlvTag.withTimestamp(tag, ts));
+    _emit(effectiveOffset == 0 ? tag : FlvTag.withTimestamp(tag, ts));
   }
 
   Future<void> _teardown() async {
@@ -524,6 +578,7 @@ final class FlvSplicer {
     _handoverTimer?.cancel();
     _holdTimer?.cancel();
     _held = null;
+    _pendingDiscontinuityRaw = null;
     final ready = _ready;
     _ready = null;
     final source = _source;

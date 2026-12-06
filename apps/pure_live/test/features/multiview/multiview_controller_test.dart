@@ -595,6 +595,106 @@ void main() {
     controller.dispose();
     await store.close();
   });
+
+  group('mobile DecoderBudgetManager & dynamic rebalancing (P0-3)', () {
+    test('releases hardware slots on remove/fail/offline and locks secondary cells to software', () async {
+      final store = await memoryStore();
+      final site = RoomsSite()
+        ..offline.add('99')
+        ..failing.add('88');
+      final controller = multiviewController(store, site, mobile: true);
+      await controller.start();
+      await controller.setLayout(MultiviewLayout.focus);
+
+      // Mobile budget is 2 hardware decoders: cell 0 & 1 get hardware, cell 2 gets software.
+      await controller.assign(0, pickRoom('1'));
+      await controller.assign(1, pickRoom('2'));
+      await controller.assign(2, pickRoom('3'));
+      expect(controller.cells[0].session!.decoderMode, DecoderMode.hardware);
+      expect(controller.cells[1].session!.decoderMode, DecoderMode.hardware);
+      expect(controller.cells[2].session!.decoderMode, DecoderMode.software);
+      expect(controller.decoderBudgetManager.activeHardwareCells, hasLength(2));
+
+      // Cell 2 is locked to software: a source error must NOT escalate back up to hardware.
+      (controller.cells[2].session!.engine! as FakeEngine).emit(
+        const EngineError(PlayerException(message: 'codec err', type: PlayerErrorType.source, code: 'src')),
+      );
+      await _settle();
+      expect(controller.cells[2].session!.decoderMode, DecoderMode.software);
+
+      // Replacing cell 1 with an offline room releases its hardware slot cleanly.
+      await controller.assign(1, pickRoom('99'));
+      expect(controller.cells[1].stage, CellStage.offline);
+      expect(controller.decoderBudgetManager.activeHardwareCells, hasLength(1));
+
+      // Failing cell 0 also releases its slot; assigning cell 3 now acquires hardware.
+      await controller.assign(0, pickRoom('88'));
+      expect(controller.cells[0].stage, CellStage.failed);
+      expect(controller.decoderBudgetManager.activeHardwareCells, isEmpty);
+
+      await controller.assign(3, pickRoom('4'));
+      expect(controller.cells[3].session!.decoderMode, DecoderMode.hardware);
+
+      // Removing cell 3 returns budget to empty.
+      await controller.remove(3);
+      expect(controller.decoderBudgetManager.activeHardwareCells, isEmpty);
+
+      controller.dispose();
+      await store.close();
+    });
+
+    test('setAudioFocus dynamically demotes evicted cell and promotes focused software cell', () async {
+      final store = await memoryStore();
+      final site = RoomsSite();
+      final controller = multiviewController(store, site, mobile: true);
+      await controller.start();
+      await controller.setLayout(MultiviewLayout.focus);
+
+      await controller.assign(0, pickRoom('1'));
+      await controller.assign(1, pickRoom('2'));
+      await controller.assign(2, pickRoom('3'));
+      expect(controller.cells[0].session!.decoderMode, DecoderMode.hardware);
+      expect(controller.cells[1].session!.decoderMode, DecoderMode.hardware);
+      expect(controller.cells[2].session!.decoderMode, DecoderMode.software);
+
+      // Switching audio focus to software-decoded cell 2 promotes cell 2 to HW and demotes cell 0 to SW.
+      await controller.setAudioFocus(2);
+      await _settle();
+      expect(controller.cells[2].session!.decoderMode, DecoderMode.hardware);
+      expect(controller.cells[0].session!.decoderMode, DecoderMode.software);
+      expect(controller.decoderBudgetManager.activeHardwareCells, hasLength(2));
+
+      // Switching back to cell 0 re-promotes cell 0 and demotes cell 1.
+      await controller.setAudioFocus(0);
+      await _settle();
+      expect(controller.cells[0].session!.decoderMode, DecoderMode.hardware);
+      expect(controller.cells[1].session!.decoderMode, DecoderMode.software);
+
+      controller.dispose();
+      await store.close();
+    });
+
+    test('setDuckFactor scales audible volume without mutating stored cell volume', () async {
+      final store = await memoryStore();
+      final controller = multiviewController(store, RoomsSite(), mobile: true);
+      await controller.start();
+      await controller.assign(0, pickRoom('1'));
+      await controller.setVolume(0, 0.8, save: true);
+      expect(controller.cells[0].playback.volume, closeTo(0.8, 1e-6));
+
+      controller.setDuckFactor(0.2);
+      await _settle();
+      expect(controller.cells[0].playback.volume, closeTo(0.16, 1e-6));
+      expect(controller.cells[0].volume, closeTo(0.8, 1e-6));
+
+      controller.setDuckFactor(1);
+      await _settle();
+      expect(controller.cells[0].playback.volume, closeTo(0.8, 1e-6));
+
+      controller.dispose();
+      await store.close();
+    });
+  });
 }
 
 /// Rooms whose every request is served at 250 (a Bilibili guest).

@@ -169,6 +169,12 @@ class VideoController {
     return instance.setVideoOutputEnabled(enabled);
   }
 
+  /// Updates the configured video output driver (`vo`) on the existing controller.
+  Future<void> setVideoOutput(String vo) async {
+    final instance = await platform.future;
+    return instance.setVideoOutput(vo);
+  }
+
   /// A [Future] that completes when the first video frame has been rendered.
   Future<void> get waitUntilFirstFrameRendered async {
     final instance = await platform.future;

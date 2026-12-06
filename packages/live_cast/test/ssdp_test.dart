@@ -112,4 +112,22 @@ void main() {
     expect(socket.send([1]), isFalse);
     await closed.future.timeout(const Duration(seconds: 5));
   });
+
+  test('Batch 8: selectSsdpAddresses prefers LAN interfaces and falls back when none exist', () {
+    final lanAndCellular = [
+      (name: 'rmnet_data0', addresses: [InternetAddress('10.12.0.2')]),
+      (name: 'tun0', addresses: [InternetAddress('10.8.0.2')]),
+      (name: 'eth1', addresses: [InternetAddress('169.254.1.2')]),
+      (name: 'lo', addresses: [InternetAddress.loopbackIPv4]),
+      (name: 'wlan0', addresses: [InternetAddress('192.168.1.50')]),
+    ];
+    final preferred = selectSsdpAddresses(lanAndCellular);
+    expect(preferred.map((e) => e.label), ['wlan0 192.168.1.50']);
+
+    final onlyVpn = [
+      (name: 'tun0', addresses: [InternetAddress('10.8.0.2')]),
+    ];
+    final fallback = selectSsdpAddresses(onlyVpn);
+    expect(fallback.map((e) => e.label), ['tun0 10.8.0.2']);
+  });
 }

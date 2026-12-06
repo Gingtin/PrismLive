@@ -278,24 +278,63 @@ final class IoSsdpSocket implements SsdpSocket {
   }
 }
 
-/// Opens one search socket per non-loopback IPv4 address, so a search reaches
-/// every network the device is on (Wi-Fi, Ethernet, a hotspot), plus the
-/// announcement listener on port 1900 when the port is free. Falls back to
-/// one search socket on the any-address when listing or binding fails;
-/// throws [CastSearchFailure] when even that fails.
+bool _isNonLanInterface(String name, InternetAddress address) {
+  final lower = name.trim().toLowerCase();
+  const nonLanPrefixes = [
+    'rmnet',
+    'ccmni',
+    'tun',
+    'tap',
+    'ppp',
+    'pdp',
+    'wwan',
+    'utun',
+    'wg',
+    'tailscale',
+    'zt',
+    'docker',
+    'virbr',
+  ];
+  if (nonLanPrefixes.any(lower.startsWith)) return true;
+  final bytes = address.rawAddress;
+  return bytes.length == 4 && bytes[0] == 169 && bytes[1] == 254;
+}
+
+/// Picks IPv4 non-loopback addresses for SSDP M-SEARCH, preferring LAN
+/// interfaces (`wlan`, `eth`, etc.) over cellular/VPN/link-local ones and
+/// falling back to any non-loopback IPv4 interface if none remain.
+List<({String label, InternetAddress address})> selectSsdpAddresses(
+  Iterable<({String name, List<InternetAddress> addresses})> interfaces,
+) {
+  final preferred = <({String label, InternetAddress address})>[];
+  final fallback = <({String label, InternetAddress address})>[];
+  for (final interface in interfaces) {
+    for (final address in interface.addresses) {
+      if (address.isLoopback || address.type != InternetAddressType.IPv4) continue;
+      final candidate = (label: '${interface.name} ${address.address}', address: address);
+      fallback.add(candidate);
+      if (!_isNonLanInterface(interface.name, address)) preferred.add(candidate);
+    }
+  }
+  return preferred.isNotEmpty ? preferred : fallback;
+}
+
+/// Opens one search socket per preferred LAN IPv4 address (falling back to any
+/// non-loopback IPv4 interface), plus the announcement listener on port 1900
+/// when the port is free. Falls back to one search socket on the any-address
+/// when listing or binding fails; throws [CastSearchFailure] when even that fails.
 Future<List<SsdpSocket>> openSsdpSockets() async {
   final sockets = <SsdpSocket>[];
   var interfaces = <NetworkInterface>[];
   try {
     interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
-    for (final interface in interfaces) {
-      for (final address in interface.addresses) {
-        if (address.isLoopback || address.type != InternetAddressType.IPv4) continue;
-        try {
-          sockets.add(await IoSsdpSocket.bind(address, label: '${interface.name} ${address.address}'));
-        } on SocketException {
-          // An interface going down while listing; the others still search.
-        }
+    for (final target in selectSsdpAddresses([
+      for (final interface in interfaces) (name: interface.name, addresses: interface.addresses),
+    ])) {
+      try {
+        sockets.add(await IoSsdpSocket.bind(target.address, label: target.label));
+      } on SocketException {
+        // An interface going down while listing; the others still search.
       }
     }
   } on SocketException {

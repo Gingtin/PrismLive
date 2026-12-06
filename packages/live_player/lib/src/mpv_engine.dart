@@ -47,15 +47,32 @@ MpvPlatform? mpvPlatformOf(TargetPlatform platform) => switch (platform) {
 ///   output off (the fork's `setVideoOutputEnabled`), desktop selects
 ///   `vid=no`; Android does not re-send `vid=auto` after an open.
 /// - Windows reports presented frames (the fork's `frameRevision`).
-final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource, VolumeGainControl, AudioLoudnormControl, VideoEnhancementControl, AudioEqualizerControl, FrameCaptureControl, LiveBufferControl {
+final class MpvEngine
+    implements
+        PlayerEngine,
+        StartupProgressReporting,
+        PlaybackRate,
+        PlaybackStatsSource,
+        VolumeGainControl,
+        AudioLoudnormControl,
+        VideoEnhancementControl,
+        AudioEqualizerControl,
+        FrameCaptureControl,
+        LiveBufferControl {
   new _(
     this.player,
     this.controller,
     this.config,
     this._diagnosticEngine,
     this._trace, {
+    Map<String, String> initialProperties = const {},
     void Function(String)? onBufferingSnapshot,
   }) {
+    _appliedProperties
+      ..addAll(initialProperties)
+      ..putIfAbsent('http-proxy', () => '')
+      ..putIfAbsent('audio-files', () => '')
+      ..putIfAbsent('demuxer-lavf-format', () => '');
     _audioLoudnorm = config.audioLoudnorm;
     _audioLoudnormTarget = config.audioLoudnormTarget;
     _audioEqualizerBands = Map.of(config.audioEqualizerBands);
@@ -105,9 +122,10 @@ final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource
         report('native-wait');
         await native.waitForPlayerInitialization;
         report('configure-live');
-        for (final MapEntry(:key, :value) in resolved.liveProperties.entries) {
-          await native.setPropertyAsync(key, value);
-        }
+        final initialProps = resolved.liveProperties;
+        await Future.wait([
+          for (final MapEntry(:key, :value) in initialProps.entries) native.setPropertyAsync(key, value),
+        ]);
       }
       final probe = mpvProbeValues();
       if (probe != mpvProbeDefaults) {
@@ -126,10 +144,18 @@ final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource
         ),
       );
       report('engine-ready');
-      return MpvEngine._(player, controller, resolved, id, (phase) {
-        if (phase == 'open-request') open++;
-        report(phase);
-      }, onBufferingSnapshot: onBufferingSnapshot);
+      return MpvEngine._(
+        player,
+        controller,
+        resolved,
+        id,
+        (phase) {
+          if (phase == 'open-request') open++;
+          report(phase);
+        },
+        initialProperties: resolved.liveProperties,
+        onBufferingSnapshot: onBufferingSnapshot,
+      );
     } on Object {
       report('create-failed');
       // The caller never received an engine, so this factory still owns Player.
@@ -221,12 +247,7 @@ final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource
   }
 
   @override
-  Future<void> setPictureColor({
-    int brightness = 0,
-    int contrast = 0,
-    int saturation = 0,
-    int gamma = 0,
-  }) async {
+  Future<void> setPictureColor({int brightness = 0, int contrast = 0, int saturation = 0, int gamma = 0}) async {
     _videoBrightness = brightness.clamp(-50, 50);
     _videoContrast = contrast.clamp(-50, 50);
     _videoSaturation = saturation.clamp(-50, 50);
@@ -263,6 +284,7 @@ final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource
   final int _diagnosticEngine;
   final void Function(String phase) _trace;
   var _diagnosticOpens = 0;
+  final Map<String, String> _appliedProperties = {};
 
   bool get _android => config.platform == MpvPlatform.android;
 
@@ -271,6 +293,9 @@ final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource
 
   @override
   bool get reportsFrames => config.platform == MpvPlatform.windows;
+
+  @override
+  bool get reportsStartupProgress => true;
 
   void _add(EngineEvent event) {
     if (!_disposed) _events.add(event);
@@ -341,7 +366,13 @@ final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource
       // Reconfiguring a reused decoder can wait on the native core. Keep the
       // UI isolate and the source-open deadline alive while that request runs.
       await native.setPropertyAsync(name, value);
+      _appliedProperties[name] = value;
     }
+  }
+
+  Future<void> _setPropertyIfChanged(String name, String value) {
+    if (_appliedProperties[name] == value) return Future.value();
+    return _setProperty(name, value);
   }
 
   @override
@@ -355,18 +386,26 @@ final class MpvEngine implements PlayerEngine, PlaybackRate, PlaybackStatsSource
     _gate.beginOpen(decoderStartupWindow: mpvDecoderStartupWindow(media.uri));
     try {
       _trace('configure-open');
-      final decoder = config.hwdecFor(software: media.decoder == DecoderMode.software);
+      final software = media.decoder == DecoderMode.software;
+      final decoder = config.hwdecFor(software: software);
+      final vo = config.voFor(software: software);
       if (config.platform == MpvPlatform.android) {
-        _trace('video-policy hwdec=$decoder vo=${config.videoOutput ?? 'default'}');
+        _trace('video-policy hwdec=$decoder vo=${vo ?? 'default'}');
       }
-      await _setProperty('hwdec', decoder);
-      await _setProperty('http-proxy', media.proxyUrl);
-      await _setProperty('volume-gain', '${(_roomGainDb ?? config.volumeGainDb).clamp(-12, 12)}');
-      await _setExternalAudio(media.audio);
+      final gain = '${(_roomGainDb ?? config.volumeGainDb).clamp(-12, 12)}';
+      if (_android && config.videoOutput == 'mediacodec_embed' && vo != null) {
+        await controller.setVideoOutput(vo);
+      }
+      await Future.wait([
+        _setPropertyIfChanged('hwdec', decoder),
+        _setPropertyIfChanged('http-proxy', media.proxyUrl),
+        _setPropertyIfChanged('volume-gain', gain),
+        _setExternalAudio(media.audio),
+      ]);
       _trace('load-request');
       await openMpvMediaInput(
         media.uri,
-        configure: _setProperty,
+        configure: _setPropertyIfChanged,
         open: (input) => player.open(Media(input, httpHeaders: media.headers, start: media.start)),
       );
     } on Object catch (error, stack) {

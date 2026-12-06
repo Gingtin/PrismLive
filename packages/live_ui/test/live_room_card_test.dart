@@ -1,3 +1,4 @@
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -108,12 +109,7 @@ void main() {
     });
 
     testWidgets('IPTV channel hides audience badge and uses channel title for avatar initial', (tester) async {
-      const iptvData = RoomCardData(
-        platformId: 'iptv',
-        title: 'CCTV-1 综合',
-        anchorName: '新闻联播',
-        isLive: true,
-      );
+      const iptvData = RoomCardData(platformId: 'iptv', title: 'CCTV-1 综合', anchorName: '新闻联播', isLive: true);
       await tester.pumpWidget(_host(const LiveRoomCard(data: iptvData)));
       expect(find.byKey(const ValueKey('cover-audience-metric')), findsNothing);
       expect(find.text('C'), findsOneWidget);
@@ -397,6 +393,130 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       expect(find.text('全部平台'), findsNothing);
+    });
+  });
+
+  group('RealtimeCoverCache & cover memory guards', () {
+    final png1x1 = Uint8List.fromList([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG header
+      0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
+      0x1F, 0x15, 0xC4, 0x89,
+      0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, // IDAT
+      0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+      0x0D, 0x0A, 0x2D, 0xB4,
+      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82, // IEND
+    ]);
+
+    setUp(RealtimeCoverCache.clear);
+    tearDown(RealtimeCoverCache.clear);
+
+    test('bounds entries and bytes with LRU eviction, trim, and clear', () {
+      for (var i = 0; i < RealtimeCoverCache.maxEntries + 4; i++) {
+        RealtimeCoverCache.put('room:$i', Uint8List.fromList([1, 2, 3, i & 0xFF]));
+      }
+      expect(RealtimeCoverCache.length, RealtimeCoverCache.maxEntries);
+      expect(RealtimeCoverCache.get('room:0'), isNull);
+      expect(RealtimeCoverCache.get('room:4'), isNotNull);
+
+      RealtimeCoverCache.clear();
+      // Reject frames larger than maxSingleFrameBytes.
+      RealtimeCoverCache.put('oversized', Uint8List(RealtimeCoverCache.maxSingleFrameBytes + 1));
+      expect(RealtimeCoverCache.length, 0);
+
+      // Evict by totalBytes cap (each 1.5 MiB, maxTotalBytes = 8 MiB => max 5 fit).
+      for (var i = 0; i < 6; i++) {
+        RealtimeCoverCache.put('big:$i', Uint8List(1500 * 1024));
+      }
+      expect(RealtimeCoverCache.totalBytes, lessThanOrEqualTo(RealtimeCoverCache.maxTotalBytes));
+      expect(RealtimeCoverCache.get('big:0'), isNull);
+
+      final watched = RealtimeCoverCache.notifier('big:5');
+      expect(watched.value, isNotNull);
+      RealtimeCoverCache.trim(keepEntries: 2);
+      expect(RealtimeCoverCache.length, lessThanOrEqualTo(2));
+      expect(RealtimeCoverCache.totalBytes, lessThanOrEqualTo(2 * 1024 * 1024));
+
+      RealtimeCoverCache.clear();
+      expect(RealtimeCoverCache.length, 0);
+      expect(RealtimeCoverCache.totalBytes, 0);
+      expect(watched.value, isNull);
+    });
+
+    testWidgets('RealtimeCoverView clamps Image.memory cacheWidth and respects useRealtimeCover=false', (tester) async {
+      RealtimeCoverCache.put('bilibili:101', png1x1);
+      const realtimeData = RoomCardData(
+        platformId: 'bilibili',
+        title: 'Live',
+        anchorName: 'Anchor',
+        identityKey: 'bilibili:101',
+        coverUrl: 'https://cover.example/static.jpg',
+        keyframeUrl: 'https://kf.example/live.jpg',
+      );
+      await tester.pumpWidget(_host(const LiveRoomCard(data: realtimeData), width: 200));
+      final memImage = tester.widget<Image>(find.byType(Image));
+      expect(memImage.image, isA<ResizeImage>());
+      final resize = memImage.image as ResizeImage;
+      expect(resize.width, inInclusiveRange(240, 720));
+
+      // When useRealtimeCover is false, RealtimeCoverCache & keyframeUrl are ignored.
+      const disabledData = RoomCardData(
+        platformId: 'bilibili',
+        title: 'Live',
+        anchorName: 'Anchor',
+        identityKey: 'bilibili:101',
+        avatarUrl: 'https://avatar.example/a.jpg',
+        useRealtimeCover: false,
+        keyframeUrl: 'https://kf.example/live.jpg',
+      );
+      await tester.pumpWidget(_host(const LiveRoomCard(data: disabledData), width: 200));
+      expect(find.byType(RealtimeCoverView), findsNothing);
+      final images = tester.widgetList<LiveNetworkImage>(find.byType(LiveNetworkImage)).toList();
+      expect(images.any((img) => img.url == 'https://kf.example/live.jpg'), isFalse);
+      final bgAvatar = images.firstWhere((img) => img.url == 'https://avatar.example/a.jpg');
+      expect(bgAvatar.memCacheWidth, 160);
+    });
+
+    testWidgets('LiveNetworkImage.invalidateUrl busts only the targeted URL without affecting other covers', (
+      tester,
+    ) async {
+      addTearDown(LiveNetworkImage.resetUrlInvalidations);
+      const urlA = 'https://cover.example/a.jpg';
+      const urlB = 'https://cover.example/b.jpg';
+      await tester.pumpWidget(
+        LiveUiScope(
+          config: const LiveUiConfig(),
+          child: _host(
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LiveNetworkImage(
+                  url: urlA,
+                  placeholder: (_) => const SizedBox.shrink(),
+                  error: (_) => const SizedBox.shrink(),
+                ),
+                LiveNetworkImage(
+                  url: urlB,
+                  placeholder: (_) => const SizedBox.shrink(),
+                  error: (_) => const SizedBox.shrink(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      LiveNetworkImage.invalidateUrl(urlA);
+      await tester.pump();
+
+      expect(LiveNetworkImage.epochForUrl(urlA), 1);
+      expect(LiveNetworkImage.epochForUrl(urlB), 0);
+      final widgets = tester.widgetList<CachedNetworkImage>(find.byType(CachedNetworkImage)).toList();
+      expect(widgets, hasLength(2));
+      expect(widgets[0].imageUrl, '$urlA?_t=1');
+      expect(widgets[0].cacheKey, '$urlA#u1');
+      expect(widgets[1].imageUrl, urlB);
+      expect(widgets[1].cacheKey, urlB);
     });
   });
 }

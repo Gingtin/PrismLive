@@ -113,18 +113,10 @@ abstract interface class AudioLoudnormControl {
 /// An engine that supports dynamic video enhancements (sharpening, smooth motion and picture color tuning).
 abstract interface class VideoEnhancementControl {
   /// Sets video sharpening (0.0 = off, 0.1..1.0) and display-resampled smooth motion.
-  Future<void> setVideoEnhancements({
-    double sharpen = 0.0,
-    bool smoothMotion = false,
-  });
+  Future<void> setVideoEnhancements({double sharpen = 0.0, bool smoothMotion = false});
 
   /// Sets video picture color properties (brightness, contrast, saturation, gamma, each -50..+50).
-  Future<void> setPictureColor({
-    int brightness = 0,
-    int contrast = 0,
-    int saturation = 0,
-    int gamma = 0,
-  });
+  Future<void> setPictureColor({int brightness = 0, int contrast = 0, int saturation = 0, int gamma = 0});
 }
 
 /// An engine that supports 10-band audio equalizer and channel mode control.
@@ -141,6 +133,15 @@ abstract interface class AudioEqualizerControl {
 abstract interface class LiveBufferControl {
   /// Sets the live buffer profile ('ultra_low', 'balanced', 'anti_stall').
   Future<void> setLiveBufferProfile(String profile);
+}
+
+/// An engine that reports playback progress ([EnginePosition] or
+/// [EngineVideoSize]) after opening, allowing the session to detect an
+/// initial black-screen stall when [PlayerEngine.reportsFrames] is false.
+abstract interface class StartupProgressReporting {
+  /// Whether the engine emits [EnginePosition] and/or [EngineVideoSize]
+  /// once decoding produces output.
+  bool get reportsStartupProgress;
 }
 
 /// One event of the engine, in arrival order.

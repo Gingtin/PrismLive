@@ -239,28 +239,43 @@ PictureDrag pictureDragAt({required double x, required double width, bool switch
   return x > width * 2 / 3 ? PictureDrag.volume : PictureDrag.switchRoom;
 }
 
-/// Whether a drag starting [globalY] down a screen [screenHeight] high is in
-/// the system's gesture area at its bottom or top edge ([insets], the
-/// view's `systemGestureInsets`; A07.15): going home or pulling down the
-/// status bar from there should not also change the brightness, the volume
-/// or the room. The side edges (Back) are left out: that gesture is
-/// sideways. A system reporting 0 at the bottom gets [bottomFallback]
-/// instead: HyperOS on the K90 reports only the top (144 px) while its
-/// bottom edge still goes home, so Android phones pass
-/// [androidGestureFallback]; desktops pass 0 and every drag stays as it was.
+/// Whether a drag starting [globalY] down a screen [screenHeight] high (or
+/// optionally [globalX] across [screenWidth] wide) is in the system's gesture
+/// area at the edges ([insets] / [horizontalInsets], the view's
+/// `systemGestureInsets`; A07.15): going home, pulling down the status bar, or
+/// swiping Android's side back edge should not also change the brightness, the
+/// volume or the room. A system reporting 0 at the bottom gets [bottomFallback]
+/// instead (and Android curved/side edges get [horizontalFallback]).
 bool inSystemGestureArea({
   required double globalY,
   required double screenHeight,
   required ({double top, double bottom}) insets,
   double bottomFallback = 0,
+  double? globalX,
+  double? screenWidth,
+  ({double left, double right}) horizontalInsets = (left: 0, right: 0),
+  double horizontalFallback = 0,
 }) {
   final bottom = insets.bottom > 0 ? insets.bottom : bottomFallback;
-  return (bottom > 0 && globalY >= screenHeight - bottom) || (insets.top > 0 && globalY < insets.top);
+  if ((bottom > 0 && globalY >= screenHeight - bottom) || (insets.top > 0 && globalY < insets.top)) {
+    return true;
+  }
+  if (globalX != null && screenWidth != null && screenWidth > 0) {
+    final left = horizontalInsets.left > 0 ? horizontalInsets.left : horizontalFallback;
+    final right = horizontalInsets.right > 0 ? horizontalInsets.right : horizontalFallback;
+    if ((left > 0 && globalX < left) || (right > 0 && globalX >= screenWidth - right)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// The bottom band an Android phone keeps for going home when the system
 /// reports none (Android's own gesture area is about this high).
 const double androidGestureFallback = 32;
+
+/// The left/right edge band an Android phone reserves for back navigation.
+const double androidHorizontalGestureFallback = 24;
 
 /// Where a swipe between rooms that moved the picture by [offset] (upwards
 /// negative) of a screen [extent] high and ended at [velocity] (upwards

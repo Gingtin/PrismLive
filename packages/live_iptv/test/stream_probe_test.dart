@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:live_iptv/live_iptv.dart';
@@ -5,15 +6,25 @@ import 'package:live_net/live_net.dart';
 import 'package:test/test.dart';
 
 final class _MockProbeHttp implements LiveHttp {
-  new(this.responder);
+  new(this.responder, {this.streamResponder});
 
   final Future<LiveResponse> Function(LiveRequest request) responder;
+  final Future<LiveStreamedResponse> Function(LiveRequest request)? streamResponder;
+  final List<LiveRequest> requests = [];
 
   @override
-  Future<LiveResponse> send(LiveRequest request) => responder(request);
+  Future<LiveResponse> send(LiveRequest request) {
+    requests.add(request);
+    return responder(request);
+  }
 
   @override
-  Future<LiveStreamedResponse> open(LiveRequest request) => throw UnimplementedError();
+  Future<LiveStreamedResponse> open(LiveRequest request) {
+    final handler = streamResponder;
+    if (handler == null) throw UnimplementedError();
+    requests.add(request);
+    return handler(request);
+  }
 
   @override
   void close() {}
@@ -111,8 +122,14 @@ void main() {
 
       final results = {
         'http://example.com/dead.m3u8': const StreamProbeResult(health: StreamHealth.dead),
-        'http://example.com/slow.m3u8': const StreamProbeResult(health: StreamHealth.live, latency: Duration(milliseconds: 300)),
-        'http://example.com/fast.m3u8': const StreamProbeResult(health: StreamHealth.live, latency: Duration(milliseconds: 60)),
+        'http://example.com/slow.m3u8': const StreamProbeResult(
+          health: StreamHealth.live,
+          latency: Duration(milliseconds: 300),
+        ),
+        'http://example.com/fast.m3u8': const StreamProbeResult(
+          health: StreamHealth.live,
+          latency: Duration(milliseconds: 60),
+        ),
       };
 
       final sorted = StreamProbe.sortChannelsByHealth([c1, c2, c3], results);
@@ -127,16 +144,171 @@ void main() {
       final http = _MockProbeHttp((req) async {
         final ms = req.url.path.contains('fast') ? 30 : 200;
         await Future<void>.delayed(Duration(milliseconds: ms));
-        return LiveResponse(
-          status: 200,
-          bytes: utf8.encode('#EXTM3U\n#EXTINF:10,\ns.ts\n'),
-          url: req.url,
-        );
+        return LiveResponse(status: 200, bytes: utf8.encode('#EXTM3U\n#EXTINF:10,\ns.ts\n'), url: req.url);
       });
 
       final lines = ['http://example.com/slow.m3u8', 'http://example.com/fast.m3u8'];
       final sorted = await StreamProbe.sortLinesBySpeed(http, lines);
       expect(sorted, isNotEmpty);
     });
+
+    test('P0-6: infinite HTTP-FLV stream settles live immediately after first chunk without timeout', () async {
+      StreamProbe.clearCache();
+      var cancelled = false;
+      final controller = StreamController<List<int>>(onCancel: () => cancelled = true);
+      final http = _MockProbeHttp(
+        (_) => throw StateError('must not buffer infinite body'),
+        streamResponder: (req) async {
+          Timer(const Duration(milliseconds: 10), () {
+            if (!controller.isClosed) {
+              // Binary FLV signature chunk (< 4096 bytes) on never-ending stream.
+              controller.add(const [0x46, 0x4c, 0x56, 0x01, 0x05]);
+            }
+          });
+          return LiveStreamedResponse(
+            status: 200,
+            headers: const {
+              'content-type': ['video/x-flv'],
+            },
+            body: controller.stream,
+            url: req.url,
+          );
+        },
+      );
+
+      final result = await StreamProbe.probe(
+        http,
+        Uri.parse('http://example.com/live.flv'),
+        timeout: const Duration(milliseconds: 250),
+      );
+      expect(result.health, StreamHealth.live);
+      expect(cancelled, isTrue);
+      await controller.close();
+    });
+
+    test('P0-6: HLS master playlist (#EXT-X-STREAM-INF) is classified as live', () async {
+      final http = _MockProbeHttp(
+        (_) => throw UnimplementedError(),
+        streamResponder: (req) async {
+          const master = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n720p.m3u8\n';
+          return LiveStreamedResponse(
+            status: 200,
+            headers: const {
+              'content-type': ['application/vnd.apple.mpegurl'],
+            },
+            body: Stream.value(utf8.encode(master)),
+            url: req.url,
+          );
+        },
+      );
+
+      final result = await StreamProbe.probe(http, Uri.parse('http://example.com/master.m3u8'));
+      expect(result.health, StreamHealth.live);
+    });
+
+    test(
+      'P0-6: HTTP 416 retries without auto Range and forwards custom headers without overwriting user-agent',
+      () async {
+        final http = _MockProbeHttp(
+          (_) => throw UnimplementedError(),
+          streamResponder: (req) async {
+            if (req.headers.containsKey('range')) {
+              return LiveStreamedResponse(status: 416, body: const Stream.empty(), url: req.url);
+            }
+            return LiveStreamedResponse(
+              status: 200,
+              body: Stream.value(utf8.encode('#EXTM3U\n#EXTINF:6,\nseg.ts\n')),
+              url: req.url,
+            );
+          },
+        );
+
+        final result = await StreamProbe.probe(
+          http,
+          Uri.parse('http://example.com/no-range.m3u8'),
+          headers: const {'user-agent': 'CustomPlayer/2.0', 'referer': 'https://player.example/'},
+        );
+        expect(result.health, StreamHealth.live);
+        expect(http.requests, hasLength(2));
+        expect(http.requests.first.headers['user-agent'], 'CustomPlayer/2.0');
+        expect(http.requests.first.headers['referer'], 'https://player.example/');
+        expect(http.requests.last.headers.containsKey('range'), isFalse);
+      },
+    );
+
+    test('P0-6: probeChannels forwards channel headers, preserves rtsp/rtmp, and supports headersByUrl', () async {
+      StreamProbe.clearCache();
+      final http = _MockProbeHttp((req) async {
+        return LiveResponse(status: 200, bytes: utf8.encode('#EXTM3U\n#EXTINF:5,\na.ts\n'), url: req.url);
+      });
+      final rtsp = IptvChannel(
+        id: 'rtsp1',
+        playlistId: 'p',
+        entry: IptvEntry(name: 'Cam', streamUrl: 'rtsp://10.0.0.1/live'),
+      );
+      final hls = IptvChannel(
+        id: 'hls1',
+        playlistId: 'p',
+        entry: IptvEntry(
+          name: 'HD',
+          streamUrl: 'https://example.com/hd.m3u8',
+          httpHeaders: const {'referer': 'https://tv.example/', 'user-agent': 'SetTopBox/1.0'},
+        ),
+      );
+      final updates = await StreamProbe.probeChannels(http, [rtsp, hls]).toList();
+      expect(updates, hasLength(2));
+      expect(updates.every((u) => u.deadCount == 0), isTrue);
+      expect(http.requests.single.headers['referer'], 'https://tv.example/');
+      expect(http.requests.single.headers['user-agent'], 'SetTopBox/1.0');
+
+      http.requests.clear();
+      StreamProbe.clearCache();
+      await StreamProbe.sortLinesBySpeed(
+        http,
+        const ['https://example.com/line1.m3u8', 'https://example.com/line2.m3u8'],
+        headersByUrl: const {
+          'https://example.com/line1.m3u8': {'referer': 'https://line1.example/'},
+          'https://example.com/line2.m3u8': {'referer': 'https://line2.example/'},
+        },
+      );
+      expect(
+        http.requests.map((r) => (r.url.toString(), r.headers['referer'])),
+        unorderedEquals([
+          ('https://example.com/line1.m3u8', 'https://line1.example/'),
+          ('https://example.com/line2.m3u8', 'https://line2.example/'),
+        ]),
+      );
+    });
+
+    test(
+      'sortLinesBySpeed preserves original order among dead or non-live lines despite latency differences',
+      () async {
+        StreamProbe.clearCache();
+        const line1 = 'https://example.com/dead1.m3u8';
+        const line2 = 'https://example.com/dead2.m3u8';
+        const line3 = 'https://example.com/offline3.m3u8';
+        const line4 = 'https://example.com/offline4.m3u8';
+        StreamProbe.cacheResult(
+          line1,
+          const StreamProbeResult(health: StreamHealth.dead, latency: Duration(milliseconds: 50)),
+        );
+        StreamProbe.cacheResult(
+          line2,
+          const StreamProbeResult(health: StreamHealth.dead, latency: Duration(milliseconds: 5)),
+        );
+        StreamProbe.cacheResult(
+          line3,
+          const StreamProbeResult(health: StreamHealth.offline, latency: Duration(milliseconds: 40)),
+        );
+        StreamProbe.cacheResult(
+          line4,
+          const StreamProbeResult(health: StreamHealth.offline, latency: Duration(milliseconds: 2)),
+        );
+
+        final http = _MockProbeHttp((_) => throw StateError('unexpected probe'));
+        final sorted = await StreamProbe.sortLinesBySpeed(http, const [line3, line4, line1, line2]);
+        expect(sorted, [line3, line4, line1, line2]);
+      },
+    );
   });
 }

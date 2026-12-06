@@ -13,6 +13,7 @@ import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/live_play/danmaku/chat_feed.dart';
 import 'package:pure_live/features/live_play/dialogs/stream_dialogs.dart';
 import 'package:pure_live/features/live_play/live_play_page.dart';
+import 'package:pure_live/platform/platform_services.dart';
 import 'package:pure_live/platform/system_access.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
@@ -288,5 +289,58 @@ void main() {
     expect(find.byIcon(AppIcons.audioOnlyActive), findsWidgets);
     expect(ChatLineKind.values, contains(ChatLineKind.gift));
     await _close(tester, services);
+  });
+
+  testWidgets('Batch 8: CastDevices awaits MulticastLock acquire before SSDP discovery and releases on dispose', (
+    tester,
+  ) async {
+    final events = <String>[];
+    final acquireCompleter = Completer<bool>();
+    final previousLock = castMulticastLock;
+    final previousDiscovery = castDiscovery;
+    const channel = MethodChannel('pure_live/multicast_lock');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      events.add('lock:${call.method}');
+      if (call.method == 'acquire') {
+        return await acquireCompleter.future;
+      }
+      return null;
+    });
+    castMulticastLock = () => MulticastLock(isAndroid: true);
+    castDiscovery = () async {
+      events.add('discover');
+      return _Discovery(_Receiver());
+    };
+    SystemAccess.debugCall = (method) async {
+      events.add('access:$method');
+      return true;
+    };
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+      castMulticastLock = previousLock;
+      castDiscovery = previousDiscovery;
+      SystemAccess.debugCall = null;
+    });
+
+    await tester.runAsync(loadStrings);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: const LiveTheme().light,
+        home: const Scaffold(
+          body: CastDevices(url: 'https://a.example/10000.flv', caption: '原画 · 投屏到'),
+        ),
+      ),
+    );
+    await _settle(tester);
+    expect(events, ['access:requestLocalNetwork', 'lock:acquire']);
+
+    acquireCompleter.complete(true);
+    await _settle(tester);
+    expect(events, ['access:requestLocalNetwork', 'lock:acquire', 'discover']);
+    expect(find.text('客厅电视'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _settle(tester);
+    expect(events, ['access:requestLocalNetwork', 'lock:acquire', 'discover', 'lock:release']);
   });
 }

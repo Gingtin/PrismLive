@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:live_ui/src/scope.dart';
 
 /// A cached network image the way 3.x's cards and avatars loaded theirs:
@@ -16,6 +19,41 @@ class LiveNetworkImage extends StatelessWidget {
     this.filterQuality = FilterQuality.low,
     super.key,
   });
+
+  static const int _maxTrackedUrls = 64;
+  static final ValueNotifier<int> _urlRevision = ValueNotifier(0);
+  static final Map<String, int> _urlEpochs = {};
+
+  /// Current invalidation epoch for [url], bumped by [invalidateUrl].
+  static int epochForUrl(String url) => _urlEpochs[url] ?? 0;
+
+  /// Invalidates only [url] (removing optional cache entries and bumping its
+  /// local epoch) without rebuilding unrelated covers or images.
+  static void invalidateUrl(String url, {BaseCacheManager? cacheManager, String? currentCacheKey}) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return;
+    final next = (_urlEpochs.remove(trimmed) ?? 0) + 1;
+    while (_urlEpochs.length >= _maxTrackedUrls) {
+      _urlEpochs.remove(_urlEpochs.keys.first);
+    }
+    _urlEpochs[trimmed] = next;
+    if (cacheManager != null) {
+      if (currentCacheKey != null && currentCacheKey.trim().isNotEmpty) {
+        unawaited(cacheManager.removeFile(currentCacheKey).then((_) {}, onError: (Object _) {}));
+      }
+      if (currentCacheKey != trimmed) {
+        unawaited(cacheManager.removeFile(trimmed).then((_) {}, onError: (Object _) {}));
+      }
+    }
+    _urlRevision.value++;
+  }
+
+  /// Clears per-URL invalidation tracking in tests.
+  @visibleForTesting
+  static void resetUrlInvalidations() {
+    _urlEpochs.clear();
+    _urlRevision.value = 0;
+  }
 
   /// Image address.
   final String url;
@@ -39,20 +77,29 @@ class LiveNetworkImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final config = LiveUiScope.of(context);
-    final effectiveUrl = config.imageCacheEpoch == 0 ? url : _bustCdnCache(url, config.imageCacheEpoch);
-    return CachedNetworkImage(
-      imageUrl: effectiveUrl,
-      cacheKey: config.imageCacheKey(url),
-      httpHeaders: config.imageHeaders?.call(url),
-      cacheManager: config.imageCacheManager,
-      fit: fit,
-      memCacheWidth: memCacheWidth,
-      filterQuality: filterQuality,
-      fadeInDuration: Duration.zero,
-      fadeOutDuration: Duration.zero,
-      useOldImageOnUrlChange: true,
-      placeholder: (context, _) => placeholder(context),
-      errorWidget: (context, _, _) => error(context),
+    return ValueListenableBuilder<int>(
+      valueListenable: _urlRevision,
+      builder: (context, _, _) {
+        final urlEpoch = epochForUrl(url);
+        final combinedEpoch = config.imageCacheEpoch + urlEpoch;
+        final effectiveUrl = combinedEpoch == 0 ? url : _bustCdnCache(url, combinedEpoch);
+        final baseKey = config.imageCacheKey(url);
+        final effectiveKey = urlEpoch == 0 ? baseKey : '$baseKey#u$urlEpoch';
+        return CachedNetworkImage(
+          imageUrl: effectiveUrl,
+          cacheKey: effectiveKey,
+          httpHeaders: config.imageHeaders?.call(url),
+          cacheManager: config.imageCacheManager,
+          fit: fit,
+          memCacheWidth: memCacheWidth,
+          filterQuality: filterQuality,
+          fadeInDuration: Duration.zero,
+          fadeOutDuration: Duration.zero,
+          useOldImageOnUrlChange: true,
+          placeholder: (context, _) => placeholder(context),
+          errorWidget: (context, _, _) => error(context),
+        );
+      },
     );
   }
 

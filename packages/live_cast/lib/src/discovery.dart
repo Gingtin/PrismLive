@@ -90,6 +90,7 @@ final class SsdpDiscovery implements DlnaDiscoverySession {
   final Map<String, int> _lastHeard = {};
   final Map<String, int> _failedRound = {};
   final Set<String> _loading = {};
+  final Set<Timer> _targetTimers = {};
   Timer? _rounds;
   int _round = 0;
   bool _started = false;
@@ -121,7 +122,12 @@ final class SsdpDiscovery implements DlnaDiscoverySession {
     final sent = _send(targets.first, mx);
     for (var index = 1; index < targets.length; index++) {
       final target = targets[index];
-      Timer(gap * index, () => _send(target, mx));
+      late final Timer timer;
+      timer = Timer(gap * index, () {
+        _targetTimers.remove(timer);
+        _send(target, mx);
+      });
+      _targetTimers.add(timer);
     }
     return sent;
   }
@@ -151,6 +157,7 @@ final class SsdpDiscovery implements DlnaDiscoverySession {
   }
 
   Future<void> _describe(String key, Uri location) async {
+    final attemptRound = _round;
     _loading.add(key);
     try {
       final answer = await _http.send('GET', location, timeout: descriptionTimeout);
@@ -165,7 +172,7 @@ final class SsdpDiscovery implements DlnaDiscoverySession {
     } on Exception {
       // Unreachable or unreadable: asked again when the device is heard in a
       // later round. A readable description without AVTransport is not.
-      _failedRound[key] = _round;
+      _failedRound[key] = attemptRound;
     } finally {
       _loading.remove(key);
     }
@@ -197,6 +204,10 @@ final class SsdpDiscovery implements DlnaDiscoverySession {
     if (_stopped) return;
     _stopped = true;
     _rounds?.cancel();
+    for (final timer in _targetTimers) {
+      timer.cancel();
+    }
+    _targetTimers.clear();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }

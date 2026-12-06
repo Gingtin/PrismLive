@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:io' show gzip;
 
 import 'package:live_core/live_core.dart';
+import 'package:live_danmaku/src/codec/bounded_gzip.dart';
 import 'package:live_danmaku/src/connection.dart';
 import 'package:live_danmaku/src/connection_base.dart';
 import 'package:live_danmaku/src/socket_connection.dart';
@@ -715,7 +715,7 @@ abstract final class SeventeenLiveDanmakuProtocol {
   static Map<Object?, Object?>? payload(Object? data) {
     if (data is! String || data.isEmpty) return null;
     try {
-      final value = jsonDecode(utf8.decode(gzip.decode(base64.decode(data))));
+      final value = jsonDecode(utf8.decode(boundedGzipDecode(base64.decode(data))));
       return value is Map ? value : null;
     } on FormatException {
       return null;

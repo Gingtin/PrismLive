@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:fake_async/fake_async.dart';
@@ -110,4 +112,141 @@ void main() {
       expect(run.events.last, isA<SpliceEnded>());
     });
   });
+
+  test('P0-5: rebases mid-stream broadcaster timestamp reset to 0 and keeps codec config monotonic', () async {
+    const flvA = SyntheticFlv();
+    const flvB = SyntheticFlv(videoConfigPayload: [4, 5, 6]);
+    final source = _ScriptedFlvSource([
+      FlvTag.fileHeader(),
+      SyntheticFlv.script(0),
+      flvA.videoConfig(0),
+      SyntheticFlv.audioConfig(0),
+      ...flvA.tags(0, 2000),
+      // Broadcaster restarts encoder at ts = 0 with a new SPS/PPS config.
+      flvB.videoConfig(0),
+      SyntheticFlv.audioConfig(0),
+      ...flvB.tags(0, 2000),
+    ]);
+    final out = OutputCheck();
+    final splicer = FlvSplicer(
+      line: const LivePlayLine('https://cdn.test/live/static.flv', format: StreamFormat.flv),
+      open: (_) async => source,
+      renew: (current) async => current,
+      emit: out.add,
+    );
+    await splicer.run();
+
+    expect(out.videoMonotonic, isTrue);
+    expect(out.audioMonotonic, isTrue);
+    expect(out.videoConfigs, 2, reason: 'new codec config after bitrate/encoder change must be emitted');
+    expect(out.repeatedVideo, 0);
+    expect(out.keyframes, 4);
+    expect(out.maxVideoGap, lessThanOrEqualTo(80));
+    expect(out.video.last, greaterThan(3900));
+  });
+
+  test('P0-5: rebases large forward timestamp jump smoothly without freezing', () async {
+    const flv = SyntheticFlv();
+    final source = _ScriptedFlvSource([
+      FlvTag.fileHeader(),
+      SyntheticFlv.script(0),
+      flv.videoConfig(0),
+      SyntheticFlv.audioConfig(0),
+      ...flv.tags(0, 1000),
+      ...flv.tags(3600000, 3601000),
+    ]);
+    final out = OutputCheck();
+    final splicer = FlvSplicer(
+      line: const LivePlayLine('https://cdn.test/live/jump.flv', format: StreamFormat.flv),
+      open: (_) async => source,
+      renew: (current) async => current,
+      emit: out.add,
+    );
+    await splicer.run();
+
+    expect(out.videoMonotonic, isTrue);
+    expect(out.audioMonotonic, isTrue);
+    expect(out.keyframes, 2);
+    expect(out.maxVideoGap, lessThanOrEqualTo(80));
+    expect(out.video.last, lessThan(2200));
+  });
+
+  test('P0-5: ignores a single stray backward tag without rebasing the timeline', () async {
+    const flv = SyntheticFlv();
+    final source = _ScriptedFlvSource([
+      FlvTag.fileHeader(),
+      SyntheticFlv.script(0),
+      flv.videoConfig(10000),
+      SyntheticFlv.audioConfig(10000),
+      ...flv.tags(10000, 11000),
+      SyntheticFlv.audio(0),
+      ...flv.tags(11000, 12000),
+    ]);
+    final out = OutputCheck();
+    final splicer = FlvSplicer(
+      line: const LivePlayLine('https://cdn.test/live/stray.flv', format: StreamFormat.flv),
+      open: (_) async => source,
+      renew: (current) async => current,
+      emit: out.add,
+    );
+    await splicer.run();
+
+    expect(out.videoMonotonic, isTrue);
+    expect(out.audioMonotonic, isTrue);
+    expect(out.video.last, inInclusiveRange(11900, 12000));
+  });
+
+  test('P0-5: shifted handover anchors past audio when audio leads video before switch', () async {
+    const flv = SyntheticFlv();
+    final connections = <FlvPacketSource>[
+      _ScriptedFlvSource([
+        FlvTag.fileHeader(),
+        SyntheticFlv.script(0),
+        flv.videoConfig(100000),
+        SyntheticFlv.audioConfig(100000),
+        SyntheticFlv.video(100000, key: true),
+        SyntheticFlv.audio(100500),
+      ]),
+      _ScriptedFlvSource([
+        FlvTag.fileHeader(),
+        SyntheticFlv.script(0),
+        flv.videoConfig(10),
+        SyntheticFlv.audioConfig(10),
+        SyntheticFlv.video(10, key: true),
+        SyntheticFlv.audio(20),
+        SyntheticFlv.video(50, key: false),
+      ]),
+    ];
+    var opened = 0;
+    final out = OutputCheck();
+    final events = <SpliceEvent>[];
+    final splicer = FlvSplicer(
+      line: const LivePlayLine('https://cdn.test/live/0.flv', format: StreamFormat.flv),
+      open: (_) async => connections[opened++],
+      renew: (_) async => const LivePlayLine('https://cdn.test/live/1.flv', format: StreamFormat.flv),
+      emit: out.add,
+      onEvent: events.add,
+    );
+    await splicer.run();
+
+    final switched = events.whereType<SpliceSwitched>().single;
+    expect(switched.shifted, isTrue);
+    expect(switched.switchAt, 100540);
+    expect(out.videoMonotonic, isTrue);
+    expect(out.audioMonotonic, isTrue);
+    expect(out.video, contains(100540));
+    expect(out.audio, contains(100550));
+  });
+}
+
+final class _ScriptedFlvSource implements FlvPacketSource {
+  new(Iterable<Uint8List> packets) : _packets = ListQueue<Uint8List>.from(packets);
+
+  final Queue<Uint8List> _packets;
+
+  @override
+  Future<Uint8List?> next() async => _packets.isEmpty ? null : _packets.removeFirst();
+
+  @override
+  Future<void> cancel() async => _packets.clear();
 }

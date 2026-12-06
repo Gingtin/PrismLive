@@ -23,7 +23,7 @@ import 'package:live_iptv/src/stream_probe.dart';
 ///   and the programme on air.
 /// - Lists are not paged: page 1 holds everything and later pages are empty
 ///   (3.x returned the whole list for every page).
-final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
+final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver, LivePlayUrlResolver {
   /// Creates the platform.
   new({
     required this.library,
@@ -283,27 +283,37 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
   @override
   Future<List<LivePlayQuality>> getPlayQualities({required LiveRoom detail}) async {
     if (!isPrivateModeUnlocked() && detail.isPrivate) throw NotFound(id, detail.roomId);
-    final primaryUrl = detail.data?.toString().trim() ?? '';
+    var primaryUrl = detail.data?.toString().trim() ?? '';
+    final channel = await library.channel(detail.roomId);
+    if (channel != null && !await _isVisible(channel)) throw NotFound(id, detail.roomId);
+    if (primaryUrl.isEmpty && channel != null) {
+      primaryUrl = channel.entry.streamUrl.trim();
+    }
     if (primaryUrl.isEmpty) return const [];
     final urls = <String>[primaryUrl];
-    final channel = await library.channel(detail.roomId);
+    final headersByUrl = <String, Map<String, String>>{primaryUrl: channel?.entry.httpHeaders ?? detail.httpHeaders};
     if (channel != null) {
-      if (!await _isVisible(channel)) throw NotFound(id, detail.roomId);
       final base = channelBaseName(channel.name);
       if (base.isNotEmpty) {
         final allChannels = await _visibleChannels(channel.playlistId);
         for (final other in allChannels) {
           if (other.id != channel.id && channelBaseName(other.name) == base) {
             final u = other.entry.streamUrl.trim();
-            if (u.isNotEmpty && !urls.contains(u)) {
-              urls.add(u);
+            if (u.isNotEmpty) {
+              if (!urls.contains(u)) urls.add(u);
+              headersByUrl.putIfAbsent(u, () => other.entry.httpHeaders);
             }
           }
         }
       }
     }
     final sortedUrls = urls.length > 1
-        ? await StreamProbe.sortLinesBySpeed(importer.http, urls, timeout: const Duration(milliseconds: 1000))
+        ? await StreamProbe.sortLinesBySpeed(
+            importer.http,
+            urls,
+            headersByUrl: headersByUrl,
+            timeout: const Duration(milliseconds: 1500),
+          )
         : urls;
     return [LivePlayQuality(quality: '默认', id: qualityId, sort: 1, data: sortedUrls)];
   }
@@ -321,6 +331,50 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
       for (final item in data)
         if (item.toString().trim() case final url when url.isNotEmpty) url,
     ];
+  }
+
+  @override
+  Future<LivePlayUrlResolution> resolvePlayUrlsRaw({required LiveRoom detail, required LivePlayQuality quality}) async {
+    if (!isPrivateModeUnlocked()) {
+      if (detail.isPrivate) throw NotFound(id, detail.roomId);
+      final channel = await library.channel(detail.roomId);
+      if (channel != null && !await _isVisible(channel)) throw NotFound(id, detail.roomId);
+    }
+    final urls = await getPlayUrls(detail: detail, quality: quality);
+    final channel = await library.channel(detail.roomId);
+    final headersByUrl = <String, Map<String, String>>{
+      if (detail.data?.toString().trim() case final primary? when primary.isNotEmpty) primary: detail.httpHeaders,
+      if (channel != null && channel.entry.streamUrl.trim().isNotEmpty)
+        channel.entry.streamUrl.trim(): channel.entry.httpHeaders,
+    };
+    if (channel != null) {
+      final base = channelBaseName(channel.name);
+      if (base.isNotEmpty) {
+        for (final other in await _visibleChannels(channel.playlistId)) {
+          if (channelBaseName(other.name) == base) {
+            final u = other.entry.streamUrl.trim();
+            if (u.isNotEmpty) headersByUrl.putIfAbsent(u, () => other.entry.httpHeaders);
+          }
+        }
+      }
+    }
+    return LivePlayUrlResolution.lines([
+      for (final u in urls)
+        LivePlayLine(
+          u,
+          format: u.contains('.m3u8') ? StreamFormat.hls : (u.contains('.flv') ? StreamFormat.flv : null),
+          headers: _lineHeaders(customHeaders: headersByUrl[u] ?? detail.httpHeaders),
+        ),
+    ], appliedQualityData: quality.selectionId);
+  }
+
+  static Map<String, String> _lineHeaders({required Map<String, String> customHeaders}) {
+    bool has(String name) => customHeaders.keys.any((key) => key.toLowerCase() == name);
+    return <String, String>{
+      if (!has('user-agent')) 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      if (!has('accept')) 'Accept': '*/*',
+      ...customHeaders,
+    };
   }
 
   @override
@@ -368,20 +422,16 @@ final class IptvSite extends LiveSite implements LiveSiteRecordRoomResolver {
     final sourceId = selectedGuideSourceId();
     if (sourceId.isEmpty || channels.isEmpty) return const {};
     final guideChannels = await library.guideChannels(sourceId);
+    final resolver = GuideResolver(sourceId: sourceId, guideChannels: guideChannels);
     final playlistIds = {for (final c in channels) c.playlistId};
-    final mappingsByPlaylist = <String, List<EpgMapping>>{};
+    final mappingsByPlaylist = <String, Map<String, EpgMapping>>{};
     for (final pid in playlistIds) {
-      mappingsByPlaylist[pid] = await library.mappings(pid);
+      final list = await library.mappings(pid);
+      mappingsByPlaylist[pid] = {for (final m in list) m.channelId: m};
     }
     final channelKeys = <String, String>{};
     for (final channel in channels) {
-      final mappings = mappingsByPlaylist[channel.playlistId] ?? const [];
-      final key = resolveGuideChannel(
-        channel: channel,
-        sourceId: sourceId,
-        guideChannels: guideChannels,
-        mapping: mappings.where((m) => m.channelId == channel.id).firstOrNull,
-      );
+      final key = resolver.resolve(channel, mapping: mappingsByPlaylist[channel.playlistId]?[channel.id]);
       if (key != null) {
         channelKeys[channel.id] = key;
       }

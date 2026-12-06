@@ -8,9 +8,11 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
+import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/app_log.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/account/account_services.dart';
+import 'package:pure_live/features/account/account_state.dart';
 import 'package:pure_live/features/favorite/favorite_controller.dart';
 import 'package:pure_live/features/home/home_menu.dart';
 import 'package:pure_live/features/settings/data_tools.dart';
@@ -21,8 +23,10 @@ import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/display_mode.dart';
 import 'package:pure_live/platform/system_access.dart';
 import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/routes/route_path.dart';
 import 'package:pure_live/shared/backup/backup_data.dart';
 import 'package:pure_live/shared/danmaku/masked_blocks.dart';
+import 'package:pure_live/shared/rooms/room_texts.dart';
 
 /// How long the splash page waits for the first follow check before home
 /// (3.x `app_pages.dart`: a bounded part of the launch transition).
@@ -112,6 +116,16 @@ final class AppStartup {
       unawaited(
         verifyBilibiliLogin(actions: _ref.read(accountActionsProvider), verify: _ref.read(accountVerifierProvider)),
       );
+      if (Platform.isAndroid) {
+        unawaited(
+          verifyAndroidPlatformLogins(
+            actions: _ref.read(accountActionsProvider),
+            verify: _ref.read(accountVerifierProvider),
+            renewDouyu: _ref.read(douyuRenewerProvider),
+            now: _ref.read(accountClockProvider),
+          ),
+        );
+      }
     });
   }
 
@@ -137,6 +151,16 @@ final Provider<AppStartup> appStartupProvider = Provider((ref) {
   return startup;
 });
 
+void _notifyLoginExpired(String site, String message) {
+  AppNavigator.showToast(
+    AppToast(
+      message,
+      actionLabel: i18n('live_play_go_login'),
+      onAction: () => unawaited(AppNavigator.toNamed<void>(RoutePath.kSettingsAccount, arguments: site)),
+    ),
+  );
+}
+
 /// Checks the stored Bilibili login (3.x `BiliBiliAccountService.loadUserInfo`,
 /// the account page's check): remembers the uid of a valid one, signs an
 /// expired one out and says so, and says when the check failed. Nothing
@@ -150,11 +174,64 @@ Future<void> verifyBilibiliLogin({required AccountActions actions, required Acco
     if (identity.uid case final uid?) await actions.rememberBilibili(uid, name: identity.name);
   } on NeedsLogin {
     if (actions.cookieOf(SiteIds.bilibili) != cookie) return;
-    AppNavigator.toast(i18n('bilibili_login_expired'));
+    _notifyLoginExpired(SiteIds.bilibili, i18n('bilibili_login_expired'));
     await actions.signOut(SiteIds.bilibili);
   } on Object catch (error, stack) {
     log('Bilibili login check failed', name: 'Startup', error: error, stackTrace: stack);
     if (actions.cookieOf(SiteIds.bilibili) == cookie) AppNavigator.toast(i18n('bilibili_user_info_failed'));
+  }
+}
+
+/// Checks Android stored Douyin and Douyu logins at start-up: validates Douyin's
+/// cookie online, attempts quiet renewal for renewable Douyu sessions, and
+/// surfaces an actionable re-login prompt when either cookie has expired.
+Future<void> verifyAndroidPlatformLogins({
+  required AccountActions actions,
+  required AccountVerifier verify,
+  required DouyuRenewer renewDouyu,
+  DateTime Function()? now,
+}) async {
+  final douyinCookie = actions.cookieOf(SiteIds.douyin);
+  if (douyinCookie.isNotEmpty) {
+    try {
+      await verify(SiteIds.douyin, douyinCookie);
+    } on NeedsLogin {
+      if (actions.cookieOf(SiteIds.douyin) == douyinCookie) {
+        _notifyLoginExpired(SiteIds.douyin, '${platformName(SiteIds.douyin)}：${i18n('account_status_rejected')}');
+      }
+    } on Object catch (error, stack) {
+      log('Douyin login check failed', name: 'Startup', error: error, stackTrace: stack);
+    }
+  }
+
+  final douyu = actions.snapshot(SiteIds.douyu);
+  if (douyu.cookie.isEmpty) return;
+  final state = douyuSessionState(douyu, now: (now ?? DateTime.now)());
+  if (state == DouyuSessionState.expiredRefreshable) {
+    final credentials = douyuCredentials(douyu);
+    final ltp0 = credentials.ltp0;
+    final did = credentials.did;
+    if (ltp0 != null && did != null) {
+      try {
+        final renewed = await renewDouyu(cookie: douyu.cookie, ltp0: ltp0, did: did);
+        if (actions.cookieOf(SiteIds.douyu) != douyu.cookie) return;
+        if (renewed != null && renewed.trim().isNotEmpty) {
+          await actions.saveDouyuRenewed(renewed);
+        } else {
+          _notifyLoginExpired(SiteIds.douyu, '${platformName(SiteIds.douyu)}：${i18n('account_status_rejected')}');
+        }
+      } on NeedsLogin {
+        if (actions.cookieOf(SiteIds.douyu) == douyu.cookie) {
+          _notifyLoginExpired(SiteIds.douyu, '${platformName(SiteIds.douyu)}：${i18n('account_status_rejected')}');
+        }
+      } on Object catch (error, stack) {
+        log('Douyu session renewal failed', name: 'Startup', error: error, stackTrace: stack);
+      }
+      return;
+    }
+    _notifyLoginExpired(SiteIds.douyu, '${platformName(SiteIds.douyu)}：${i18n('account_status_rejected')}');
+  } else if (state == DouyuSessionState.expired || state == DouyuSessionState.guest) {
+    _notifyLoginExpired(SiteIds.douyu, '${platformName(SiteIds.douyu)}：${i18n('account_status_rejected')}');
   }
 }
 

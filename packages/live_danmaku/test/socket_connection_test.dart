@@ -121,6 +121,8 @@ final class _Platform extends DanmakuSocketConnection<DanmakuSocketTarget> {
         session
           ..markDisconnected()
           ..reconnect(notice: DanmakuInterruption.protocolError, detail: 'bad packet');
+      case 'throw':
+        throw const FormatException('simulated malformed frame');
       default:
         session.message(
           LiveMessage(type: LiveMessageType.chat, userName: 'u', message: '$data', color: LiveMessageColor.white),
@@ -787,6 +789,23 @@ void main() {
     await _until(() => _texts(events).isNotEmpty && received.where((frame) => frame == 'hb').length >= 2);
     expect(_texts(events), ['弹幕']);
     expect(received.first, 'join');
+    await connection.close();
+  });
+
+  test('P0-10: exception in onData drops only the malformed frame without closing socket', () async {
+    final connector = _Connector();
+    final connection = _Platform(
+      policy: const DanmakuSocketPolicy(heartbeatInterval: Duration.zero),
+      connector: connector,
+    );
+    final events = _record(connection);
+    await connection.connect(_target);
+    connector.channels.single.incoming
+      ..add('throw')
+      ..add('recovered-msg');
+    await _until(() => _texts(events).contains('recovered-msg'));
+    expect(connector.channels, hasLength(1), reason: 'must not trigger socket reconnect or termination');
+    expect(_texts(events), ['recovered-msg']);
     await connection.close();
   });
 }

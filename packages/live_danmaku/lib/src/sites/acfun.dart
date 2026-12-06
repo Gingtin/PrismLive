@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show gzip;
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:live_core/live_core.dart';
+import 'package:live_danmaku/src/codec/bounded_gzip.dart';
 import 'package:live_danmaku/src/codec/protobuf.dart';
 import 'package:live_danmaku/src/connection.dart';
 import 'package:live_danmaku/src/connection_base.dart';
@@ -580,7 +580,7 @@ abstract final class AcfunDanmakuProtocol {
     try {
       final message = ProtoMessage.decode(payload);
       var body = message.bytes(3) ?? Uint8List(0);
-      if (message.integer(2) == 2) body = Uint8List.fromList(gzip.decode(body));
+      if (message.integer(2) == 2) body = boundedGzipDecode(body);
       switch (message.string(1)) {
         case 'ZtLiveScActionSignal':
           for (final item in _signals(body)) {

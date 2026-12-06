@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_ui/live_ui.dart';
+import 'package:pure_live/features/account/account_platforms.dart';
 import 'package:pure_live/features/live_play/buttons/room_menu_button.dart';
 import 'package:pure_live/features/live_play/logic/reconnect_watch.dart';
 import 'package:pure_live/features/live_play/logic/room_backdrop.dart';
@@ -222,8 +224,11 @@ class PictureStateView extends StatelessWidget {
         icon: AppIcons.login,
         onPressed: () async {
           // The platform's sign-in lives in the account page (U.10b decides
-          // where exactly); back in the room it tries again.
-          await AppNavigator.toNamed<void>(RoutePath.kSettingsAccount);
+          // where exactly); on Android jump straight to the room's platform when supported.
+          final target = !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+              ? accountPlatformOf(room.platform)?.id
+              : null;
+          await AppNavigator.toNamed<void>(RoutePath.kSettingsAccount, arguments: target);
           await controller.retry();
         },
       ),

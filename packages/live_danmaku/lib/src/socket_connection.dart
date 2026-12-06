@@ -371,7 +371,12 @@ final class DanmakuSocketSession {
         if (current()) _opened();
       },
       onMessage: (data) {
-        if (current()) _connection.onData(this, data);
+        if (!current()) return;
+        try {
+          _connection.onData(this, data);
+        } on Object {
+          // Drop malformed frame without killing the socket session.
+        }
       },
       onHeartbeat: () {
         if (current()) heartbeat();

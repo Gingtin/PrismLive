@@ -64,8 +64,40 @@ void main() {
     expect(classifyFfmpegFailure('Permission denied').kind, FfmpegFailureKind.outputPath);
     expect(classifyFfmpegFailure('Unrecognized option foo').retryable, isFalse);
     expect(classifyFfmpegFailure('Invalid argument').kind, FfmpegFailureKind.native);
+    expect(classifyFfmpegFailure('av_interleaved_write_frame(): Invalid argument'), (
+      kind: FfmpegFailureKind.inputFormat,
+      retryable: true,
+    ));
+    expect(classifyFfmpegFailure('Non-monotonous DTS in output stream; Error muxing a packet'), (
+      kind: FfmpegFailureKind.inputFormat,
+      retryable: true,
+    ));
+    expect(classifyFfmpegFailure('av_interleaved_write_frame(): Permission denied'), (
+      kind: FfmpegFailureKind.outputPath,
+      retryable: false,
+    ));
     expect(FfmpegMediaIntegrity.hasPacketError('Packet corrupt (stream = 0'), isTrue);
     expect(FfmpegMediaIntegrity.hasPacketError('Input/output error'), isFalse);
+
+    final strictMerge = FfmpegCommand.merge(manifest: '/r/.p.ffconcat', output: '/r/p.mp4');
+    expect(
+      strictMerge,
+      containsAll([
+        '-xerror',
+        '-fflags',
+        '+genpts+discardcorrupt',
+        '-avoid_negative_ts',
+        'make_non_negative',
+        '-movflags',
+        '+faststart',
+      ]),
+    );
+    final tolerantMerge = FfmpegCommand.merge(manifest: '/r/.p.ffconcat', output: '/r/p.mp4', tolerant: true);
+    expect(tolerantMerge, isNot(contains('-xerror')));
+    expect(
+      tolerantMerge,
+      containsAll(['-fflags', '+genpts+discardcorrupt', '-avoid_negative_ts', 'make_non_negative']),
+    );
   });
 
   test('a sentinel FFmpeg time falls back to the wall clock', () {

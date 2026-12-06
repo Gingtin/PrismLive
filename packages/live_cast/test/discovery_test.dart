@@ -197,4 +197,42 @@ void main() {
       expect(http.requests.last.headers['SOAPAction'], '"$avTransportTarget#Stop"');
     });
   });
+
+  test(
+    'Batch 8: slow description failure crossing a round boundary still retries next round & stop cancels timers',
+    () {
+      fakeAsync((async) {
+        final run = _run()..start();
+        final socket = run.sockets.single;
+        run.http
+          ..delay = const Duration(milliseconds: 2500)
+          ..answers[_kodiLocation] = const CastNetworkFailure('slow failure');
+
+        // Round 1 starts at t=0; request begins during round 1.
+        socket.answer(_kodiAnswer(avTransportTarget));
+        async.flushMicrotasks();
+        expect(run.http.requests, hasLength(1));
+
+        // Round 2 triggers at t=2s while round 1's description is still in flight; fails at t=2.5s.
+        async.elapse(const Duration(seconds: 3));
+        expect(run.names, isEmpty);
+
+        // Device responds in round 2 -> must NOT be suppressed as failed in round 2.
+        run.http
+          ..delay = Duration.zero
+          ..answers[_kodiLocation] = CastHttpResponse(200, sample('kodi.xml'));
+        socket.answer(_kodiAnswer(avTransportTarget));
+        async.flushMicrotasks();
+        expect(run.http.requests, hasLength(2));
+        expect(run.names, ['Kodi (LIBREELEC)']);
+
+        // Trigger a round with pending gap timers, then stop immediately before timers fire.
+        async.elapse(const Duration(seconds: 2));
+        final sentBeforeStop = socket.sent.length;
+        unawaited(run.discovery.stop());
+        async.elapse(const Duration(milliseconds: 200));
+        expect(socket.sent.length, sentBeforeStop);
+      });
+    },
+  );
 }

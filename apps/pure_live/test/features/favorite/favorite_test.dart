@@ -233,6 +233,40 @@ void main() {
       final bound = bindToFollow(room('douyin', 'webrid'), room('douyin', '7123456789012345678', nick: 'N'));
       expect((bound.roomId, bound.nick), ('webrid', 'N'));
     });
+
+    test('P0-7: maxPerPlatformConcurrency caps each platform while other platforms progress in parallel', () async {
+      final douyu = FakeSite('douyu', {
+        for (var i = 0; i < 6; i++) '$i': room('douyu', '$i', status: LiveStatus.live),
+      }, delay: const Duration(milliseconds: 25));
+      final huya = FakeSite('huya', {
+        for (var i = 0; i < 6; i++) '$i': room('huya', '$i', status: LiveStatus.live),
+      }, delay: const Duration(milliseconds: 25));
+      final refresher = FollowRefresher(
+        sites: SiteRegistry({'douyu': () => douyu, 'huya': () => huya}),
+        maxPerPlatformConcurrency: 3,
+      );
+      final rooms = [for (var i = 0; i < 6; i++) room('douyu', '$i'), for (var i = 0; i < 6; i++) room('huya', '$i')];
+      final result = await refresher.refresh(rooms, concurrency: 8);
+      expect(result.failed, 0);
+      expect(douyu.maxActive, inInclusiveRange(2, 3));
+      expect(huya.maxActive, inInclusiveRange(2, 3));
+    });
+
+    test('P0-7: platformJitter staggers starts without serializing concurrency down to 1', () async {
+      final douyu = FakeSite('douyu', {
+        for (var i = 0; i < 6; i++) '$i': room('douyu', '$i', status: LiveStatus.live),
+      }, delay: const Duration(milliseconds: 80));
+      final refresher = FollowRefresher(
+        sites: SiteRegistry({'douyu': () => douyu}),
+        maxPerPlatformConcurrency: 3,
+        platformJitter: const Duration(milliseconds: 10),
+      );
+      final rooms = [for (var i = 0; i < 6; i++) room('douyu', '$i')];
+      final result = await refresher.refresh(rooms, concurrency: 4);
+      expect(result.failed, 0);
+      expect(douyu.maxActive, greaterThanOrEqualTo(2));
+      expect(douyu.maxActive, lessThanOrEqualTo(3));
+    });
   });
 
   group('controller', () {

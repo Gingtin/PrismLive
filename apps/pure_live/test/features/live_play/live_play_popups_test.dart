@@ -752,6 +752,50 @@ void main() {
       expect(panel.left, greaterThan(1280 / 2));
       await _close(tester, room);
     });
+
+    testWidgets('P1-5: danmaku settings panel switches to block list and shows reconnect CTA when danmaku drops', (
+      tester,
+    ) async {
+      final room = await _pump(tester, width: 852, height: 393);
+      await tester.tap(find.byKey(const ValueKey('live-play-fullscreen')));
+      await _settle(tester);
+
+      // Simulated danmaku disconnect shows the Android fullscreen reconnect chip.
+      final connectsBefore = room.danmaku.connects.length;
+      room.danmaku.emit(const DanmakuClosed(DanmakuCloseReason.reconnectsExhausted));
+      await tester.pump();
+      final chip = find.byKey(const ValueKey('live-play-fullscreen-danmaku-reconnect'));
+      expect(chip, findsOneWidget);
+
+      // Open danmaku settings panel: toggle block manager in-place and test reconnect banner.
+      await tester.tap(find.byKey(const ValueKey('live-play-danmaku-settings')));
+      await tester.pumpAndSettle();
+      final banner = find.byKey(const ValueKey('live-play-danmaku-panel-reconnect'));
+      expect(banner, findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('live-play-danmaku-block-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('live-play-block-input')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('live-play-danmaku-block-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('live-play-block-input')), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('live-play-danmaku-panel')),
+          matching: find.byKey(const ValueKey('live-play-danmaku-settings')),
+        ),
+        findsOneWidget,
+      );
+
+      // Close panel and tap fullscreen reconnect chip -> triggers reconnectDanmaku().
+      await tester.tap(find.byKey(const ValueKey('room-panel-close')));
+      await tester.pumpAndSettle();
+      await tester.tap(chip);
+      await _settle(tester);
+      expect(room.danmaku.connects.length, greaterThan(connectsBefore));
+      await _close(tester, room);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   });
 
   testWidgets('danmaku settings: every 3.x setting in the confirmed groups; dependent ones grey out', (tester) async {

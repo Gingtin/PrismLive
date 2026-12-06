@@ -410,7 +410,7 @@ final class BilibiliSite extends LiveSite
       _site,
       Uri.https(_liveApi, '/room/v1/Room/get_status_info_by_uids'),
       json: {'uids': uids.toList()},
-      timeout: const Duration(seconds: 3),
+      timeout: const Duration(seconds: 6),
       headers: const {'User-Agent': BilibiliApi.userAgent, 'Referer': 'https://live.bilibili.com/'},
     );
     if (response is! Map || jsonInt(response['code']) != 0 || response['data'] is! Map) {
@@ -431,6 +431,8 @@ final class BilibiliSite extends LiveSite
       if (state != 0 && state != 1) continue;
       final started = jsonInt(row['live_time']);
       final heat = jsonInt(row['online']);
+      final cover = normalizeImageUrl(row['cover_from_user']);
+      final keyframe = normalizeImageUrl(row['keyframe']);
       updates[room.identityKey] = LiveRoom(
         roomId: room.roomId,
         platform: _site,
@@ -438,7 +440,8 @@ final class BilibiliSite extends LiveSite
         title: jsonString(row['title']) ?? '',
         nick: jsonString(row['uname']) ?? '',
         avatar: normalizeImageUrl(row['face']),
-        cover: normalizeImageUrl(row['cover_from_user']),
+        cover: cover.isNotEmpty ? cover : keyframe,
+        keyframe: keyframe,
         area: jsonString(row['area_v2_name']),
         liveStatus: state == 1 ? LiveStatus.live : LiveStatus.offline,
         audienceMetricType: AudienceMetricType.popularity,

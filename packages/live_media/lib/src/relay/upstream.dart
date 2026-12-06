@@ -44,7 +44,7 @@ final class MediaTlsExemptions {
 /// [tls]'s hosts, [proxyDirective] as `findProxy`'s answer.
 HttpClient mediaHttpClient({
   String proxyDirective = 'DIRECT',
-  Duration connectTimeout = const Duration(seconds: 15),
+  Duration connectTimeout = const Duration(seconds: 10),
   MediaTlsExemptions tls = MediaTlsExemptions.known,
   bool autoUncompress = false,
 }) => HttpClient()
@@ -91,8 +91,8 @@ final class UpstreamStatusException implements Exception {
 Future<FlvPacketSource> openHttpFlv(
   LivePlayLine line, {
   String proxyDirective = 'DIRECT',
-  Duration connectTimeout = const Duration(seconds: 15),
-  Duration idleTimeout = const Duration(seconds: 15),
+  Duration connectTimeout = const Duration(seconds: 10),
+  Duration idleTimeout = const Duration(seconds: 10),
   MediaTlsExemptions tls = MediaTlsExemptions.known,
   bool rewriteLegacyHevc = false,
 }) async {

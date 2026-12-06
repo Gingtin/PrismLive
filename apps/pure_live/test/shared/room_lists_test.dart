@@ -1,15 +1,22 @@
 // F.5a item 3: the time on air on the cards of every list page, and the
 // search pages sharing the platform's snapshot (UPGRADES 7-9, 10-3, 25-12,
 // 33-7; 19-1, 24-5, 26-1).
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_net/testing.dart';
+import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
+import 'package:pure_live/app/app.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/search/search_model.dart';
+import 'package:pure_live/shared/images.dart';
+import 'package:pure_live/shared/rooms/room_cards.dart';
 import 'package:pure_live/shared/rooms/room_grid.dart';
+import 'package:pure_live/shared/rooms/room_menu.dart';
 
 import '../support.dart';
 
@@ -142,5 +149,107 @@ void main() {
 
     await model.search('b');
     expect(http.requests, hasLength(2), reason: 'a new search is page 1: a new snapshot');
+  });
+
+  testWidgets('releaseImageMemory clears RealtimeCoverCache and watchAudiencePolicy tracks preferRealtimeCover', (
+    tester,
+  ) async {
+    addTearDown(RealtimeCoverCache.clear);
+    RealtimeCoverCache.put('acfun:1', Uint8List.fromList([1, 2, 3, 4]));
+    expect(RealtimeCoverCache.length, 1);
+
+    releaseImageMemory();
+    expect(RealtimeCoverCache.length, 0);
+
+    final services = (await tester.runAsync(testServices))!;
+    addTearDown(() => tester.runAsync(services.close));
+    final strings = (await tester.runAsync(loadStrings))!;
+    final roomWithKeyframe = LiveRoom(
+      platform: SiteIds.acfun,
+      roomId: '1',
+      title: 't',
+      nick: 'n',
+      cover: 'https://cover.example/c.jpg',
+      keyframe: 'https://kf.example/k.jpg',
+      liveStatus: LiveStatus.live,
+    );
+
+    RoomCardData? captured;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [appServicesProvider.overrideWithValue(services), roomClockProvider.overrideWithValue(() => _now)],
+        child: LiveUiScope(
+          config: LiveUiConfig(strings: strings.ui),
+          child: MaterialApp(
+            home: Consumer(
+              builder: (context, ref, _) {
+                captured = watchAudiencePolicy(ref).cardOf(roomWithKeyframe);
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(captured?.useRealtimeCover, isTrue);
+    expect(captured?.keyframeUrl, 'https://kf.example/k.jpg');
+
+    await tester.runAsync(() => services.store.settings.set(Settings.preferRealtimeCover, false));
+    await tester.pump();
+    expect(captured?.useRealtimeCover, isFalse);
+    expect(captured?.keyframeUrl, isNull);
+    expect(captured?.coverUrl, 'https://cover.example/c.jpg');
+  });
+
+  testWidgets('Batch 9: single-card refreshCover invalidates only that room URLs without bumping imageCacheEpoch', (
+    tester,
+  ) async {
+    addTearDown(RealtimeCoverCache.clear);
+    addTearDown(LiveNetworkImage.resetUrlInvalidations);
+    final services = (await tester.runAsync(testServices))!;
+    addTearDown(() => tester.runAsync(services.close));
+    final strings = (await tester.runAsync(loadStrings))!;
+    final epochBefore = imageCacheEpoch.value;
+    final room = LiveRoom(
+      platform: SiteIds.acfun,
+      roomId: '1',
+      title: 't',
+      nick: 'n',
+      cover: 'https://cover.example/a.jpg',
+      keyframe: 'https://kf.example/a.jpg',
+      liveStatus: LiveStatus.live,
+    );
+    RealtimeCoverCache.put(room.identityKey, Uint8List.fromList([1, 2, 3, 4]));
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [appServicesProvider.overrideWithValue(services)],
+        child: LiveUiScope(
+          config: LiveUiConfig(strings: strings.ui),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  key: const ValueKey('open-room-menu'),
+                  onPressed: () => showRoomMenu(context, store: services.store, room: room),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byKey(const ValueKey('open-room-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('room-menu-refresh-cover')));
+    await tester.pumpAndSettle();
+
+    expect(RealtimeCoverCache.get(room.identityKey), isNull);
+    expect(imageCacheEpoch.value, epochBefore);
+    expect(LiveNetworkImage.epochForUrl('https://cover.example/a.jpg'), 1);
+    expect(LiveNetworkImage.epochForUrl('https://kf.example/a.jpg'), 1);
+    expect(LiveNetworkImage.epochForUrl('https://cover.example/other.jpg'), 0);
   });
 }

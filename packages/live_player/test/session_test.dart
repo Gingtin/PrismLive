@@ -121,6 +121,43 @@ void main() {
     });
   });
 
+  test('P1-3: static IPTV multi-source channel fails over directly to the backup line on first error', () {
+    fakeAsync((async) {
+      var refreshes = 0;
+      start(
+        PlaybackRequest(
+          site: SiteIds.iptv,
+          plan: _plan([_a, _b]),
+          refresh: () async {
+            refreshes++;
+            return _plan([_a, _b]);
+          },
+        ),
+        async,
+      );
+      engine.emit(const EngineError(_network));
+      async.flushMicrotasks();
+      expect(refreshes, 1);
+      expect(engine.opens.map((m) => m.uri.toString()), [_a.url, _b.url]);
+      expect(session.state.lineIndex, 1);
+      expect(session.state.status, PlaybackStatus.playing);
+    });
+  });
+
+  test('P1-3: delegated IPTV channel with renewed URL reopens the renewed URL first', () {
+    fakeAsync((async) {
+      const renewed = LivePlayLine('https://a.example/live.flv?sign=2', lineId: 'a');
+      start(
+        PlaybackRequest(site: SiteIds.iptv, plan: _plan([_a, _b]), refresh: () async => _plan([renewed, _b])),
+        async,
+      );
+      engine.emit(const EngineError(_network));
+      async.flushMicrotasks();
+      expect(engine.opens.map((m) => m.uri.toString()), [_a.url, renewed.url]);
+      expect(session.state.status, PlaybackStatus.playing);
+    });
+  });
+
   test('a lease that does not cut the connection is prefetched and used on the next failure', () {
     final now = DateTime.utc(2026, 10);
     fakeAsync((async) {
@@ -413,6 +450,21 @@ void main() {
       // Repeated notifications keep the first deadline.
       engine.emit(const EngineBuffering(buffering: true));
       async.elapse(const Duration(seconds: 5));
+      expect(engine.opens.last.uri.host, 'b.example');
+    });
+  });
+
+  test('initial open buffering is not aborted prematurely by short bufferingStall before moving', () {
+    fakeAsync((async) {
+      session.timings = session.timings.copyWith(bufferingStall: const Duration(seconds: 4));
+      start(PlaybackRequest(site: 'douyu', plan: _plan([_a, _b])), async);
+      engine.emit(const EngineBuffering(buffering: true));
+      // Elapsed 6 seconds: longer than bufferingStall (4s), but stream has not moved yet
+      async.elapse(const Duration(seconds: 6));
+      // Still on first line (_a), has not aborted/failed over to _b
+      expect(engine.opens.last.uri.host, 'a.example');
+      // After reaching 12s total (6 + 7 = 13s), it recovers
+      async.elapse(const Duration(seconds: 7));
       expect(engine.opens.last.uri.host, 'b.example');
     });
   });
@@ -1317,7 +1369,132 @@ void main() {
         expect(timings.last.line(), contains('route=direct engine=new result=error:source_open_timeout'));
       });
     });
+
+    group('startup progress watchdog (Android initial black screen)', () {
+      test('recovers when engine plays without initial video size or position', () {
+        fakeAsync((async) {
+          var creations = 0;
+          final engines = <_StartupProgressEngine>[];
+          final statuses = <PlaybackState>[];
+          session = PlaybackSession(
+            engine: () async {
+              creations++;
+              final e = _StartupProgressEngine();
+              engines.add(e);
+              return e;
+            },
+            opener: MediaOpener(),
+          );
+          final sub = session.states.listen(statuses.add);
+          unawaited(session.open(PlaybackRequest(site: 'douyu', plan: _plan([_a]))));
+          async.flushMicrotasks();
+          expect(session.state.status, PlaybackStatus.playing);
+          expect(creations, 1);
+
+          // Still playing with 0x0 video size and no position past bufferingStall (12s):
+          // first recovery recreates the engine; second falls back to software decoding.
+          async.elapse(session.timings.bufferingStall);
+          expect(creations, 2);
+          expect(statuses.any((s) => s.recoveryCause == 'initial_black_screen_timeout'), isTrue);
+
+          // Recreated engine also stalls without video/position -> falls back to software.
+          async.elapse(session.timings.bufferingStall);
+          expect(engines.last.opens.last.decoder, DecoderMode.software);
+          unawaited(sub.cancel());
+          unawaited(session.dispose());
+          async.flushMicrotasks();
+        });
+      });
+
+      test('cancels startup watchdog once EngineVideoSize arrives', () {
+        fakeAsync((async) {
+          final startupEngine = _StartupProgressEngine();
+          session = PlaybackSession(engine: () async => startupEngine, opener: MediaOpener());
+          unawaited(session.open(PlaybackRequest(site: 'douyu', plan: _plan([_a]))));
+          async.flushMicrotasks();
+          startupEngine.emit(const EngineVideoSize(1920, 1080));
+          async
+            ..flushMicrotasks()
+            ..elapse(session.timings.bufferingStall + const Duration(seconds: 5));
+          expect(startupEngine.opens, hasLength(1));
+          expect(session.state.status, PlaybackStatus.playing);
+          expect(session.state.recovery, 0);
+          unawaited(session.dispose());
+          async.flushMicrotasks();
+        });
+      });
+
+      test('audio-only advances EnginePosition to cancel startup watchdog; onDemand skips it', () {
+        fakeAsync((async) {
+          final audioEngine = _StartupProgressEngine();
+          session = PlaybackSession(engine: () async => audioEngine, opener: MediaOpener());
+          unawaited(session.open(PlaybackRequest(site: 'douyu', plan: _plan([_a]), audioOnly: true)));
+          async.flushMicrotasks();
+          audioEngine
+            ..advance()
+            ..advance();
+          async.elapse(const Duration(seconds: 1));
+          expect(audioEngine.opens, hasLength(1));
+          expect(session.state.status, PlaybackStatus.playing);
+
+          final vodEngine = _StartupProgressEngine();
+          final vodSession = PlaybackSession(engine: () async => vodEngine, opener: MediaOpener());
+          unawaited(vodSession.open(PlaybackRequest(site: 'bilibili', plan: _plan([_a], onDemand: true))));
+          async
+            ..flushMicrotasks()
+            ..elapse(vodSession.timings.bufferingStall + const Duration(seconds: 5));
+          expect(vodEngine.opens, hasLength(1));
+          expect(vodSession.state.status, PlaybackStatus.playing);
+          unawaited(session.dispose());
+          unawaited(vodSession.dispose());
+          async.flushMicrotasks();
+        });
+      });
+    });
   });
+}
+
+final class _StartupProgressEngine implements PlayerEngine, StartupProgressReporting {
+  final FakeEngine _inner = FakeEngine();
+
+  List<EngineMedia> get opens => _inner.opens;
+
+  void emit(EngineEvent event) => _inner.emit(event);
+
+  void advance([Duration step = const Duration(seconds: 1)]) => _inner.advance(step);
+
+  @override
+  bool get reportsStartupProgress => true;
+
+  @override
+  bool get reportsFrames => _inner.reportsFrames;
+
+  @override
+  Stream<EngineEvent> get events => _inner.events;
+
+  @override
+  Future<void> open(EngineMedia media) => _inner.open(media);
+
+  @override
+  Future<void> play() => _inner.play();
+
+  @override
+  Future<void> pause() => _inner.pause();
+
+  @override
+  Future<void> stop() => _inner.stop();
+
+  @override
+  Future<void> seek(Duration position) => _inner.seek(position);
+
+  @override
+  Future<void> setVolume(double volume) => _inner.setVolume(volume);
+
+  @override
+  Future<void> setAudioOnly({required bool enabled}) => _inner.setAudioOnly(enabled: enabled);
+
+  @override
+  Future<void> dispose() => _inner.dispose();
 }
 
 /// A variant selector that selects nothing; the engine is fake and never

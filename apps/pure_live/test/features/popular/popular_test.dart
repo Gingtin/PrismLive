@@ -16,6 +16,7 @@ import 'package:pure_live/app/services.dart';
 import 'package:pure_live/app/startup.dart';
 import 'package:pure_live/features/live_play/live_play_page.dart';
 import 'package:pure_live/features/popular/popular_page.dart';
+import 'package:pure_live/features/popular/widgets/source_picker_sheet.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/shared/rooms/room_cards.dart';
@@ -1041,6 +1042,39 @@ void main() {
     await tester.tap(find.text('刷新'));
     await tester.pumpAndSettle();
     expect(bilibili.requested.length, greaterThan(1));
+    await tester.runAsync(services.close);
+  });
+
+  testWidgets('Batch 9: SourcePickerSheet Asia region chip matches both eastAsia and southeastAsia', (tester) async {
+    final services = await _pump(tester, {
+      SiteIds.bilibili: _FakeSite(SiteIds.bilibili, [
+        [_room(SiteIds.bilibili, 1)],
+      ]),
+      SiteIds.huya: _FakeSite(SiteIds.huya, [
+        [_room(SiteIds.huya, 2)],
+      ]),
+      SiteIds.soop: _FakeSite(SiteIds.soop, [
+        [_room(SiteIds.soop, 3)],
+      ]),
+      SiteIds.bigo: _FakeSite(SiteIds.bigo, [
+        [_room(SiteIds.bigo, 4)],
+      ]),
+      SiteIds.twitch: _FakeSite(SiteIds.twitch, [
+        [_room(SiteIds.twitch, 5)],
+      ]),
+    });
+
+    await tester.tap(find.byKey(const ValueKey('popular-all-platforms')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('source-picker-region-asia')));
+    await tester.pumpAndSettle();
+
+    final sheet = find.byType(SourcePickerSheet);
+    expect(find.descendant(of: sheet, matching: find.text(SiteIds.descriptorOf(SiteIds.soop).name)), findsOneWidget);
+    expect(find.descendant(of: sheet, matching: find.text(SiteIds.descriptorOf(SiteIds.bigo).name)), findsOneWidget);
+    expect(find.descendant(of: sheet, matching: find.text(SiteIds.descriptorOf(SiteIds.bilibili).name)), findsNothing);
+    expect(find.descendant(of: sheet, matching: find.text(SiteIds.descriptorOf(SiteIds.twitch).name)), findsNothing);
     await tester.runAsync(services.close);
   });
 }

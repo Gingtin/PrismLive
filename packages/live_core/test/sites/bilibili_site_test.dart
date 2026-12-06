@@ -169,6 +169,45 @@ void main() {
     expect(result[first.identityKey]?.isLiveNow, isTrue);
   });
 
+  test(
+    'P0-7: getRoomDetailForRefresh populates userId for refreshFollowBatch and falls back to keyframe cover',
+    () async {
+      final setup = _setup(['S06-live']);
+      final stored = await setup.site.getRoomDetailForRefresh(roomId: '42062');
+      expect(stored.userId, '730732');
+
+      final peer = LiveRoom(platform: 'bilibili', roomId: '22647871', userId: '888');
+      final batchHttp = _Sequenced(ReplayHttp([]), {
+        '/room/v1/Room/get_status_info_by_uids': [
+          _synthetic('https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids', {
+            'code': 0,
+            'data': {
+              '730732': {
+                'uid': 730732,
+                'room_id': 42062,
+                'short_id': 0,
+                'live_status': 1,
+                'online': 1234,
+                'title': 'Updated',
+                'uname': '瓶子君152',
+                'cover_from_user': '',
+                'keyframe': 'https://i0.hdslb.com/bfs/live-key-frame/kf.jpg',
+                'live_time': 1793782000,
+                'lock_till': '0000-00-00 00:00:00',
+                'hidden_till': '0000-00-00 00:00:00',
+              },
+            },
+          }),
+        ],
+      });
+      final batchSite = BilibiliSite(batchHttp, now: () => _now);
+      final updated = await batchSite.refreshFollowBatch([stored, peer]);
+      expect(updated.keys, [stored.identityKey]);
+      expect(updated[stored.identityKey]?.cover, 'https://i0.hdslb.com/bfs/live-key-frame/kf.jpg');
+      expect(updated[stored.identityKey]?.keyframe, 'https://i0.hdslb.com/bfs/live-key-frame/kf.jpg');
+    },
+  );
+
   group('anonymous session', () {
     test(
       'one finger/spi and one nav for concurrent callers; the guest pair is the cookie (REG-BILIBILI-021)',

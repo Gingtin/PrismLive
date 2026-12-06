@@ -79,4 +79,43 @@ void main() {
       }
     }
   }
+
+  testWidgets('Android system edges ignore horizontal (< 24dp) and bottom home-bar (< 32dp) gestures', (tester) async {
+    tester.view
+      ..physicalSize = const Size(393, 852)
+      ..devicePixelRatio = 1;
+    final writes = <String>[];
+    const channel = MethodChannel('pure_live/device_controls');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method.startsWith('get')) return 0.4;
+      if (call.method.startsWith('set')) writes.add(call.method);
+      return null;
+    });
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 2));
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+      tester.view.reset();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: const LiveTheme().light,
+        home: const PlayerGestureLayer(controller: _Room(), child: SizedBox.expand()),
+      ),
+    );
+
+    // Bottom home bar (< 32dp from bottom) must be ignored.
+    await tester.dragFrom(const Offset(60, 852 - 12), const Offset(0, -120));
+    await tester.dragFrom(const Offset(330, 852 - 12), const Offset(0, -120));
+    // Left/right 24dp edge bands must not trigger brightness or volume.
+    await tester.dragFrom(const Offset(10, 400), const Offset(0, -80));
+    await tester.dragFrom(const Offset(393 - 10, 400), const Offset(0, -80));
+    await tester.pump();
+    expect(writes, isEmpty);
+
+    // Non-edge vertical drag still adjusts brightness/volume.
+    await tester.dragFrom(const Offset(60, 400), const Offset(0, -80));
+    await tester.pump();
+    expect(writes, contains('setBrightness'));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 }

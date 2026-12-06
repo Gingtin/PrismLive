@@ -35,7 +35,11 @@ Future<void> liveAlertWorkerMain() async {
     const alerts = LiveAlertChannel();
     final started = await runLiveAlertCheck(
       file: liveAlertWatchFile(),
-      refresher: FollowRefresher(sites: sites),
+      refresher: FollowRefresher(
+        sites: sites,
+        maxPerPlatformConcurrency: 3,
+        platformJitter: const Duration(milliseconds: 120),
+      ),
       post: (room, watch) =>
           alerts.postArguments(liveAlertArgumentsOf(room, content: watch.contentOf(room), texts: watch.texts)),
     );

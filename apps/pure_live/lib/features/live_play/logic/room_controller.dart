@@ -137,7 +137,7 @@ class LiveRoomController extends ChangeNotifier {
        _now = now ?? DateTime.now {
     _audioOnly = initialAudioOnly;
     _archiveSelection = initialArchive;
-    _filter = DanmakuMessageFilter(clock: _now)..shapeOf = chatTextShaper(emotes, _room.platform);
+    _filter = DanmakuMessageFilter(useSimHash: true, clock: _now)..shapeOf = chatTextShaper(emotes, _room.platform);
     _statusLines = DanmakuNoticeThrottle(clock: _now);
   }
 
@@ -251,6 +251,7 @@ class LiveRoomController extends ChangeNotifier {
   /// D02.2 c4).
   final BlockedCount blocked = BlockedCount();
   final StreamController<LiveMessage> _flying = StreamController.broadcast(sync: true);
+
   /// Tracks real-time danmaku high-energy burst status.
   final ValueNotifier<DanmakuBurstState> danmakuBurst = ValueNotifier(const DanmakuBurstState());
   final List<DateTime> _recentChatTimestamps = [];
@@ -292,7 +293,7 @@ class LiveRoomController extends ChangeNotifier {
   // tier; a refresh or a reload does not say it again.
   bool _servedToastShown = false;
   int _loggedRecovery = 0;
-  int _lastQualityFallbackRecovery = 0;
+  int _lastQualityFallbackOpen = -1;
 
   /// Counts the streams handed to the session: a recovery of an older one
   /// no longer names the quality shown ([_refreshPlan]).
@@ -679,15 +680,26 @@ class LiveRoomController extends ChangeNotifier {
       _lineSwitchedByRecovery = false;
     }
 
+    final error = state.error;
+    final isNetworkLost =
+        state.recoveryCause == networkLostCode || (error is PlayerException && error.code == networkLostCode);
     if (store.settings.get(Settings.autoQualityFallback) &&
         !_switching &&
         !_switchingLine &&
         _stage == RoomStage.playing &&
-        !isArchive) {
-      final severeStall = (state.recovery >= 2 && state.status == PlaybackStatus.buffering) ||
-          state.status == PlaybackStatus.error;
-      if (severeStall && attempt > _lastQualityFallbackRecovery && _qualityIndex + 1 < _qualities.length) {
-        _lastQualityFallbackRecovery = attempt;
+        !isArchive &&
+        !isNetworkLost &&
+        state.failure != SourceFailureKind.terminal) {
+      // Only step down quality after the current quality's backup CDN lines
+      // have had a chance to recover, or when PlaybackSession exhausts all
+      // retries/lines and publishes a transient error (where recovery resets to 0).
+      final exhaustedCurrentQuality = state.status == PlaybackStatus.error;
+      final minBufferingAttempts = state.lineCount > 1 ? state.lineCount + 2 : 3;
+      final persistentStall = state.status == PlaybackStatus.buffering && state.recovery >= minBufferingAttempts;
+      if ((exhaustedCurrentQuality || persistentStall) &&
+          _lastQualityFallbackOpen != _opens &&
+          _qualityIndex + 1 < _qualities.length) {
+        _lastQualityFallbackOpen = _opens;
         final nextIdx = _qualityIndex + 1;
         final nextQuality = _qualities[nextIdx];
         toast?.call(i18n('live_play_auto_quality_degraded', args: {'quality': nextQuality.quality}));
@@ -780,35 +792,17 @@ class LiveRoomController extends ChangeNotifier {
             ),
           ),
     );
-    if (store.settings.get(Settings.autoLineFailover)) {
-      final delay = Duration(seconds: store.settings.get(Settings.autoLineFailoverDelay));
-      session.timings = session.timings.copyWith(bufferingStall: delay);
-    }
+    _applyFailoverTimings();
     if (store.settings.get(Settings.audioLoudnorm)) {
-      unawaited(session.setAudioLoudnorm(
-        enabled: true,
-        target: store.settings.get(Settings.audioLoudnormTarget),
-      ));
+      unawaited(session.setAudioLoudnorm(enabled: true, target: store.settings.get(Settings.audioLoudnormTarget)));
     }
     _subscriptions.add(
-      store.settings.watch(Settings.autoLineFailoverDelay).skip(1).listen((sec) {
-        if (store.settings.get(Settings.autoLineFailover)) {
-          session.timings = session.timings.copyWith(bufferingStall: Duration(seconds: sec));
-        }
-      }),
+      store.settings.watch(Settings.autoLineFailoverDelay).skip(1).listen((_) => _applyFailoverTimings()),
     );
-    _subscriptions.add(
-      store.settings.watch(Settings.autoLineFailover).skip(1).listen((enabled) {
-        final sec = enabled ? store.settings.get(Settings.autoLineFailoverDelay) : 6;
-        session.timings = session.timings.copyWith(bufferingStall: Duration(seconds: sec));
-      }),
-    );
+    _subscriptions.add(store.settings.watch(Settings.autoLineFailover).skip(1).listen((_) => _applyFailoverTimings()));
     _subscriptions.add(
       store.settings.watch(Settings.audioLoudnorm).skip(1).listen((enabled) {
-        unawaited(session.setAudioLoudnorm(
-          enabled: enabled,
-          target: store.settings.get(Settings.audioLoudnormTarget),
-        ));
+        unawaited(session.setAudioLoudnorm(enabled: enabled, target: store.settings.get(Settings.audioLoudnormTarget)));
       }),
     );
     _subscriptions.add(
@@ -826,18 +820,16 @@ class LiveRoomController extends ChangeNotifier {
     }
     _subscriptions.add(
       store.settings.watch(Settings.videoSharpen).skip(1).listen((sharpen) {
-        unawaited(session.setVideoEnhancements(
-          sharpen: sharpen,
-          smoothMotion: store.settings.get(Settings.smoothMotion),
-        ));
+        unawaited(
+          session.setVideoEnhancements(sharpen: sharpen, smoothMotion: store.settings.get(Settings.smoothMotion)),
+        );
       }),
     );
     _subscriptions.add(
       store.settings.watch(Settings.smoothMotion).skip(1).listen((smooth) {
-        unawaited(session.setVideoEnhancements(
-          sharpen: store.settings.get(Settings.videoSharpen),
-          smoothMotion: smooth,
-        ));
+        unawaited(
+          session.setVideoEnhancements(sharpen: store.settings.get(Settings.videoSharpen), smoothMotion: smooth),
+        );
       }),
     );
     // 10-band Graphic Audio Equalizer
@@ -847,6 +839,7 @@ class LiveRoomController extends ChangeNotifier {
       final bands = AudioEqualizerConsts.resolveBands(preset, custom);
       unawaited(session.setAudioEqualizer(bands));
     }
+
     applyEqualizer();
     _subscriptions.add(store.settings.watch(Settings.audioEqualizerPreset).skip(1).listen((_) => applyEqualizer()));
     _subscriptions.add(store.settings.watch(Settings.audioEqualizerBands).skip(1).listen((_) => applyEqualizer()));
@@ -856,18 +849,22 @@ class LiveRoomController extends ChangeNotifier {
       final mode = store.settings.get(Settings.audioChannelMode);
       unawaited(session.setAudioChannelMode(mode));
     }
+
     applyChannelMode();
     _subscriptions.add(store.settings.watch(Settings.audioChannelMode).skip(1).listen((_) => applyChannelMode()));
 
     // Video picture color adjustments
     void applyPictureColor() {
-      unawaited(session.setPictureColor(
-        brightness: store.settings.get(Settings.videoBrightness),
-        contrast: store.settings.get(Settings.videoContrast),
-        saturation: store.settings.get(Settings.videoSaturation),
-        gamma: store.settings.get(Settings.videoGamma),
-      ));
+      unawaited(
+        session.setPictureColor(
+          brightness: store.settings.get(Settings.videoBrightness),
+          contrast: store.settings.get(Settings.videoContrast),
+          saturation: store.settings.get(Settings.videoSaturation),
+          gamma: store.settings.get(Settings.videoGamma),
+        ),
+      );
     }
+
     applyPictureColor();
     _subscriptions.add(store.settings.watch(Settings.videoBrightness).skip(1).listen((_) => applyPictureColor()));
     _subscriptions.add(store.settings.watch(Settings.videoContrast).skip(1).listen((_) => applyPictureColor()));
@@ -1093,6 +1090,23 @@ class LiveRoomController extends ChangeNotifier {
     }
     unawaited(_syncDanmaku());
     unawaited(_loadSuperChats(epoch));
+  }
+
+  void _applyFailoverTimings() {
+    const defaults = SessionTimings();
+    if (!store.settings.get(Settings.autoLineFailover)) {
+      session.timings = session.timings.copyWith(
+        bufferingStall: defaults.bufferingStall,
+        stallNotice: defaults.stallNotice,
+      );
+      return;
+    }
+    final sec = store.settings.get(Settings.autoLineFailoverDelay).clamp(2, 10);
+    final noticeSec = sec.clamp(1, defaults.stallNotice.inSeconds);
+    session.timings = session.timings.copyWith(
+      bufferingStall: Duration(seconds: sec),
+      stallNotice: Duration(seconds: noticeSec),
+    );
   }
 
   void _unplayable(Object error) {
@@ -2040,6 +2054,7 @@ class LiveRoomController extends ChangeNotifier {
     unawaited(_qualityScope.close());
     unawaited(danmaku.close());
     _giftFlights.dispose();
+    _filter.dispose();
     unawaited(_flying.close());
     unawaited(_retractions.close());
     chat.dispose();

@@ -155,7 +155,13 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
     final step = (clamped * 20).round();
     if (step != _lastHapticStep) {
       _lastHapticStep = step;
-      if (widget.controller.store.settings.get(Settings.playerHapticFeedback)) {
+      var haptic = true;
+      try {
+        haptic = widget.controller.store.settings.get(Settings.playerHapticFeedback);
+      } on Object {
+        // Mock controllers in gesture unit tests may omit store.
+      }
+      if (haptic) {
         if (step == 0 || step == 20) {
           unawaited(HapticFeedback.mediumImpact());
         } else {
@@ -257,15 +263,22 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
       _trace('restore-panel');
       return;
     }
-    // A07.15: going home (or pulling down the status bar) from the screen's
-    // edge changes nothing. Global, since the picture need not fill the
-    // screen; the portrait fullscreen's restore above goes first.
+    // A07.15: going home, pulling down the status bar, or swiping from the
+    // side back edge changes nothing. Global, since the picture need not fill
+    // the screen; the portrait fullscreen's restore above goes first (A07.15 c2).
+    final down = _downPosition ?? details.globalPosition;
+    final screen = MediaQuery.sizeOf(context);
     final edges = MediaQuery.systemGestureInsetsOf(context);
+    final android = defaultTargetPlatform == TargetPlatform.android;
     if (inSystemGestureArea(
-      globalY: (_downPosition ?? details.globalPosition).dy,
-      screenHeight: MediaQuery.sizeOf(context).height,
+      globalY: down.dy,
+      screenHeight: screen.height,
       insets: (top: edges.top, bottom: edges.bottom),
-      bottomFallback: defaultTargetPlatform == TargetPlatform.android ? androidGestureFallback : 0,
+      bottomFallback: android ? androidGestureFallback : 0,
+      globalX: down.dx,
+      screenWidth: screen.width,
+      horizontalInsets: (left: edges.left, right: edges.right),
+      horizontalFallback: android ? androidHorizontalGestureFallback : 0,
     )) {
       _trace('system-edge');
       return;
@@ -439,11 +452,8 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
                         const SizedBox(width: 12),
                         Text(
                           '${(_level * 100).round()}%',
-                          style: Theme.of(context).textTheme.titleSmall?.emphasis.tabular.copyWith(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 0.5,
-                          ),
+                          style: Theme.of(context).textTheme.titleSmall?.emphasis.tabular
+                              .copyWith(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 0.5),
                         ),
                       ],
                     ),

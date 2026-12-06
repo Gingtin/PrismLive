@@ -1,3 +1,4 @@
+import 'package:live_core/live_core.dart';
 import 'package:live_danmaku/live_danmaku.dart';
 import 'package:test/test.dart';
 
@@ -83,6 +84,34 @@ void main() {
       // 1000 items should complete in < 200ms
       expect(stopwatch.elapsedMilliseconds, lessThan(200));
       benchFilter.dispose();
+    });
+
+    test('DanmakuMessageFilter with useSimHash = true filters near-duplicates and supports dispose', () {
+      final msgFilter = DanmakuMessageFilter(
+        useSimHash: true,
+        settings: const DanmakuFilterSettings(similarityEnabled: true, similarityThreshold: 80),
+      );
+      LiveMessage chat(String text, String id) => LiveMessage(
+        type: LiveMessageType.chat,
+        userName: 'user',
+        message: text,
+        color: LiveMessageColor.white,
+        messageId: id,
+      );
+
+      expect(msgFilter.accepts(chat('主播太强了666666', '1')), isTrue);
+      expect(msgFilter.accepts(chat('主播太强了66666', '2')), isFalse);
+      expect(msgFilter.accepts(chat('换个完全不同的话题聊聊', '3')), isTrue);
+
+      msgFilter.settings = const DanmakuFilterSettings(
+        similarityEnabled: true,
+        similarityThreshold: 90,
+        similarityMaxCacheSize: 50,
+      );
+      expect(msgFilter.similarity.maxCacheSize, 50);
+      msgFilter
+        ..dispose()
+        ..dispose();
     });
   });
 }

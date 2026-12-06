@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:live_ui/live_ui.dart';
+import 'package:pure_live/features/live_play/logic/room_layout.dart';
 import 'package:pure_live/features/multiview/logic/multiview_controller.dart';
 import 'package:pure_live/platform/device_controls.dart';
 
@@ -76,6 +78,22 @@ class _MultiviewLevelGesturesState extends State<MultiviewLevelGestures> {
 
   Future<void> _start(DragStartDetails details) async {
     if (!widget.enabled || _horizontal || _multiple) return;
+    final down = _down ?? details.globalPosition;
+    final screen = MediaQuery.sizeOf(context);
+    final edges = MediaQuery.systemGestureInsetsOf(context);
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    if (inSystemGestureArea(
+      globalY: down.dy,
+      screenHeight: screen.height,
+      insets: (top: edges.top, bottom: edges.bottom),
+      bottomFallback: android ? androidGestureFallback : 0,
+      globalX: down.dx,
+      screenWidth: screen.width,
+      horizontalInsets: (left: edges.left, right: edges.right),
+      horizontalFallback: android ? androidHorizontalGestureFallback : 0,
+    )) {
+      return;
+    }
     final epoch = ++_epoch;
     final size = context.size;
     if (size == null) return;

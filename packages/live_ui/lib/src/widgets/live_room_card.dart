@@ -260,6 +260,7 @@ final class _Parts {
               opacity: 0.25,
               child: LiveNetworkImage(
                 url: avatar,
+                memCacheWidth: 160,
                 placeholder: (_) => const SizedBox.shrink(),
                 error: (_) => const SizedBox.shrink(),
               ),
@@ -275,7 +276,7 @@ final class _Parts {
   }
 
   Widget coverImage() {
-    final effectiveUrl = (data.keyframeUrl?.trim().isNotEmpty ?? false)
+    final effectiveUrl = (data.useRealtimeCover && (data.keyframeUrl?.trim().isNotEmpty ?? false))
         ? data.keyframeUrl!.trim()
         : (data.coverUrl?.trim() ?? '');
     final fallback = effectiveUrl.isEmpty
@@ -292,7 +293,7 @@ final class _Parts {
               );
             },
           );
-    if (data.identityKey != null && data.identityKey!.isNotEmpty) {
+    if (data.useRealtimeCover && data.identityKey != null && data.identityKey!.isNotEmpty) {
       return RealtimeCoverView(identityKey: data.identityKey, fallback: fallback);
     }
     return fallback;

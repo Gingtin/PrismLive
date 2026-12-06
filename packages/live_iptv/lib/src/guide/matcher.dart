@@ -1,32 +1,57 @@
 import 'package:live_iptv/src/model.dart';
 
-final RegExp _nonWord = RegExp('[^a-zA-Z0-9\u4e00-\u9fa5]');
+final RegExp _nonWord = RegExp(r'[^a-zA-Z0-9+\u4e00-\u9fa5]');
+final RegExp _lineSuffix = RegExp(r'\s*[-_]?\s*[\(\[（【]?(?:线路|Line)\s*\d+[\)\]）】]?\s*$', caseSensitive: false);
+final RegExp _roomSuffix = RegExp(
+  '(超高清|综合|高清|超清|标清|蓝光|中央|电视台|频道|1080p|720p|uhd|fhd|hd|sd|4k|8k)',
+  caseSensitive: false,
+);
+
+bool _isAsciiDigit(int code) => code >= 0x30 && code <= 0x39;
+
+/// Checks whether [needle] occurs inside [haystack] without splitting multi-digit
+/// channel numbers (e.g. `cctv1` never matches `cctv10`/`cctv11`, and `cctv5`
+/// never matches `cctv5+`).
+bool _containsRespectingDigits(String haystack, String needle) {
+  if (needle.isEmpty || haystack.length < needle.length) return false;
+  final startsWithDigit = _isAsciiDigit(needle.codeUnitAt(0));
+  final endsWithDigit = _isAsciiDigit(needle.codeUnitAt(needle.length - 1));
+  var offset = 0;
+  while (true) {
+    final idx = haystack.indexOf(needle, offset);
+    if (idx < 0) return false;
+    final leftOk = !startsWithDigit || idx == 0 || !_isAsciiDigit(haystack.codeUnitAt(idx - 1));
+    final end = idx + needle.length;
+    final rightCode = end < haystack.length ? haystack.codeUnitAt(end) : -1;
+    final rightOk = !endsWithDigit || rightCode < 0 || (!_isAsciiDigit(rightCode) && rightCode != 0x2B);
+    if (leftOk && rightOk) return true;
+    offset = idx + 1;
+  }
+}
 
 /// Unique-only matching of playlist channels to the channels of one guide,
 /// used when a playlist is imported (3.x `_ImportEpgIndex`): the answer never
 /// depends on row order — a key that fits several guide channels matches
 /// none.
-///
-/// Steps: `tvg-id` equals a guide id (case-insensitive); the channel id
-/// equals a guide id (3.x's older channel ids); the name equals a guide
-/// name (lower case, only letters, digits and CJK); one guide name contains
-/// the name or is contained in it.
 final class GuideIndex {
   /// Indexes [channels] (all of one source).
   new(Iterable<EpgChannel> channels) {
     for (final channel in channels) {
       final id = channel.channelId.trim().toLowerCase();
       if (id.isNotEmpty) (_byId[id] ??= []).add(channel.key);
-      final name = _name(channel.displayName);
+      final name = _indexName(channel.displayName);
       if (name.isNotEmpty) (_byName[name] ??= []).add(channel.key);
+      final roomName = _roomName(channel.displayName);
+      if (roomName.isNotEmpty) (_byRoomName[roomName] ??= []).add(channel.key);
     }
   }
 
   final _byId = <String, List<String>>{};
   final _byName = <String, List<String>>{};
+  final _byRoomName = <String, List<String>>{};
   final _nameMatches = <String, String?>{};
 
-  static String _name(String value) => value.toLowerCase().replaceAll(_nonWord, '');
+  static String _indexName(String value) => value.replaceAll(_lineSuffix, '').toLowerCase().replaceAll(_nonWord, '');
 
   static String? _unique(List<String> keys) => keys.length == 1 ? keys.single : null;
 
@@ -35,13 +60,39 @@ final class GuideIndex {
     final tvgId = channel.entry.tvgId?.trim().toLowerCase();
     if (tvgId != null && _byId[tvgId] != null) return _unique(_byId[tvgId]!);
     if (_byId[channel.id.trim().toLowerCase()] case final legacy?) return _unique(legacy);
-    final name = _name(channel.name);
+    final candidates = <String>[
+      channel.name,
+      if (channel.entry.tvgName case final tvgName?
+          when tvgName.trim().isNotEmpty && tvgName.trim() != channel.name.trim())
+        tvgName,
+    ];
+    for (final raw in candidates) {
+      final hit = _matchName(raw);
+      if (hit != null) return hit;
+    }
+    return null;
+  }
+
+  String? _matchName(String rawName) {
+    final name = _indexName(rawName);
     if (name.isEmpty) return null;
     if (_nameMatches.containsKey(name)) return _nameMatches[name];
     if (_byName[name] case final exact?) return _nameMatches[name] = _unique(exact);
+    final stripped = _roomName(rawName);
+    if (stripped.isNotEmpty && _byRoomName[stripped] != null) {
+      final exactRoom = _unique(_byRoomName[stripped]!);
+      if (exactRoom != null) return _nameMatches[name] = exactRoom;
+    }
     String? found;
     for (final MapEntry(:key, :value) in _byName.entries) {
-      if (name.contains(key) || key.contains(name)) {
+      if (_containsRespectingDigits(name, key) || _containsRespectingDigits(key, name)) {
+        if (found != null || value.length != 1) return _nameMatches[name] = null;
+        found = value.single;
+      }
+    }
+    if (found != null || stripped.isEmpty) return _nameMatches[name] = found;
+    for (final MapEntry(:key, :value) in _byRoomName.entries) {
+      if (_containsRespectingDigits(stripped, key) || _containsRespectingDigits(key, stripped)) {
         if (found != null || value.length != 1) return _nameMatches[name] = null;
         found = value.single;
       }
@@ -83,53 +134,105 @@ final class GuideIndex {
   return (upserts: upserts, deletes: deletes);
 }
 
+/// Pre-indexed guide resolver avoiding $O(N \times M)$ scans when resolving
+/// rooms for an entire playlist.
+final class GuideResolver {
+  /// Indexes [guideChannels] belonging to [sourceId].
+  new({required this.sourceId, required Iterable<EpgChannel> guideChannels}) {
+    if (sourceId.isEmpty) return;
+    for (final guide in guideChannels) {
+      if (guide.sourceId == sourceId) {
+        _byKey.putIfAbsent(guide.key, () => guide);
+        (_byRawId[guide.channelId] ??= []).add(guide);
+      }
+      final lowerId = guide.channelId.trim().toLowerCase();
+      if (lowerId.isNotEmpty) _byLowerId.putIfAbsent(lowerId, () => guide);
+      final roomName = _roomName(guide.displayName);
+      if (roomName.isNotEmpty) {
+        _byRoomName.putIfAbsent(roomName, () => guide);
+        _entries.add((guide: guide, roomName: roomName));
+      }
+    }
+  }
+
+  /// Guide source id this index serves.
+  final String sourceId;
+
+  final _byKey = <String, EpgChannel>{};
+  final _byRawId = <String, List<EpgChannel>>{};
+  final _byLowerId = <String, EpgChannel>{};
+  final _byRoomName = <String, EpgChannel>{};
+  final _entries = <({EpgChannel guide, String roomName})>[];
+  final _nameCache = <String, String?>{};
+
+  String? _resolveReference(String reference) {
+    if (_byKey[reference] case final guide?) return guide.key;
+    final raw = _byRawId[reference];
+    return raw != null && raw.length == 1 ? raw.single.key : null;
+  }
+
+  /// Resolves the guide channel key for [channel], honouring [mapping].
+  String? resolve(IptvChannel channel, {EpgMapping? mapping}) {
+    if (sourceId.isEmpty) return null;
+    if (mapping != null && mapping.epgSourceId == sourceId) {
+      final resolved = _resolveReference(mapping.epgChannelKey);
+      if (resolved != null || mapping.locked) return resolved;
+    }
+    if (_byKey.isEmpty && _byLowerId.isEmpty && _entries.isEmpty) return null;
+    final tvgId = channel.entry.tvgId?.trim().toLowerCase();
+    if (tvgId != null && tvgId.isNotEmpty) {
+      if (_byLowerId[tvgId] case final hit?) return hit.key;
+    }
+    final candidates = <String>[
+      channel.name,
+      if (channel.entry.tvgName case final tvgName?
+          when tvgName.trim().isNotEmpty && tvgName.trim() != channel.name.trim())
+        tvgName,
+    ];
+    for (final rawName in candidates) {
+      if (_resolveByName(rawName) case final hit?) return hit;
+    }
+    return null;
+  }
+
+  String? _resolveByName(String rawName) {
+    final target = _roomName(rawName);
+    if (target.isEmpty) return null;
+    final cacheKey = '$target\x00${rawName.trim().toLowerCase()}';
+    if (_nameCache.containsKey(cacheKey)) return _nameCache[cacheKey];
+    if (_byRoomName[target] case final perfect?) {
+      return _nameCache[cacheKey] = perfect.key;
+    }
+    final candidates = [
+      for (final entry in _entries)
+        if (_containsRespectingDigits(target, entry.roomName) || _containsRespectingDigits(entry.roomName, target))
+          entry,
+    ];
+    if (candidates.isEmpty) return _nameCache[cacheKey] = null;
+    if (candidates.length > 1) {
+      candidates.sort(
+        (a, b) => fuzzyScore(rawName, b.guide.displayName).compareTo(fuzzyScore(rawName, a.guide.displayName)),
+      );
+    }
+    return _nameCache[cacheKey] = candidates.first.guide.key;
+  }
+}
+
 /// The guide channel key a room of [channel] shows programmes from (3.x
 /// `IptvSite._resolveEpgChannelId`), or null:
 ///
 /// 1. a saved [mapping] to [sourceId] that still resolves (a locked one is
 ///    final even when its channel is gone);
 /// 2. the first guide channel whose id equals `tvg-id` (case-insensitive);
-/// 3. by name: the first word of the name and of each guide name, lower
-///    case, only letters, digits and CJK, without `综合 高清 超清 中央 电视台
-///    频道 hd`; candidates contain one another, an equal name wins, then the
-///    best fuzzy score. Empty normalized names never match (3.x matched
-///    every guide channel then).
+/// 3. by name (or `tvg-name`): stripped of line/quality suffixes, respecting
+///    digit boundaries and `+`, preferring an exact normalized match then the
+///    highest fuzzy score.
 String? resolveGuideChannel({
   required IptvChannel channel,
   required String sourceId,
   required List<EpgChannel> guideChannels,
   EpgMapping? mapping,
-}) {
-  if (sourceId.isEmpty) return null;
-  if (mapping != null && mapping.epgSourceId == sourceId) {
-    final resolved = resolveGuideReference(sourceId, mapping.epgChannelKey, guideChannels);
-    if (resolved != null || mapping.locked) return resolved;
-  }
-  if (guideChannels.isEmpty) return null;
-  final tvgId = channel.entry.tvgId?.trim().toLowerCase();
-  if (tvgId != null && tvgId.isNotEmpty) {
-    for (final guide in guideChannels) {
-      if (guide.channelId.trim().toLowerCase() == tvgId) return guide.key;
-    }
-  }
-  final target = _roomName(channel.name);
-  if (target.isEmpty) return null;
-  final candidates = [
-    for (final guide in guideChannels)
-      if (_roomName(guide.displayName) case final name
-          when name.isNotEmpty && (target.contains(name) || name.contains(target)))
-        (guide: guide, name: name),
-  ];
-  if (candidates.isEmpty) return null;
-  candidates.sort((a, b) {
-    final aPerfect = a.name == target;
-    final bPerfect = b.name == target;
-    if (aPerfect != bPerfect) return aPerfect ? -1 : 1;
-    if (aPerfect) return 0;
-    return fuzzyScore(channel.name, b.guide.displayName).compareTo(fuzzyScore(channel.name, a.guide.displayName));
-  });
-  return candidates.first.guide.key;
-}
+}) => GuideResolver(sourceId: sourceId, guideChannels: guideChannels).resolve(channel, mapping: mapping);
 
 /// The key of the guide channel [reference] names inside source
 /// [sourceId]: a key, or a raw guide id (3.x rooms and mappings from before
@@ -145,10 +248,15 @@ String? resolveGuideReference(String sourceId, String reference, Iterable<EpgCha
   return matches.length == 1 ? matches.single.key : null;
 }
 
-final RegExp _roomSuffix = RegExp('(综合|高清|超清|中央|电视台|频道|hd)', caseSensitive: false);
-
-String _roomName(String value) =>
-    value.trim().split(' ').first.toLowerCase().replaceAll(_nonWord, '').replaceAll(_roomSuffix, '').trim();
+String _roomName(String value) => value
+    .replaceAll(_lineSuffix, '')
+    .trim()
+    .split(RegExp(r'\s+'))
+    .first
+    .toLowerCase()
+    .replaceAll(_nonWord, '')
+    .replaceAll(_roomSuffix, '')
+    .trim();
 
 /// 3.x `fuzzyMatch`: each word of [query] scores 1 when [text] contains it
 /// and 0.5 when a word of [text] is more than 60 % similar (Dice

@@ -1,4 +1,5 @@
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:live_media/live_media.dart';
 
@@ -30,11 +31,7 @@ final class StreamOfflineTerminal extends PlaybackTerminalState {
 /// Authentication or anti-hotlinking signature expired (Cookie or Wbi invalid).
 final class AuthOrSignatureExpiredTerminal extends PlaybackTerminalState {
   /// Creates an auth or signature expiration state.
-  const new({
-    required this.siteId,
-    required this.requiresLogin,
-    this.message,
-  });
+  const new({required this.siteId, required this.requiresLogin, this.message});
 
   /// The platform identifier.
   final String siteId;
@@ -46,19 +43,13 @@ final class AuthOrSignatureExpiredTerminal extends PlaybackTerminalState {
   final String? message;
 
   @override
-  String get description => requiresLogin
-      ? '登录凭据已过期，请重新扫码登录'
-      : '平台反爬规则已更新，请在设置中一键更新解析规则';
+  String get description => requiresLogin ? '登录凭据已过期，请重新扫码登录' : '平台反爬规则已更新，请在设置中一键更新解析规则';
 }
 
 /// Transient network failure / CDN congestion (eligible for backoff retry & CDN switch).
 final class NetworkTransientTerminal extends PlaybackTerminalState {
   /// Creates a transient network failure state.
-  const new({
-    required this.retryAttempt,
-    required this.hasAlternativeCdn,
-    this.suggestedCdnIndex,
-  });
+  const new({required this.retryAttempt, required this.hasAlternativeCdn, this.suggestedCdnIndex});
 
   /// Current retry count.
   final int retryAttempt;
@@ -70,18 +61,13 @@ final class NetworkTransientTerminal extends PlaybackTerminalState {
   final int? suggestedCdnIndex;
 
   @override
-  String get description => hasAlternativeCdn
-      ? '当前线路网络拥塞，建议切换备用 CDN 线路'
-      : '网络连接超时，正在重试 ($retryAttempt)...';
+  String get description => hasAlternativeCdn ? '当前线路网络拥塞，建议切换备用 CDN 线路' : '网络连接超时，正在重试 ($retryAttempt)...';
 }
 
 /// Hardware decoder budget exhausted (Too many concurrent hardware decoders / OOM risk).
 final class DecoderBudgetExhaustedTerminal extends PlaybackTerminalState {
   /// Creates a decoder budget exhaustion state.
-  const new({
-    required this.concurrentStreams,
-    required this.suggestedFallbackDecoder,
-  });
+  const new({required this.concurrentStreams, required this.suggestedFallbackDecoder});
 
   /// Number of concurrently active streams.
   final int concurrentStreams;
@@ -101,10 +87,8 @@ final class DecoderBudgetExhaustedTerminal extends PlaybackTerminalState {
 /// are safely throttled to avoid OOM crashes.
 class DecoderBudgetManager {
   /// Creates a decoder budget manager.
-  new({
-    int? maxHardwareDecoders,
-    this.onBudgetNotice,
-  }) : maxHardwareDecoders = maxHardwareDecoders ?? defaultMaxDecoders;
+  new({int? maxHardwareDecoders, this.onBudgetNotice})
+    : maxHardwareDecoders = maxHardwareDecoders ?? defaultMaxDecoders;
 
   /// Callback when budget adjustment occurs.
   final void Function(String message)? onBudgetNotice;
@@ -120,12 +104,34 @@ class DecoderBudgetManager {
 
   final Set<int> _activeHardwareCells = {};
 
+  /// Currently allocated hardware-decoded cell IDs (in LRU insertion order).
+  Set<int> get activeHardwareCells => Set.unmodifiable(_activeHardwareCells);
+
   /// The currently focused / audible cell.
   int? focusedCellId;
 
   /// Determines whether [cellId] should use hardware decoding under budget constraints.
   DecoderMode allocateDecoderForCell(int cellId, {bool isAudible = false}) {
+    if (maxHardwareDecoders <= 0) {
+      onBudgetNotice?.call('硬件解码器达到上限，次要分屏已切换为软解');
+      return DecoderMode.software;
+    }
+
+    if (_activeHardwareCells.contains(cellId)) {
+      _activeHardwareCells
+        ..remove(cellId)
+        ..add(cellId);
+      return DecoderMode.hardware;
+    }
+
     if (isAudible || cellId == focusedCellId) {
+      while (_activeHardwareCells.length >= maxHardwareDecoders && _activeHardwareCells.isNotEmpty) {
+        final victim = _activeHardwareCells.firstWhere(
+          (id) => id != focusedCellId,
+          orElse: () => _activeHardwareCells.first,
+        );
+        _activeHardwareCells.remove(victim);
+      }
       _activeHardwareCells.add(cellId);
       return DecoderMode.hardware;
     }
@@ -138,6 +144,32 @@ class DecoderBudgetManager {
     // Budget exceeded: fallback secondary screen to software decoding
     onBudgetNotice?.call('硬件解码器达到上限，次要分屏已切换为软解');
     return DecoderMode.software;
+  }
+
+  /// Rebalances hardware decoder slots when [cellId] gains focus.
+  ///
+  /// Drops allocations not in [activeCellIds], then promotes [cellId] within
+  /// [maxHardwareDecoders] by evicting oldest non-focused cell(s) if needed.
+  ({int? promoted, List<int> demoted}) rebalanceForFocus(int cellId, {required Set<int> activeCellIds}) {
+    focusedCellId = cellId;
+    _activeHardwareCells.removeWhere((id) => !activeCellIds.contains(id));
+    if (!activeCellIds.contains(cellId) || maxHardwareDecoders <= 0) {
+      return (promoted: null, demoted: const []);
+    }
+    if (_activeHardwareCells.contains(cellId)) {
+      _activeHardwareCells
+        ..remove(cellId)
+        ..add(cellId);
+      return (promoted: null, demoted: const []);
+    }
+    final demoted = <int>[];
+    while (_activeHardwareCells.length >= maxHardwareDecoders && _activeHardwareCells.isNotEmpty) {
+      final victim = _activeHardwareCells.firstWhere((id) => id != cellId, orElse: () => _activeHardwareCells.first);
+      _activeHardwareCells.remove(victim);
+      demoted.add(victim);
+    }
+    _activeHardwareCells.add(cellId);
+    return (promoted: cellId, demoted: demoted);
   }
 
   /// Releases decoder allocation when a cell stops or is removed.

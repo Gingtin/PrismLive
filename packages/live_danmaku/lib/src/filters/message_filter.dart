@@ -118,9 +118,12 @@ enum DanmakuVerdict {
 /// types (audience figures, super chats) are not filtered.
 final class DanmakuMessageFilter {
   /// Creates the filter with [settings]; [clock] times every step.
-  new({DanmakuFilterSettings settings = const DanmakuFilterSettings(), DateTime Function()? clock})
-    : _clock = clock ?? DateTime.now,
-      similarity = DanmakuSimilarityFilter(clock: clock) {
+  new({
+    DanmakuFilterSettings settings = const DanmakuFilterSettings(),
+    bool useSimHash = false,
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now,
+       similarity = DanmakuSimilarityFilter(useSimHash: useSimHash, clock: clock) {
     this.settings = settings;
   }
 
@@ -223,4 +226,7 @@ final class DanmakuMessageFilter {
     repeated.clear();
     similarity.clear();
   }
+
+  /// Releases native similarity filter resources.
+  void dispose() => similarity.dispose();
 }

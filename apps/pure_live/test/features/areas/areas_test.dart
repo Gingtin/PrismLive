@@ -686,6 +686,38 @@ void main() {
       expect(reorderHotAreas(['a', 'b', 'c'], 2, 0), ['c', 'a', 'b']);
       expect(preferredAfter(['b'], 'a'), 'b');
       expect(preferredAfter(['a', 'b'], 'b'), 'b');
+      expect(keepDomesticHotAreas(['bilibili', 'twitch', 'douyu', 'iptv'], ['twitch', 'douyu', 'iptv']), [
+        'douyu',
+        'iptv',
+        'bilibili',
+      ]);
+      expect(keepDomesticHotAreas(['twitch'], ['twitch']), isNull);
+      expect(hideProxyRequiredHotAreas(['bilibili', 'twitch', 'huya'], ['twitch', 'huya']), ['huya']);
+      expect(hideProxyRequiredHotAreas(['bilibili', 'twitch', 'huya'], ['twitch']), ['bilibili', 'huya']);
+      expect(hideProxyRequiredHotAreas(['twitch'], ['twitch']), isNull);
+    });
+
+    testWidgets('Batch 9: HotAreasPage preset chips keep domestic or hide proxy-required platforms in one tap', (
+      tester,
+    ) async {
+      final services = await _pumpApp(tester, {
+        'twitch': _FakeSite('twitch', 'Twitch', const []),
+        'huya': _FakeSite('huya', '虎牙直播', const []),
+        'bilibili': _FakeSite('bilibili', '哔哩哔哩', const []),
+      }, preferred: 'twitch');
+      await tester.runAsync(() => services.store.settings.set(Settings.hotAreasList, ['twitch', 'huya']));
+      AppNavigator.toNamed<void>(RoutePath.kSettingsHotAreas).ignore();
+      await _settle(tester);
+
+      await tester.tap(find.byKey(const ValueKey('hot-areas-preset-hide-proxy')));
+      await _settle(tester);
+      expect(services.store.settings.get(Settings.hotAreasList), ['huya']);
+      expect(services.store.settings.get(Settings.preferPlatform), 'huya');
+
+      await tester.tap(find.byKey(const ValueKey('hot-areas-preset-domestic')));
+      await _settle(tester);
+      expect(services.store.settings.get(Settings.hotAreasList), ['huya', 'bilibili']);
+      await tester.runAsync(services.close);
     });
   });
 

@@ -593,8 +593,6 @@ class _RoomFeedViewState extends ConsumerState<RoomFeedView> {
   /// A pull's refresh: "刷新失败" with the reason in the header when it
   /// failed (the banner above the cards says so too).
   Future<Object?> _pullRefresh() async {
-    imageCacheEpoch.value++;
-    RealtimeCoverCache.clear();
     StreamFrameSniffer.instance.clearFailures();
     if (_feed.platform == SiteIds.iptv) {
       final site = ref.read(sitesProvider).of(SiteIds.iptv);

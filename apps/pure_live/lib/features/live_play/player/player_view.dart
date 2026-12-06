@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -98,8 +99,17 @@ class RoomPlayer extends ConsumerStatefulWidget {
     this.onTitle,
     this.pickersInBar = false,
     this.alignment = Alignment.center,
+    this.onLockedChanged,
+    this.lockFeedback,
     super.key,
   });
+
+  /// Notifies the parent when the fullscreen control lock toggles or resets.
+  final ValueChanged<bool>? onLockedChanged;
+
+  /// Incremented when the parent wants to remind a locked fullscreen user how
+  /// to unlock (e.g. intercepting Android system back).
+  final ValueListenable<int>? lockFeedback;
 
   /// A phone held sideways (A07.17 c2): the title shows the figures and
   /// opens or closes the room details ([PlayerBarActions.onTitle]).
@@ -227,12 +237,14 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
   bool _secondaryAllowed = false;
   bool _middleAllowed = false;
 
-  /// Long press 2.0X speedup.
+  /// Long press 2.0X speedup (only available for archive / on-demand playback).
   bool _isSpeedingUp = false;
   double _preSpeedupRate = 1;
 
+  bool get _canSpeedup => _room.isArchive || _room.session.state.onDemand;
+
   void _startSpeedup() {
-    if (_isSpeedingUp || _locked) return;
+    if (_isSpeedingUp || _locked || !_canSpeedup) return;
     _preSpeedupRate = _room.session.rate;
     _isSpeedingUp = true;
     if (ref.read(storeProvider).settings.get(Settings.playerHapticFeedback)) {
@@ -292,17 +304,26 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
   EmoteTable _emotes = EmoteTable.empty;
 
   Timer? _coverCaptureTimer;
+  bool _coverCaptured = false;
+  String _coverCapturedKey = '';
 
   void _scheduleCoverCapture() {
+    if (!ref.read(storeProvider).settings.get(Settings.preferRealtimeCover)) return;
+    final identityKey = _room.room.identityKey;
+    if (_coverCaptured && _coverCapturedKey == identityKey) return;
+    if (_coverCaptureTimer != null && _coverCapturedKey == identityKey) return;
     _coverCaptureTimer?.cancel();
+    _coverCapturedKey = identityKey;
     _coverCaptureTimer = Timer(const Duration(seconds: 3), () async {
+      _coverCaptureTimer = null;
       if (!mounted) return;
       final engine = _room.session.engine;
       if (engine case final FrameCaptureControl capture when _room.session.state.status == PlaybackStatus.playing) {
         try {
           final bytes = await capture.captureFrame();
           if (bytes != null && bytes.isNotEmpty) {
-            RealtimeCoverCache.put(_room.room.identityKey, bytes);
+            RealtimeCoverCache.put(identityKey, bytes);
+            _coverCaptured = true;
           }
         } on Object catch (_) {}
       }
@@ -323,6 +344,7 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
     _paused = _room.session.state.status == PlaybackStatus.paused;
     _volume = _room.session.state.volume;
     _playback = _room.session.states.listen(_onPlayback);
+    widget.lockFeedback?.addListener(_onLockFeedback);
     _scheduleHide();
     // The bundled emoticons, read once per platform (as the chat list).
     final library = ref.read(emoteLibraryProvider);
@@ -340,10 +362,14 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
   @override
   void didUpdateWidget(RoomPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.lockFeedback, widget.lockFeedback)) {
+      oldWidget.lockFeedback?.removeListener(_onLockFeedback);
+      widget.lockFeedback?.addListener(_onLockFeedback);
+    }
     // The lock is a fullscreen control: leaving fullscreen (Back works while
     // locked) releases it, or its unlock button stayed on the normal picture
     // with the gestures off (M13.16).
-    if (widget.arrangement == ControlsArrangement.inline) _locked = false;
+    if (widget.arrangement == ControlsArrangement.inline) _setLocked(false);
     if (widget.entryHint && !oldWidget.entryHint) _hintEpoch++;
     // Entering or leaving fullscreen shows the controls for a while, as a
     // new player did before the player kept its state.
@@ -362,7 +388,7 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
     // lock from before is released, and a frame is drawn at once even if
     // the window's lifecycle report is still on its way.
     _controls = true;
-    _locked = false;
+    _setLocked(false);
     _scheduleHide();
     SchedulerBinding.instance.scheduleForcedFrame();
   }
@@ -385,26 +411,28 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
     _doubleTapWindow?.cancel();
     _holdTimer?.cancel();
     _coverCaptureTimer?.cancel();
-    final engine = _room.session.engine;
-    if (engine case final FrameCaptureControl capture when _room.session.state.status == PlaybackStatus.playing) {
-      unawaited(() async {
-        try {
-          final bytes = await capture.captureFrame();
-          if (bytes != null && bytes.isNotEmpty) {
-            RealtimeCoverCache.put(_room.room.identityKey, bytes);
-          }
-        } on Object catch (_) {}
-      }());
-    }
     unawaited(_playback?.cancel());
+    widget.lockFeedback?.removeListener(_onLockFeedback);
     _panels?.removeListener(_scheduleHide);
     super.dispose();
+  }
+
+  void _setLocked(bool value) {
+    if (_locked == value) return;
+    _locked = value;
+    widget.onLockedChanged?.call(value);
+  }
+
+  void _onLockFeedback() {
+    if (!mounted || !_locked) return;
+    _touch();
   }
 
   /// B02 c1: pausing shows the controls and keeps them (however the stream
   /// was paused: the play key, the notification, a headset); playing again
   /// lets them hide as usual.
   void _onPlayback(PlaybackState state) {
+    if (_isSpeedingUp && !_canSpeedup && mounted) _stopSpeedup();
     // Issue #12: on a computer the wheel and the arrow keys change the
     // volume without the controls; they come up, and the bar's slider shows
     // the level (the picture stays clear).
@@ -415,6 +443,10 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
     final paused = state.status == PlaybackStatus.paused;
     if (state.status == PlaybackStatus.playing) {
       _scheduleCoverCapture();
+    } else if (state.status == PlaybackStatus.idle || state.status == PlaybackStatus.stopped) {
+      _coverCaptured = false;
+      _coverCaptureTimer?.cancel();
+      _coverCaptureTimer = null;
     }
     if (paused == _paused || !mounted) return;
     _paused = paused;
@@ -555,7 +587,7 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
   }
 
   void _toggleLock() {
-    setState(() => _locked = !_locked);
+    setState(() => _setLocked(!_locked));
     _scheduleHide();
   }
 
@@ -819,22 +851,17 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
         key: _video,
         session: _room.session,
         fit: fit,
-        fill: enableAmbient ? OnVideoColors.clear : const Color(0xFF000000),
         keepScreenOn: keepOn,
         alignment: widget.alignment,
       );
-      if (!enableAmbient) {
+      if (!enableAmbient || _cover.isEmpty || !_room.room.isLiveNow || _room.stage != RoomStage.playing) {
         return video;
       }
       return Stack(
         key: const ValueKey('live-play-picture-ambient-glow'),
         fit: StackFit.expand,
         children: [
-          AmbientLightingLayer(
-            cover: _cover,
-            intensity: ambientIntensity,
-            blurRadius: ambientBlur,
-          ),
+          AmbientLightingLayer(cover: _cover, intensity: ambientIntensity, blurRadius: ambientBlur),
           video,
         ],
       );
@@ -855,11 +882,7 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
       key: ValueKey('live-play-picture-${mode.name}'),
       fit: StackFit.expand,
       children: [
-        if (mode == PortraitDisplayMode.ambient || mode == PortraitDisplayMode.balanced)
-          if (enableAmbient)
-            AmbientLightingLayer(cover: _cover, intensity: ambientIntensity, blurRadius: ambientBlur)
-          else
-            AmbientBackdrop(cover: _cover),
+        if (mode == PortraitDisplayMode.ambient || mode == PortraitDisplayMode.balanced) AmbientBackdrop(cover: _cover),
         if (mode == PortraitDisplayMode.balanced)
           LayoutBuilder(
             builder: (context, constraints) => ClipRect(
@@ -895,7 +918,7 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
       mode: watchSetting(ref, Settings.refreshRateMode),
     );
     final longPress = showDanmaku && watchSetting(ref, Settings.enableDanmakuLongPressInteraction);
-    final speedupEnabled = watchSetting(ref, Settings.longPressSpeedup);
+    final speedupEnabled = watchSetting(ref, Settings.longPressSpeedup) && _canSpeedup;
     final diagnostics = watchSetting(ref, Settings.showPortraitDiagnostics);
     final pausedBehavior = watchSetting(ref, Settings.danmakuPausedBehavior);
     final maxVisible = watchSetting(ref, Settings.danmakuMaxVisibleCount);
@@ -1109,6 +1132,19 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
             top: badgeTop,
             child: FullscreenSuperChatButton(controller: _room),
           ),
+        if (widget.platform.platform == TargetPlatform.android &&
+            !_inline &&
+            !pip &&
+            !_locked &&
+            _controls &&
+            showDanmaku &&
+            _room.danmakuSupported &&
+            _room.site.id != SiteIds.iptv)
+          Positioned(
+            left: 16 + padding.left,
+            bottom: padding.bottom + (portraitRows ? portraitRowHeight * 2 + 12 : controlBarHeight) + 8,
+            child: _FullscreenDanmakuReconnectChip(room: _room, onReconnect: _scheduleHide),
+          ),
         if (diagnostics)
           Positioned(
             left: 12 + (_inline ? 0 : padding.left),
@@ -1226,10 +1262,7 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
                       decoration: BoxDecoration(
                         color: Colors.black.withValues(alpha: 0.65),
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.25),
-                          width: 0.8,
-                        ),
+                        border: Border.all(color: Colors.white.withValues(alpha: 0.25), width: 0.8),
                         boxShadow: [
                           BoxShadow(
                             color: Colors.black.withValues(alpha: 0.35),
@@ -1245,11 +1278,8 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
                           const SizedBox(width: 8),
                           Text(
                             i18n('live_play_long_press_speedup_hud'),
-                            style: Theme.of(context).textTheme.titleSmall?.emphasis.copyWith(
-                              color: Colors.white,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 0.5,
-                            ),
+                            style: Theme.of(context).textTheme.titleSmall?.emphasis
+                                .copyWith(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 0.5),
                           ),
                         ],
                       ),
@@ -1340,11 +1370,7 @@ class _SwipeUpRegionState extends State<_SwipeUpRegion> {
 }
 
 class _DanmakuBurstBadge extends StatelessWidget {
-  const new({
-    required this.room,
-    required this.inline,
-    required this.padding,
-  });
+  const new({required this.room, required this.inline, required this.padding});
 
   final LiveRoomController room;
   final bool inline;
@@ -1364,13 +1390,7 @@ class _DanmakuBurstBadge extends StatelessWidget {
             decoration: BoxDecoration(
               color: Colors.redAccent.withValues(alpha: 0.88),
               borderRadius: BorderRadius.circular(16),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.redAccent.withValues(alpha: 0.5),
-                  blurRadius: 8,
-                  spreadRadius: 1,
-                ),
-              ],
+              boxShadow: [BoxShadow(color: Colors.redAccent.withValues(alpha: 0.5), blurRadius: 8, spreadRadius: 1)],
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -1386,6 +1406,50 @@ class _DanmakuBurstBadge extends StatelessWidget {
                     letterSpacing: 0.2,
                   ),
                 ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+class _FullscreenDanmakuReconnectChip extends StatelessWidget {
+  const new({required this.room, required this.onReconnect});
+
+  final LiveRoomController room;
+  final VoidCallback onReconnect;
+
+  @override
+  Widget build(BuildContext context) => ListenableSelector<ChatConnection>(
+    listenable: room,
+    selector: () => room.chatConnection,
+    builder: (context, conn, _) {
+      if (conn != ChatConnection.failed && conn != ChatConnection.timedOut) return const SizedBox.shrink();
+      return Material(
+        color: OnVideoColors.scrim,
+        borderRadius: BorderRadius.circular(20),
+        child: InkWell(
+          key: const ValueKey('live-play-fullscreen-danmaku-reconnect'),
+          borderRadius: BorderRadius.circular(20),
+          onTap: () {
+            onReconnect();
+            unawaited(room.reconnectDanmaku());
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(AppIcons.danmakuTimeout, size: 15, color: OnVideoColors.foreground),
+                const SizedBox(width: 6),
+                Text(
+                  i18n('live_play_chat_reconnect'),
+                  style: Theme.of(context).textTheme.labelMedium?.copyWith(color: OnVideoColors.foreground),
+                ),
+                const SizedBox(width: 4),
+                const Icon(AppIcons.refresh, size: 14, color: OnVideoColors.foreground),
               ],
             ),
           ),

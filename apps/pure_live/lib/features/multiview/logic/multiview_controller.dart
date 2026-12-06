@@ -192,7 +192,7 @@ class MultiviewController extends ChangeNotifier {
       throw ArgumentError.value(this.maxCells, 'maxCells', 'must be between 4 and $desktopMaxCells');
     }
     _mixAudio = store.settings.get(Settings.multiviewMixAudio);
-    _filter = DanmakuMessageFilter(clock: _now);
+    _filter = DanmakuMessageFilter(useSimHash: true, clock: _now);
     _cells.addAll([for (var i = 0; i < _layout.capacity; i++) _newCell()]);
     PrivateModeManager.instance.addListener(_privateModeChanged);
   }
@@ -279,6 +279,7 @@ class MultiviewController extends ChangeNotifier {
   int _audio = 0;
   bool _allMuted = false;
   bool _mixAudio = false;
+  double _duckFactor = 1;
   bool _smallCellsLowQuality = false;
   bool _danmakuEnabled = false;
   bool _disposed = false;
@@ -741,6 +742,7 @@ class MultiviewController extends ChangeNotifier {
     final room = cell._room = detail.withAudienceFallbackFrom(picked).fillFromDetail(picked);
     unawaited(_guard(() => store.follows.update([room]), 'follow snapshot'));
     if (!room.isPlayableNow) {
+      decoderBudgetManager.releaseCell(cell.id);
       cell._stage = CellStage.offline;
       _notify();
       unawaited(_syncDanmaku());
@@ -818,6 +820,7 @@ class MultiviewController extends ChangeNotifier {
   );
 
   void _fail(MultiviewCell cell, Object error) {
+    decoderBudgetManager.releaseCell(cell.id);
     cell
       .._stage = CellStage.failed
       .._failure = error
@@ -895,9 +898,20 @@ class MultiviewController extends ChangeNotifier {
       .._failure = null;
     final opened = ++cell._opens;
     final mode = decoderBudgetManager.allocateDecoderForCell(cell.id, isAudible: _cells.indexOf(cell) == _audio);
-    final session = cell._session ??= (sessionBuilder != null
-        ? sessionBuilder!(decoders: DecoderFallback(preferred: mode))
-        : newSession());
+    final decoders = _decodersFor(mode);
+    final existingSession = cell._session;
+    final PlaybackSession session;
+    if (existingSession != null) {
+      await existingSession.setDecoderPolicy(decoders);
+      session = existingSession;
+    } else if (sessionBuilder != null) {
+      session = cell._session = sessionBuilder!(decoders: decoders);
+    } else {
+      final created = newSession();
+      await created.setDecoderPolicy(decoders);
+      session = cell._session = created;
+    }
+    if (!_current(cell, epoch)) return false;
     cell._autoPlayback ??= session.states.listen((_) => _syncAutoSwitch(cell));
     _notify();
     final quality = cell._qualities[playing];
@@ -1071,7 +1085,12 @@ class MultiviewController extends ChangeNotifier {
     if (session != null) await session.dispose();
   }
 
+  DecoderFallback _decodersFor(DecoderMode mode) => mode == DecoderMode.software
+      ? DecoderFallback(preferred: DecoderMode.software, supported: const [DecoderMode.software])
+      : DecoderFallback();
+
   PlaybackSession? _clear(MultiviewCell cell) {
+    decoderBudgetManager.releaseCell(cell.id);
     cell._autoSwitch.clear();
     cell._cancelAutoPlayback();
     cell._epoch++;
@@ -1091,7 +1110,6 @@ class MultiviewController extends ChangeNotifier {
   }
 
   Future<void> _release(MultiviewCell cell) async {
-    decoderBudgetManager.releaseCell(cell.id);
     final session = _clear(cell);
     cell._autoSwitch.dispose();
     if (session != null) await session.dispose();
@@ -1131,7 +1149,19 @@ class MultiviewController extends ChangeNotifier {
   }
 
   double _audibleVolume(MultiviewCell cell) =>
-      !_allMuted && (_mixAudio || _cells.indexOf(cell) == _audio) ? cell._volume : 0;
+      !_allMuted && (_mixAudio || _cells.indexOf(cell) == _audio) ? cell._volume * _duckFactor : 0;
+
+  /// Whether any cell currently has an active (opening/buffering/playing) session.
+  bool get hasActivePlayback => _cells.any((cell) => cell.playing && (cell._session?.state.isActive ?? false));
+
+  /// Temporarily scales audible cell volume (e.g. system audio ducking)
+  /// without altering user-selected cell volumes.
+  void setDuckFactor(double factor) {
+    final clamped = factor.isFinite ? factor.clamp(0.0, 1.0) : 1.0;
+    if (_disposed || (_duckFactor - clamped).abs() < 1e-6) return;
+    _duckFactor = clamped;
+    _applyVolumes();
+  }
 
   void _updateMixAudio(bool enabled) {
     if (_disposed || enabled == _mixAudio) return;
@@ -1160,7 +1190,33 @@ class MultiviewController extends ChangeNotifier {
   Future<void> setAudioFocus(int index) async {
     if (index < 0 || index >= _cells.length) return;
     _audio = index;
-    decoderBudgetManager.focusedCellId = _cells[index].id;
+    final targetCell = _cells[index];
+    final activeIds = {
+      for (final cell in _cells)
+        if (cell.playing) cell.id,
+    };
+    final result = decoderBudgetManager.rebalanceForFocus(targetCell.id, activeCellIds: activeIds);
+    for (final demotedId in result.demoted) {
+      final demoted = _cells.where((c) => c.id == demotedId).firstOrNull;
+      final demotedSession = demoted?._session;
+      if (demoted != null && demoted.playing && demotedSession != null) {
+        unawaited(
+          _guard(
+            () => demotedSession.setDecoderPolicy(_decodersFor(DecoderMode.software), applyNow: true),
+            'decoder demote',
+          ),
+        );
+      }
+    }
+    final promotedSession = targetCell._session;
+    if (result.promoted == targetCell.id && targetCell.playing && promotedSession != null) {
+      unawaited(
+        _guard(
+          () => promotedSession.setDecoderPolicy(_decodersFor(DecoderMode.hardware), applyNow: true),
+          'decoder promote',
+        ),
+      );
+    }
     _applyVolumes();
     _notify();
     unawaited(_syncDanmaku());
@@ -1255,8 +1311,10 @@ class MultiviewController extends ChangeNotifier {
     if (target == null) return;
     final connection = _danmaku = danmakuFor(target.platform);
     _danmakuKey = key;
-    _filter = DanmakuMessageFilter(settings: _filter.settings, clock: _now)
+    final previousFilter = _filter;
+    _filter = DanmakuMessageFilter(settings: previousFilter.settings, useSimHash: true, clock: _now)
       ..shapeOf = chatTextShaper(emotes, target.platform);
+    previousFilter.dispose();
     _danmakuEvents = connection.events.listen((event) {
       if (epoch == _danmakuEpoch && !_disposed) _onDanmaku(event);
     });
@@ -1327,6 +1385,7 @@ class MultiviewController extends ChangeNotifier {
       if (session != null) unawaited(session.dispose());
     }
     _giftFlights.dispose();
+    _filter.dispose();
     unawaited(_flying.close());
     unawaited(_retractions.close());
     super.dispose();

@@ -1,9 +1,9 @@
 import 'dart:async';
-import 'dart:io' show gzip;
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:live_core/live_core.dart';
+import 'package:live_danmaku/src/codec/bounded_gzip.dart';
 import 'package:live_danmaku/src/codec/protobuf.dart';
 import 'package:live_danmaku/src/connection.dart';
 import 'package:live_danmaku/src/connection_base.dart';
@@ -155,7 +155,7 @@ abstract final class DouyinDanmakuProtocol {
       final gzipped =
           (push.string(6) ?? '').toLowerCase() == 'gzip' ||
           (payload.length >= 2 && payload[0] == 0x1F && payload[1] == 0x8B);
-      response = ProtoMessage.decode(gzipped ? gzip.decode(payload) : payload);
+      response = ProtoMessage.decode(gzipped ? boundedGzipDecode(payload) : payload);
       envelopes = response.messages(1);
       response.messages(7);
     } on FormatException catch (error) {

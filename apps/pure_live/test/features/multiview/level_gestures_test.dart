@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -77,6 +78,7 @@ void main() {
           await tester.pump();
           expect(controller.cells[1].volume, 0.5);
       }
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(() async {
         await Future<void>.delayed(const Duration(seconds: 1));
@@ -86,4 +88,67 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('Android system gesture edges ignore MultiviewLevelGestures', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      tester.view
+        ..physicalSize = const Size(800, 400)
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      DeviceControls.debugAvailable = true;
+      addTearDown(() => DeviceControls.debugAvailable = null);
+      final calls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('pure_live/device_controls'), (
+        call,
+      ) async {
+        calls.add(call);
+        return call.method == 'getBrightness' ? 0.4 : null;
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('pure_live/device_controls'),
+          null,
+        ),
+      );
+      final store = (await tester.runAsync(memoryStore))!;
+      final controller = multiviewController(store, RoomsSite());
+      await tester.runAsync(() async {
+        await controller.start();
+        await controller.setLayout(MultiviewLayout.dual);
+        await controller.assign(0, pickRoom('a'));
+        await controller.assign(1, pickRoom('b'));
+        await controller.setVolume(1, 0.5);
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MultiviewLevelGestures(
+              controller: controller,
+              selectedIndex: 1,
+              enabled: true,
+              child: const ColoredBox(color: Colors.black),
+            ),
+          ),
+        ),
+      );
+
+      // Left edge (< 24dp), right edge (>= width - 24dp), and bottom edge (>= height - 32dp) must be ignored.
+      await tester.dragFrom(const Offset(10, 200), const Offset(0, -80));
+      await tester.dragFrom(const Offset(790, 200), const Offset(0, -80));
+      await tester.dragFrom(const Offset(650, 385), const Offset(0, -80));
+      await tester.pump();
+      expect(calls.where((c) => c.method == 'setBrightness'), isEmpty);
+      expect(controller.cells[1].volume, 0.5);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(seconds: 1));
+        controller.dispose();
+        await store.close();
+      });
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
 }

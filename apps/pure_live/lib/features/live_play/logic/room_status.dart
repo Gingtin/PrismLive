@@ -209,6 +209,8 @@ bool pictureIsPlaceholder(PlaybackState playback, {bool voiceLive = false}) {
 /// fullscreen keeps a reduced top bar, c6).
 bool pictureHasControls(RoomStage stage) => stage == RoomStage.playing;
 
+bool _isNeedsLogin(Object? error) => error is NeedsLogin || (error is PlayerException && error.error is NeedsLogin);
+
 /// The picture state of a room (docs/A-界面设计/A07-直播间界面/A07.7-直播间的状态): [stage] and [failure]
 /// of the room, [room] as known, the session's [playback], the stream's
 /// recovery ([reconnecting], [attempts]: the session's own, B02 c4),
@@ -236,6 +238,14 @@ PictureState pictureStateOf({
           kind: PictureStateKind.notFound,
           title: i18n('live_play_error_not_found'),
           actions: const [PictureAction.switchRoom],
+        );
+      }
+      if (_isNeedsLogin(failure)) {
+        return PictureState(
+          kind: PictureStateKind.restricted,
+          title: restrictionReason(LiveRestriction.needsLogin),
+          actions: const [PictureAction.login, PictureAction.retry],
+          dim: PictureDim.cover,
         );
       }
       return PictureState(
@@ -269,7 +279,7 @@ PictureState pictureStateOf({
       kind: PictureStateKind.playbackFailed,
       title: i18n('playback_failure_title'),
       reason: failureText(playback.error),
-      actions: [PictureAction.retry, ...line],
+      actions: [if (_isNeedsLogin(playback.error)) PictureAction.login, PictureAction.retry, ...line],
       dim: PictureDim.heavy,
     );
   }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_core/live_core.dart';
@@ -1309,6 +1310,213 @@ void main() {
     expect(readableAudience('123456'), '12.3万');
     expect(readableAudience('999'), '999');
   });
+
+  group('autoQualityFallback (P0-2)', () {
+    test('does not step down prematurely when a backup CDN line succeeds', () async {
+      await store.settings.set(Settings.autoQualityFallback, true);
+      final customSession = PlaybackSession(
+        engine: () async => engine,
+        opener: MediaOpener(),
+        timings: const SessionTimings(liveRetryDelays: []),
+      );
+      addTearDown(customSession.dispose);
+
+      var primaryHits = 0;
+      engine.onOpen = (media) async {
+        if (media.uri.toString().contains('a.example/10000.flv')) {
+          primaryHits++;
+          if (primaryHits >= 2) {
+            throw const PlayerException(message: 'cdn1 dead', type: PlayerErrorType.network, code: 'transport');
+          }
+        }
+        engine
+          ..emit(const EngineBuffering(buffering: false))
+          ..emit(const EnginePlaying(playing: true));
+      };
+
+      final controller = LiveRoomController(
+        room: liveRoom(),
+        site: FakeSite(liveRoom()),
+        session: customSession,
+        danmaku: danmaku,
+        danmakuSupported: true,
+        store: store,
+        toast: toasts.add,
+        refreshInterval: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+      await controller.start();
+      await settle();
+      expect(controller.qualityIndex, 0);
+
+      // Fail primary line; session refreshes once and then moves to backup line b.example/10000.flv.
+      engine.emit(
+        const EngineError(PlayerException(message: 'drop', type: PlayerErrorType.network, code: 'transport')),
+      );
+      await settle();
+      expect(customSession.state.status, PlaybackStatus.playing);
+      expect(customSession.state.lineIndex, 1);
+      expect(controller.qualityIndex, 0, reason: 'Backup CDN line recovered without premature quality downgrade');
+    });
+
+    test('steps down only after backup lines exhaust into error, and supports multi-step downgrade', () async {
+      await store.settings.set(Settings.autoQualityFallback, true);
+      final customSession = PlaybackSession(
+        engine: () async => engine,
+        opener: MediaOpener(),
+        timings: const SessionTimings(liveRetryDelays: []),
+      );
+      addTearDown(customSession.dispose);
+
+      final failTiers = <String>{'250.flv'};
+      var fail10000AfterInitial = false;
+      var allow250 = true;
+      engine.onOpen = (media) async {
+        final mediaUrl = media.uri.toString();
+        if (fail10000AfterInitial && mediaUrl.contains('/10000.flv')) {
+          throw const PlayerException(message: 'tier dead', type: PlayerErrorType.network, code: 'transport');
+        }
+        if (!allow250 && failTiers.any(mediaUrl.contains)) {
+          throw const PlayerException(message: 'tier 250 dead', type: PlayerErrorType.network, code: 'transport');
+        }
+        engine
+          ..emit(const EngineBuffering(buffering: false))
+          ..emit(const EnginePlaying(playing: true));
+      };
+
+      final controller = LiveRoomController(
+        room: liveRoom(),
+        site: FakeSite(liveRoom()),
+        session: customSession,
+        danmaku: danmaku,
+        danmakuSupported: true,
+        store: store,
+        toast: toasts.add,
+        refreshInterval: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+      await controller.start();
+      await settle();
+      expect(controller.qualityIndex, 0);
+
+      // Step 1: Exhaust all lines at 原画 (10000) -> auto-degrade to 超清 (250).
+      fail10000AfterInitial = true;
+      engine.emit(
+        const EngineError(PlayerException(message: 'drop', type: PlayerErrorType.network, code: 'transport')),
+      );
+      await settle();
+      expect(controller.qualityIndex, 1);
+      expect(customSession.state.status, PlaybackStatus.playing);
+      expect(toasts.any((t) => t.contains('超清')), isTrue);
+
+      // Step 2: Exhaust all lines at 超清 (250) -> auto-degrade again to 流畅 (80).
+      allow250 = false;
+      engine.emit(
+        const EngineError(PlayerException(message: 'drop', type: PlayerErrorType.network, code: 'transport')),
+      );
+      await settle();
+      expect(controller.qualityIndex, 2);
+      expect(customSession.state.status, PlaybackStatus.playing);
+      expect(toasts.any((t) => t.contains('流畅')), isTrue);
+    });
+
+    test('never downgrades quality on networkLostCode offline probe or terminal errors', () async {
+      await store.settings.set(Settings.autoQualityFallback, true);
+      final customSession = PlaybackSession(
+        engine: () async => engine,
+        opener: MediaOpener(),
+        timings: const SessionTimings(
+          liveRetryDelays: [],
+          offlineGrace: Duration(seconds: 2),
+          networkProbe: Duration(seconds: 1),
+          networkProbeTimeout: Duration(seconds: 1),
+        ),
+      );
+      addTearDown(customSession.dispose);
+
+      final site = _RecoveryErrorSite(liveRoom());
+      final controller = LiveRoomController(
+        room: liveRoom(),
+        site: site,
+        session: customSession,
+        danmaku: danmaku,
+        danmakuSupported: true,
+        store: store,
+        toast: toasts.add,
+        refreshInterval: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+      await controller.start();
+      await settle();
+      expect(controller.qualityIndex, 0);
+
+      // Simulate network drop during recovery refresh -> enters offline probe (networkLostCode).
+      site.recoveryError = const SocketException('Network unreachable');
+      engine.emit(
+        const EngineError(PlayerException(message: 'socket closed', type: PlayerErrorType.network, code: 'transport')),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 1150));
+      expect(customSession.state.status, PlaybackStatus.buffering);
+      expect(customSession.state.recoveryCause, networkLostCode);
+      expect(controller.stage, RoomStage.playing);
+      expect(controller.qualityIndex, 0, reason: 'Offline probe buffering must not trigger quality downgrade');
+
+      // Wait past offlineGrace -> _publishOffline() emits PlaybackStatus.error with code=networkLostCode.
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(customSession.state.status, PlaybackStatus.error);
+      expect((customSession.state.error as PlayerException?)?.code, networkLostCode);
+      expect(controller.qualityIndex, 0, reason: 'Published offline error must not trigger quality downgrade');
+
+      // Terminal failure (e.g. NeedsLogin) also must not downgrade quality.
+      site.recoveryError = const NeedsLogin(SiteIds.bilibili, 'expired');
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(customSession.state.status, PlaybackStatus.error);
+      expect(customSession.state.failure, SourceFailureKind.terminal);
+      expect(controller.qualityIndex, 0);
+    });
+
+    test('P1-3: autoLineFailover syncs bufferingStall and stallNotice and restores defaults when disabled', () async {
+      await store.settings.setAll({Settings.autoLineFailover: true, Settings.autoLineFailoverDelay: 4});
+      final controller = controllerFor(FakeSite(liveRoom()));
+      await controller.start();
+      await settle();
+      expect(session.timings.bufferingStall, const Duration(seconds: 4));
+      expect(session.timings.stallNotice, const Duration(seconds: 4));
+
+      await store.settings.set(Settings.autoLineFailoverDelay, 2);
+      await settle();
+      expect(session.timings.bufferingStall, const Duration(seconds: 2));
+      expect(session.timings.stallNotice, const Duration(seconds: 2));
+
+      await store.settings.set(Settings.autoLineFailoverDelay, 8);
+      await settle();
+      expect(session.timings.bufferingStall, const Duration(seconds: 8));
+      expect(session.timings.stallNotice, const Duration(seconds: 4));
+
+      await store.settings.set(Settings.autoLineFailover, false);
+      await settle();
+      expect(session.timings.bufferingStall, const SessionTimings().bufferingStall);
+      expect(session.timings.stallNotice, const SessionTimings().stallNotice);
+      controller.dispose();
+    });
+  });
+}
+
+class _RecoveryErrorSite extends FakeSite implements LivePlayRecoveryResolver {
+  new(super.room);
+
+  Exception? recoveryError;
+
+  @override
+  Future<LivePlayUrlResolution> resolvePlayUrlsForRecoveryRaw({
+    required LiveRoom detail,
+    required LivePlayQuality quality,
+  }) async {
+    if (recoveryError case final error?) throw error;
+    return LivePlayUrlResolution(
+      urls: await getPlayUrls(detail: detail, quality: quality),
+    );
+  }
 }
 
 /// Picarto after the streamer changed the profile (UPGRADES 11-1): the

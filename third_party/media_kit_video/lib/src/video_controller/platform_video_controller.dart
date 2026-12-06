@@ -66,6 +66,10 @@ abstract class PlatformVideoController {
     return player.setVideoTrack(enabled ? VideoTrack.auto() : VideoTrack.no());
   }
 
+  /// Updates the configured mpv video output driver (`vo`), e.g. falling back
+  /// from `mediacodec_embed` to `gpu` during software decoding on Android.
+  Future<void> setVideoOutput(String vo) => Future<void>.value();
+
   /// A [Future] that completes when the first video frame has been rendered.
   Future<void> get waitUntilFirstFrameRendered =>
       waitUntilFirstFrameRenderedCompleter.future;

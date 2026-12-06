@@ -266,6 +266,41 @@ void main() {
         isFalse,
         reason: 'a reported area wins',
       );
+      expect(
+        inSystemGestureArea(
+          globalY: 200,
+          screenHeight: 393,
+          insets: (top: 0, bottom: 0),
+          globalX: 12,
+          screenWidth: 852,
+          horizontalFallback: androidHorizontalGestureFallback,
+        ),
+        isTrue,
+        reason: 'left Android edge is reserved for system back',
+      );
+      expect(
+        inSystemGestureArea(
+          globalY: 200,
+          screenHeight: 393,
+          insets: (top: 0, bottom: 0),
+          globalX: 852 - 12,
+          screenWidth: 852,
+          horizontalFallback: androidHorizontalGestureFallback,
+        ),
+        isTrue,
+        reason: 'right Android edge is reserved for system back',
+      );
+      expect(
+        inSystemGestureArea(
+          globalY: 200,
+          screenHeight: 393,
+          insets: (top: 0, bottom: 0),
+          globalX: 40,
+          screenWidth: 852,
+          horizontalFallback: androidHorizontalGestureFallback,
+        ),
+        isFalse,
+      );
     });
 
     test('c4: a third of the screen or a fling switches; a fling back keeps the room', () {

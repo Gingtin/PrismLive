@@ -189,6 +189,12 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
   /// (U.2g c16: the picture's guide button, the replay mark).
   final ValueNotifier<int> _guideReveal = ValueNotifier(0);
 
+  /// Whether fullscreen controls are locked in the current [RoomPlayer].
+  bool _playerLocked = false;
+
+  /// Reminds the user how to unlock when Android back is pressed while locked.
+  final ValueNotifier<int> _lockFeedback = ValueNotifier(0);
+
   /// The IPTV guide's column is folded away (wide windows, U.2g c16).
   bool _guideFolded = false;
 
@@ -600,6 +606,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
       _roomEpoch++;
       _memory = RoomViewMemory(panelStop: _memory.panelStop);
       _playerKey = GlobalKey(debugLabel: 'room-player');
+      _playerLocked = false;
       _details = false;
       _entryHint = false;
     });
@@ -715,6 +722,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     _switchGroup.dispose();
     _detectedPortrait.dispose();
     _guideReveal.dispose();
+    _lockFeedback.dispose();
     _local?.dispose();
     _panels
       ..removeListener(_onPanel)
@@ -730,6 +738,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
       );
     }
     // Handed to the floating window as the page began to close (A07.25 M1).
+    var floated = _handedOver;
     if (runtime != null && !_handedOver) {
       final floating = FloatingRoom.instance;
       final float =
@@ -743,6 +752,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
           );
       final standby = _standby;
       if (float && floating.canShow) {
+        floated = true;
         // A07.25 M1: the window comes out of where the picture was.
         floating.show(runtime, from: _leavingPicture);
       } else {
@@ -764,6 +774,13 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
             await release();
           }),
         );
+      }
+    }
+    if (_platform.mobile && !floated) {
+      RealtimeCoverCache.trim();
+      final cache = PaintingBinding.instance.imageCache;
+      if (cache.currentSizeBytes > cache.maximumSizeBytes * 0.75) {
+        cache.clearLiveImages();
       }
     }
     super.dispose();
@@ -933,6 +950,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     setState(() {
       _display = RoomDisplay.inline;
       _entryHint = false;
+      _playerLocked = false;
     });
     if (was == RoomDisplay.windowFullscreen) return;
     if (_platform.desktop) {
@@ -999,6 +1017,14 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     final navigator = Navigator.of(context);
     if (ModalRoute.of(context)?.isCurrent == false) {
       await navigator.maybePop();
+      return;
+    }
+    if (_platform.platform == TargetPlatform.android &&
+        _panels.value == null &&
+        _display != RoomDisplay.inline &&
+        _playerLocked) {
+      _lockFeedback.value++;
+      AppNavigator.toast(i18n('live_play_locked_back_hint'));
       return;
     }
     if (!_poppable) {
@@ -1207,6 +1233,8 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     onTitle: onTitle,
     pickersInBar: pickersInBar,
     alignment: alignment,
+    onLockedChanged: (locked) => _playerLocked = locked,
+    lockFeedback: _lockFeedback,
   );
 
   /// The open panel, or nothing.

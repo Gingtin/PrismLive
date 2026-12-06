@@ -372,6 +372,7 @@ class _PureLiveAppState extends ConsumerState<PureLiveApp> with WidgetsBindingOb
 /// the images on screen goes too. Pictures on screen stay; they are decoded
 /// again when shown anew.
 void releaseImageMemory([ImageCache? cache]) {
+  RealtimeCoverCache.clear();
   (cache ?? PaintingBinding.instance.imageCache)
     ..clear()
     ..clearLiveImages();

@@ -402,5 +402,75 @@ void main() {
       expect(store.settings.get(Settings.bilibiliUid), 0);
       expect(store.accounts.of(SiteIds.bilibili), isEmpty, reason: 'an expired login is forgotten with it');
     });
+
+    test(
+      'Batch 7: Bilibili, Douyin and Douyu expiry alerts offer quick login action and renew Douyu when possible',
+      () async {
+        final store = await LiveStore.memory(cipher: FakeCipher());
+        addTearDown(store.close);
+        final shown = <AppToast>[];
+        final prevToast = AppNavigator.toast;
+        final prevShowToast = AppNavigator.showToast;
+        AppNavigator.toast = (_) {};
+        AppNavigator.showToast = shown.add;
+        addTearDown(() {
+          AppNavigator.toast = prevToast;
+          AppNavigator.showToast = prevShowToast;
+        });
+        var now = DateTime(2026, 11, 27, 16);
+        final actions = AccountActions(store, now: () => now);
+
+        // 1. Expired Bilibili emits an actionable re-login toast.
+        await actions.save(SiteIds.bilibili, 'SESSDATA=expired');
+        await verifyBilibiliLogin(actions: actions, verify: (_, _) async => throw const NeedsLogin(SiteIds.bilibili));
+        expect(shown.single.message, i18n('bilibili_login_expired'));
+        expect(shown.single.actionLabel, i18n('live_play_go_login'));
+        shown.clear();
+
+        // 2. Transient Douyin failure stays silent; NeedsLogin emits actionable prompt without deleting cookie.
+        await actions.save(SiteIds.douyin, 'ttwid=abc');
+        await verifyAndroidPlatformLogins(
+          actions: actions,
+          verify: (_, _) async => throw const TransportFailure(SiteIds.douyin, TransportReason.timeout),
+          renewDouyu: ({required cookie, required ltp0, required did}) async => null,
+          now: () => now,
+        );
+        expect(shown, isEmpty);
+        await verifyAndroidPlatformLogins(
+          actions: actions,
+          verify: (_, _) async => throw const NeedsLogin(SiteIds.douyin),
+          renewDouyu: ({required cookie, required ltp0, required did}) async => null,
+          now: () => now,
+        );
+        expect(shown.single.message, '${platformName(SiteIds.douyin)}：${i18n('account_status_rejected')}');
+        expect(shown.single.actionLabel, i18n('live_play_go_login'));
+        expect(actions.cookieOf(SiteIds.douyin), 'ttwid=abc');
+        shown.clear();
+
+        // 3. Renewable Douyu cookie renews silently without alert; unrefreshable expired Douyu notifies.
+        await actions.saveDouyu(cookie: 'acf_auth=old; acf_uid=1; acf_ltkid=k; acf_stk=s', ltp0: 'ltp', did: 'did1');
+        now = now.add(const Duration(days: 8));
+        await verifyAndroidPlatformLogins(
+          actions: actions,
+          verify: (_, _) async => (name: 'unused', uid: null),
+          renewDouyu: ({required cookie, required ltp0, required did}) async =>
+              'acf_auth=new; acf_uid=1; acf_ltkid=new; acf_stk=new',
+          now: () => now,
+        );
+        expect(shown, isEmpty);
+        expect(actions.cookieOf(SiteIds.douyu), contains('acf_ltkid=new'));
+
+        await actions.saveDouyu(cookie: 'acf_auth=old2; acf_uid=2', ltp0: null, did: null);
+        now = now.add(const Duration(days: 8));
+        await verifyAndroidPlatformLogins(
+          actions: actions,
+          verify: (_, _) async => (name: 'unused', uid: null),
+          renewDouyu: ({required cookie, required ltp0, required did}) async => null,
+          now: () => now,
+        );
+        expect(shown.single.message, '${platformName(SiteIds.douyu)}：${i18n('account_status_rejected')}');
+        expect(shown.single.actionLabel, i18n('live_play_go_login'));
+      },
+    );
   });
 }

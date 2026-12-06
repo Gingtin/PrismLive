@@ -256,10 +256,11 @@ void main() {
       expect(started('S06-offline'), isNull, reason: 'live_start_time 0');
       expect(started('S06-replay'), isNull, reason: 'a carousel is not a broadcast');
       final live = _sample('S06-live');
-      expect(
-        BilibiliApi.roomDetail(live.body, requestedId: '42062').room.toJson()['startedAt'],
-        '2026-09-27T08:56:16.000Z',
-      );
+      final liveRoom = BilibiliApi.roomDetail(live.body, requestedId: '42062').room;
+      expect(liveRoom.toJson()['startedAt'], '2026-09-27T08:56:16.000Z');
+      expect(liveRoom.userId, '730732');
+      expect(BilibiliApi.roomList(_sample('S03-page1').body).rooms.first.userId, '2071691173');
+      expect(BilibiliApi.searchRooms(_sample('S05-live-results').body, page: 1).first.userId, isNotEmpty);
       expect(started('S06-live')!.isBefore(live.capturedAt), isTrue);
     });
 

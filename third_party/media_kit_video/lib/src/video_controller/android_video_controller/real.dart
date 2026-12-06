@@ -41,6 +41,10 @@ class AndroidVideoController extends PlatformVideoController {
   /// with `vid=auto` while another asynchronous mpv command is still pending.
   bool _videoOutputEnabled = true;
 
+  /// Active video output driver (`vo`), initialized from configuration and
+  /// updatable via [setVideoOutput] without losing Surface/WID ordering.
+  String _configuredVo;
+
   // A platform channel may publish its first Surface before Create returns.
   // Keep those values, but do not apply them ahead of the initial mpv options.
   bool _initialized = false;
@@ -77,11 +81,21 @@ class AndroidVideoController extends PlatformVideoController {
       width: rect.value?.width.toInt() ?? 1,
       height: rect.value?.height.toInt() ?? 1,
       wid: wid.value,
-      configuredVo: configuration.vo!,
+      configuredVo: _configuredVo,
       videoOutputEnabled: _videoOutputEnabled,
     );
     await setProperty('vo', 'null');
     await setProperties(properties);
+  }
+
+  @override
+  Future<void> setVideoOutput(String vo) {
+    if (_configuredVo == vo) return Future<void>.value();
+    _configuredVo = vo;
+    return lock.synchronized(() async {
+      if (!_initialized || _videoParamsDisposed) return;
+      await _applySurface();
+    });
   }
 
   /// Updates dimensions without resetting the output driver when Flutter kept
@@ -131,7 +145,8 @@ class AndroidVideoController extends PlatformVideoController {
   bool _videoParamsDisposed = false;
 
   /// {@macro android_video_controller}
-  AndroidVideoController._(super.player, super.configuration) {
+  AndroidVideoController._(super.player, super.configuration)
+      : _configuredVo = configuration.vo! {
     wid.addListener(widListener);
     videoParamsSubscription = player.stream.videoParams.listen(
       _scheduleVideoParams,

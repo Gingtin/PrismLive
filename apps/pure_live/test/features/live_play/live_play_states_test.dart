@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_danmaku/live_danmaku.dart';
 import 'package:live_iptv/live_iptv.dart';
@@ -299,7 +300,90 @@ void main() {
       expect(noUrl.actions, [PictureAction.retry, PictureAction.switchRoom]);
       final loginFailure = _state(stage: RoomStage.unplayable, failure: const NeedsLogin(SiteIds.bilibili));
       expect(loginFailure.actions, [PictureAction.login, PictureAction.retry]);
+
+      final detailLoginFailure = _state(stage: RoomStage.failed, failure: const NeedsLogin(SiteIds.douyin));
+      expect(detailLoginFailure.kind, PictureStateKind.restricted);
+      expect(detailLoginFailure.actions, [PictureAction.login, PictureAction.retry]);
+
+      final playbackLoginFailure = _state(
+        playback: const PlaybackState(
+          status: PlaybackStatus.error,
+          lineCount: 2,
+          error: PlayerException(
+            message: 'login required',
+            type: PlayerErrorType.source,
+            error: NeedsLogin(SiteIds.douyu),
+          ),
+        ),
+      );
+      expect(playbackLoginFailure.actions.first, PictureAction.login);
+      expect(playbackLoginFailure.actions, containsAllInOrder([PictureAction.login, PictureAction.retry]));
     });
+
+    testWidgets('Batch 7: tapping login button on Android routes straight to the room platform account page', (
+      tester,
+    ) async {
+      tester.view
+        ..physicalSize = const Size(400, 900)
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      RoomOrientationChoice.clearSession();
+      final services = (await tester.runAsync(testServices))!;
+      await tester.runAsync(loadStrings);
+      final pushed = <Object?>[];
+      final site = FakeSite(liveRoom(platform: SiteIds.douyin))..detailError = const NeedsLogin(SiteIds.douyin);
+      final danmaku = FakeDanmaku();
+      final router = AppNavigator.router = GoRouter(
+        initialLocation: RoutePath.kLivePlay,
+        routes: [
+          GoRoute(
+            path: RoutePath.kLivePlay,
+            builder: (_, _) => LivePlayPage(
+              route: RouteArgs(
+                RoutePath.kLivePlay,
+                arguments: LiveRoom(platform: SiteIds.douyin, roomId: '6', nick: '主播'),
+              ),
+            ),
+          ),
+          GoRoute(
+            path: RoutePath.kSettingsAccount,
+            builder: (_, state) {
+              pushed.add(state.extra);
+              return const Scaffold(body: Text('account-target'));
+            },
+          ),
+        ],
+      );
+      addTearDown(() {
+        AppNavigator.router = null;
+        router.dispose();
+      });
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appServicesProvider.overrideWithValue(services),
+            sitesProvider.overrideWithValue(SiteRegistry({SiteIds.douyin: () => site})),
+            danmakuProvider.overrideWithValue(DanmakuRegistry({SiteIds.douyin: () => danmaku})),
+            playbackSessionFactoryProvider.overrideWithValue(
+              ({config}) => PlaybackSession(engine: () async => FakeEngine(), opener: MediaOpener()),
+            ),
+          ],
+          child: MaterialApp.router(theme: const LiveTheme().light, routerConfig: router),
+        ),
+      );
+      await _settle(tester);
+
+      expect(find.byKey(const ValueKey('live-play-state-login')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('live-play-state-login')));
+      await tester.pumpAndSettle();
+      expect(pushed, [SiteIds.douyin]);
+      expect(find.text('account-target'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(seconds: 5));
+      await tester.runAsync(services.close);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
     test('playback failure, reconnecting, audio only, restoring, ended (c12-c15)', () {
       final failed = _state(

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
+import 'package:pure_live/app/image_cache.dart';
 import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
@@ -85,7 +86,16 @@ Future<void> showRoomMenu(
       await shareRoom(room, origin: shareOrigin(context));
     case _Choice.refreshCover:
       RealtimeCoverCache.remove(room.identityKey);
-      imageCacheEpoch.value++;
+      final globalEpoch = imageCacheEpoch.value;
+      final manager = AppImageCache.manager;
+      final urls = <String>{
+        for (final raw in [room.cover, room.keyframe])
+          if (normalizeImageUrl(raw).trim() case final normalized when normalized.isNotEmpty) normalized,
+      };
+      for (final url in urls) {
+        final currentKey = globalEpoch == 0 ? url : '$url#$globalEpoch';
+        LiveNetworkImage.invalidateUrl(url, cacheManager: manager, currentCacheKey: currentKey);
+      }
       AppNavigator.toast(i18n('refresh_cover_success'));
     case final RoomMenuAction action:
       action.onSelected();

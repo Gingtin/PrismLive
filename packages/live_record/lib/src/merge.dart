@@ -31,16 +31,19 @@ enum MergeFailure {
 @immutable
 final class MergeResult {
   /// A joined attempt.
-  const new done(String this.outputPath) : failure = null;
+  const new done(String this.outputPath, {this.salvaged = false}) : failure = null;
 
   /// A failed join; the segments stay.
-  const new failed(MergeFailure this.failure) : outputPath = null;
+  const new failed(MergeFailure this.failure) : outputPath = null, salvaged = false;
 
   /// The MP4 file.
   final String? outputPath;
 
   /// Why it failed.
   final MergeFailure? failure;
+
+  /// Whether a tolerant fallback salvage succeeded (source segments were kept).
+  final bool salvaged;
 
   /// Whether the MP4 was committed.
   bool get ok => outputPath != null;
@@ -90,7 +93,12 @@ final class RecordMerger {
     bool Function()? cancelled,
     void Function(double progress)? onProgress,
   }) async {
-    Future<MergeResult> run({required bool open, bool leaveLast = false}) => _merge(
+    Future<MergeResult> run({
+      required bool open,
+      bool leaveLast = false,
+      bool tolerant = false,
+      bool salvage = false,
+    }) => _merge(
       directory: directory,
       filePrefix: filePrefix,
       recordedSeconds: recordedSeconds,
@@ -101,12 +109,22 @@ final class RecordMerger {
       cancelled: cancelled,
       onProgress: onProgress,
       leaveLast: leaveLast,
+      tolerant: tolerant,
+      salvage: salvage,
     );
-    final result = await run(open: openTail);
-    if (!openTail || result.failure != MergeFailure.ffmpeg || (cancelled?.call() ?? false)) return result;
-    // The segment cut off by the kill can end in half a packet FFmpeg
-    // refuses: join the finished ones and leave that file next to the MP4.
-    return await run(open: false, leaveLast: true);
+    var result = await run(open: openTail, tolerant: damaged);
+    if (openTail && result.failure == MergeFailure.ffmpeg && !(cancelled?.call() ?? false)) {
+      // The segment cut off by the kill can end in half a packet FFmpeg
+      // refuses: join the finished ones and leave that file next to the MP4.
+      result = await run(open: false, leaveLast: true, tolerant: damaged);
+    }
+    if (result.failure == MergeFailure.ffmpeg && !damaged && !(cancelled?.call() ?? false)) {
+      result = await run(open: openTail, tolerant: true, salvage: true);
+      if (openTail && result.failure == MergeFailure.ffmpeg && !(cancelled?.call() ?? false)) {
+        result = await run(open: false, leaveLast: true, tolerant: true, salvage: true);
+      }
+    }
+    return result;
   }
 
   Future<MergeResult> _merge({
@@ -120,6 +138,8 @@ final class RecordMerger {
     required bool Function()? cancelled,
     required void Function(double progress)? onProgress,
     bool leaveLast = false,
+    bool tolerant = false,
+    bool salvage = false,
   }) async {
     bool isCancelled() => cancelled?.call() ?? false;
     final dir = Directory(directory);
@@ -212,7 +232,9 @@ final class RecordMerger {
     FfmpegExecution? execution;
     try {
       await list.writeAsString(manifest, flush: true);
-      execution = await runner.start(FfmpegCommand.merge(manifest: list.path, output: partial.path));
+      execution = await runner.start(
+        FfmpegCommand.merge(manifest: list.path, output: partial.path, tolerant: tolerant),
+      );
       final logs = StringBuffer();
       final subscription = execution.logs.listen(logs.writeln);
       var progress = 0.0;
@@ -238,14 +260,14 @@ final class RecordMerger {
       }
       if (isCancelled()) return const MergeResult.failed(MergeFailure.cancelled);
       if ((code != 0 && code != ffmpegEndOfFile) ||
-          FfmpegMediaIntegrity.hasError(logs.toString()) ||
+          (!tolerant && FfmpegMediaIntegrity.hasError(logs.toString())) ||
           !partial.existsSync() ||
           partial.lengthSync() <= 0) {
         return const MergeResult.failed(MergeFailure.ffmpeg);
       }
       await partial.rename(output.path);
       onProgress?.call(1);
-      if (deleteSources && !damaged) {
+      if (deleteSources && !damaged && !salvage) {
         var removedAll = true;
         for (final segment in all) {
           try {
@@ -257,7 +279,7 @@ final class RecordMerger {
         // A locked segment keeps the journal for an exact later recovery.
         if (removedAll && journal.existsSync()) await journal.delete();
       }
-      return MergeResult.done(output.path);
+      return MergeResult.done(output.path, salvaged: salvage);
     } on TimeoutException {
       execution?.cancel();
       return const MergeResult.failed(MergeFailure.ffmpeg);

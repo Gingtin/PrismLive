@@ -45,6 +45,7 @@ final class HlsUpstreamResponse {
     required this.url,
     required this.body,
     this.contentLength = -1,
+    this.contentType,
     this.setCookies = const [],
   });
 
@@ -60,6 +61,9 @@ final class HlsUpstreamResponse {
 
   /// Length when the upstream gave one, else -1.
   final int contentLength;
+
+  /// Upstream Content-Type header when present.
+  final ContentType? contentType;
 
   /// `Set-Cookie` values of the answer.
   final List<String> setCookies;
@@ -82,8 +86,8 @@ final class IoHlsUpstream implements HlsUpstream {
   new({
     required String site,
     ProxyPolicy proxy = const FixedProxyPolicy(),
-    this.connectTimeout = const Duration(seconds: 15),
-    this.idleTimeout = const Duration(seconds: 15),
+    this.connectTimeout = const Duration(seconds: 10),
+    this.idleTimeout = const Duration(seconds: 10),
     MediaTlsExemptions tls = MediaTlsExemptions.known,
   }) : _client = mediaHttpClient(connectTimeout: connectTimeout, tls: tls, autoUncompress: true)
          ..findProxy = ((url) => proxy.routeFor(site, url).directive);
@@ -110,6 +114,7 @@ final class IoHlsUpstream implements HlsUpstream {
       url: at,
       body: response.timeout(idleTimeout),
       contentLength: response.contentLength,
+      contentType: response.headers.contentType,
       setCookies: response.headers[HttpHeaders.setCookieHeader] ?? const [],
     );
   }
@@ -229,6 +234,30 @@ final class HlsRoute {
   Uri get uri => _local(_indexName);
 
   Uri _local(String name) => Uri(scheme: 'http', host: '127.0.0.1', port: port, path: '$prefix$name');
+
+  static ContentType _contentTypeFor(Uri url, _Kind kind) {
+    final path = url.path.toLowerCase();
+    if (path.endsWith('.mp4') ||
+        path.endsWith('.m4s') ||
+        path.endsWith('.m4a') ||
+        path.endsWith('.m4v') ||
+        kind == _Kind.map) {
+      return ContentType('video', 'mp4');
+    }
+    if (path.endsWith('.ts')) {
+      return ContentType('video', 'mp2t');
+    }
+    if (path.endsWith('.aac')) {
+      return ContentType('audio', 'aac');
+    }
+    if (path.endsWith('.vtt')) {
+      return ContentType('text', 'vtt');
+    }
+    if (kind == _Kind.key) {
+      return ContentType('application', 'octet-stream');
+    }
+    return ContentType('application', 'octet-stream');
+  }
 
   _Entry? _entry(String name) {
     if (name == _indexName) return _index..url = Uri.parse(_line.url);
@@ -400,13 +429,23 @@ final class HlsRoute {
           ..add(body);
       } else if (entry.restore case final restore?) {
         final body = restore(await _read(answer.body, maxRestoredBytes));
+        final ct = (answer.contentType != null && answer.contentType!.mimeType != 'text/plain')
+            ? answer.contentType!
+            : _contentTypeFor(url, entry.kind);
         response
           ..statusCode = HttpStatus.ok
+          ..headers.contentType = ct
+          ..headers.set(HttpHeaders.cacheControlHeader, 'no-store')
           ..contentLength = body.length
           ..add(body);
       } else {
+        final ct = (answer.contentType != null && answer.contentType!.mimeType != 'text/plain')
+            ? answer.contentType!
+            : _contentTypeFor(url, entry.kind);
         response
           ..statusCode = HttpStatus.ok
+          ..headers.contentType = ct
+          ..headers.set(HttpHeaders.cacheControlHeader, 'no-store')
           ..bufferOutput = false;
         if (answer.contentLength >= 0) response.contentLength = answer.contentLength;
         await response.addStream(answer.body);
@@ -434,8 +473,11 @@ final class HlsRoute {
     if (held == null || _closed) return false;
     try {
       final body = entry.restore?.call(held) ?? held;
+      final ct = _contentTypeFor(entry.url, entry.kind);
       response
         ..statusCode = HttpStatus.ok
+        ..headers.contentType = ct
+        ..headers.set(HttpHeaders.cacheControlHeader, 'no-store')
         ..contentLength = body.length
         ..add(body);
     } on Object {

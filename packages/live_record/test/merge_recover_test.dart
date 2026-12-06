@@ -83,4 +83,32 @@ void main() {
     final result = await RecordMerger(FakeFfmpeg()).merge(directory: directory.path, filePrefix: 'p', openTail: true);
     expect(result.ok, isFalse);
   });
+
+  test('Batch 7: strict -xerror failure triggers tolerant salvage merge and preserves source segments', () async {
+    segment(0, 1000);
+    segment(1, 1000);
+    journal(finished);
+    final ffmpeg = FakeFfmpeg()
+      ..joinLog = '[h264 @ 0x1] Packet corrupt (stream = 0, dts = 1)'
+      ..joinFailsArgs = (args, _) => args.contains('-xerror');
+    final result = await RecordMerger(ffmpeg).merge(directory: directory.path, filePrefix: 'p');
+    expect(result.ok, isTrue);
+    expect(result.salvaged, isTrue);
+    expect(ffmpeg.runs, hasLength(2));
+    expect(ffmpeg.runs.first, contains('-xerror'));
+    expect(ffmpeg.runs.last, isNot(contains('-xerror')));
+    expect(names(), ['p.clock-v1.csv', 'p.mp4', 'p_000000.clock-v1.ts', 'p_000001.clock-v1.ts']);
+  });
+
+  test('Batch 7: damaged attempts merge with tolerant mode directly while preserving source segments', () async {
+    segment(0, 1000);
+    segment(1, 1000);
+    journal(finished);
+    final ffmpeg = FakeFfmpeg()..joinLog = '[h264 @ 0x1] Packet corrupt (stream = 0, dts = 1)';
+    final result = await RecordMerger(ffmpeg).merge(directory: directory.path, filePrefix: 'p', damaged: true);
+    expect(result.ok, isTrue);
+    expect(result.salvaged, isFalse);
+    expect(ffmpeg.runs.single, isNot(contains('-xerror')));
+    expect(names(), ['p.clock-v1.csv', 'p.mp4', 'p_000000.clock-v1.ts', 'p_000001.clock-v1.ts']);
+  });
 }

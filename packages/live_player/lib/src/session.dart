@@ -264,7 +264,7 @@ final class PlaybackSession {
 
   final EngineFactory _createEngine;
   final MediaOpener _opener;
-  final DecoderFallback _decoders;
+  DecoderFallback _decoders;
   final LineFallback _lines = LineFallback();
   final SourceEventFence _fence = SourceEventFence();
   final StreamController<PlaybackState> _states = StreamController.broadcast(sync: true);
@@ -364,6 +364,7 @@ final class PlaybackSession {
   Object? _offlineError;
 
   Timer? _bufferingTimer;
+  Timer? _startupProgressTimer;
   Timer? _moveTimer;
   Timer? _probeTimer;
   Timer? _pauseTimer;
@@ -388,6 +389,25 @@ final class PlaybackSession {
 
   /// The plan being played (after refreshes, the refreshed one).
   PlaybackPlan? get plan => _plan;
+
+  /// The decoder mode currently active for this session.
+  DecoderMode get decoderMode => _decoder;
+
+  /// Updates the decoder fallback policy for this session (e.g. when
+  /// multiview hardware-decoder budget changes).
+  ///
+  /// When [applyNow] is true and a stream is currently playing with a
+  /// different decoder mode, reopens the current source with the new mode.
+  Future<void> setDecoderPolicy(DecoderFallback decoders, {bool applyNow = false}) async {
+    _decoders = decoders..resetAll();
+    final next = _decoders.preferred;
+    if (_decoder == next) return;
+    _decoder = next;
+    if (!applyNow || _disposed || !_wantPlaying || _source == null || _state.status != PlaybackStatus.playing) {
+      return;
+    }
+    await _openSource(_source!, _session, recovering: true);
+  }
 
   bool _current(int session) => !_disposed && session == _session;
 
@@ -609,7 +629,9 @@ final class PlaybackSession {
     if (_disposed || visible == _presentationVisible) return;
     _presentationVisible = visible;
     _cancelFrameWatchdog();
+    if (!visible && !_state.audioOnly) _cancelStartupProgressWatchdog();
     if (visible && _playing && !_buffering && _state.status == PlaybackStatus.playing) _armFrameWatchdog(_session);
+    if (visible && _playing && !_buffering && _wantPlaying) _armStartupProgressWatchdog(_session);
   }
 
   /// Updates a room's gain without changing its volume or restarting playback.
@@ -658,12 +680,7 @@ final class PlaybackSession {
   }
 
   /// Updates video picture color adjustments (brightness, contrast, saturation, gamma).
-  Future<void> setPictureColor({
-    int brightness = 0,
-    int contrast = 0,
-    int saturation = 0,
-    int gamma = 0,
-  }) async {
+  Future<void> setPictureColor({int brightness = 0, int contrast = 0, int saturation = 0, int gamma = 0}) async {
     _checkAlive();
     _videoBrightness = brightness.clamp(-50, 50);
     _videoContrast = contrast.clamp(-50, 50);
@@ -823,10 +840,7 @@ final class PlaybackSession {
     if (engine != null) return engine;
     if (_retiringEngines.length >= 2) {
       try {
-        await Future.any(_retiringEngines.values.toList()).timeout(
-          timings.engineRelease,
-          onTimeout: () => null,
-        );
+        await Future.any(_retiringEngines.values.toList()).timeout(timings.engineRelease, onTimeout: () => null);
       } on Object catch (_) {}
       _checkAlive();
     }
@@ -865,7 +879,12 @@ final class PlaybackSession {
           unawaited((created as AudioLoudnormControl).setAudioLoudnorm(enabled: true, target: _audioLoudnormTarget));
         }
         if ((_videoSharpen > 0 || _smoothMotion) && created is VideoEnhancementControl) {
-          unawaited((created as VideoEnhancementControl).setVideoEnhancements(sharpen: _videoSharpen, smoothMotion: _smoothMotion));
+          unawaited(
+            (created as VideoEnhancementControl).setVideoEnhancements(
+              sharpen: _videoSharpen,
+              smoothMotion: _smoothMotion,
+            ),
+          );
         }
         if (_audioEqualizerBands.isNotEmpty && created is AudioEqualizerControl) {
           unawaited((created as AudioEqualizerControl).setAudioEqualizer(_audioEqualizerBands));
@@ -878,12 +897,14 @@ final class PlaybackSession {
         }
         if ((_videoBrightness != 0 || _videoContrast != 0 || _videoSaturation != 0 || _videoGamma != 0) &&
             created is VideoEnhancementControl) {
-          unawaited((created as VideoEnhancementControl).setPictureColor(
-            brightness: _videoBrightness,
-            contrast: _videoContrast,
-            saturation: _videoSaturation,
-            gamma: _videoGamma,
-          ));
+          unawaited(
+            (created as VideoEnhancementControl).setPictureColor(
+              brightness: _videoBrightness,
+              contrast: _videoContrast,
+              saturation: _videoSaturation,
+              gamma: _videoGamma,
+            ),
+          );
         }
       }
       return _engine!;
@@ -995,11 +1016,21 @@ final class PlaybackSession {
       final stopping = _stoppingEngine;
       final reused =
           _engine != null && !(stopping != null && stopping.nativeStopStarted && identical(stopping.engine, _engine));
-      final engine = await _engineNow();
-      if (!_current(session) || _fence.generation != generation || !_wantPlaying) return;
-      _timing?.engineReadyAt(reused: reused);
-      final refresh = request.refresh;
       final transport = _transport;
+      final refresh = request.refresh;
+      // Overlap cold engine creation with stream/relay negotiation so neither
+      // blocks the other during initial room entry.
+      final engineFuture = _engineNow();
+      unawaited(
+        engineFuture.then<void>(
+          (_) {},
+          onError: (Object _) {
+            if (_current(session) && _fence.generation == generation) {
+              unawaited(transport.cancelPending());
+            }
+          },
+        ),
+      );
       await transport
           .open(
             (cancel) => _opener.open(
@@ -1016,8 +1047,11 @@ final class PlaybackSession {
               cancel: cancel,
             ),
             (input) async {
+              final engine = await engineFuture;
               if (!_current(session) || _fence.generation != generation) return;
+              _timing?.engineReadyAt(reused: reused);
               _timing?.inputOpened(input.route);
+              if (!_wantPlaying) throw StateError('The pending source was paused before loading');
               // Native control commands share the player's queue. Keep this
               // room's volume inside the source deadline too: an immediate
               // A -> broken B -> A switch must not hang before open is timed.
@@ -1121,6 +1155,7 @@ final class PlaybackSession {
           final timing = _timing;
           timing?.mark(OpenTiming.firstFrame);
           _emit(_state.copyWith(videoWidth: width, videoHeight: height));
+          if (!_state.audioOnly) _cancelStartupProgressWatchdog();
           if (timing != null && identical(_timing, timing) && _timingPlaying) {
             timing.mark(OpenTiming.playing);
             _finishTiming(timing, null);
@@ -1198,12 +1233,14 @@ final class PlaybackSession {
         // [_armBudgetReset]).
         _emit(_state.copyWith(status: PlaybackStatus.playing, recovery: 0));
         _armFrameWatchdog(session);
+        _armStartupProgressWatchdog(session);
         _armMoveWatchdog(session);
         _armBudgetReset(session);
       }
       return;
     }
     _cancelFrameWatchdog();
+    _cancelStartupProgressWatchdog();
     _budgetTimer?.cancel();
     if (!_wantPlaying) {
       // A published failure stays: the engine stopping is no user pause.
@@ -1221,6 +1258,7 @@ final class PlaybackSession {
   void _onBuffering(bool buffering, int session) {
     if (buffering) {
       _cancelFrameWatchdog();
+      _cancelStartupProgressWatchdog();
       _budgetTimer?.cancel();
       if (_wantPlaying) {
         _emit(_state.copyWith(status: PlaybackStatus.buffering));
@@ -1337,6 +1375,7 @@ final class PlaybackSession {
     _engineMoves = true;
     _lastMove = clock.now();
     _moved = true;
+    _cancelStartupProgressWatchdog();
     final waited = _awaitingMove || _stallNoticed || _offline;
     _awaitingMove = false;
     _stallNoticed = false;
@@ -1354,7 +1393,13 @@ final class PlaybackSession {
   /// Repeated buffering notifications keep the first deadline (3.x).
   void _armBufferingWatchdog(int session) {
     if (_bufferingTimer != null || !_wantPlaying) return;
-    _bufferingTimer = Timer(timings.bufferingStall, () {
+    // An initial buffering before any playback/movement has occurred allows at
+    // least SessionTimings default bufferingStall (12s) so high-latency/proxy
+    // streams can finish TLS handshakes, playlist parsing, and first chunk decode.
+    final deadline = !_moved && timings.bufferingStall < const Duration(seconds: 12)
+        ? const Duration(seconds: 12)
+        : timings.bufferingStall;
+    _bufferingTimer = Timer(deadline, () {
       _bufferingTimer = null;
       if (!_current(session) || !_buffering || !_wantPlaying) return;
       if (_accepting && _reconcilable && _progressed()) {
@@ -1490,6 +1535,47 @@ final class PlaybackSession {
     _lastFrame = null;
   }
 
+  /// Watches initial live playback when frame callbacks are unavailable (Android):
+  /// if playing is reported without either decoded video dimensions or advancing
+  /// position within [SessionTimings.bufferingStall], recover instead of leaving
+  /// a silent black screen.
+  void _armStartupProgressWatchdog(int session) {
+    final engine = _engine;
+    if (_startupProgressTimer != null || engine == null || engine is! StartupProgressReporting) return;
+    final startup = engine as StartupProgressReporting;
+    final hasVideoSize = (_state.videoWidth ?? 0) > 0 && (_state.videoHeight ?? 0) > 0;
+    if (!startup.reportsStartupProgress ||
+        engine.reportsFrames ||
+        !_wantPlaying ||
+        _offline ||
+        (_plan?.onDemand ?? true) ||
+        _moved ||
+        (!_state.audioOnly && hasVideoSize) ||
+        (!_state.audioOnly && !_presentationVisible)) {
+      return;
+    }
+    _startupProgressTimer = Timer(timings.bufferingStall, () {
+      _startupProgressTimer = null;
+      if (!_current(session) || !_wantPlaying || _offline || _buffering || !_playing) return;
+      final sizeReady = (_state.videoWidth ?? 0) > 0 && (_state.videoHeight ?? 0) > 0;
+      if (_moved || (!_state.audioOnly && sizeReady)) return;
+      if (!_state.audioOnly && !_presentationVisible) return;
+      _handleError(
+        const PlayerException(
+          message: 'Playback started without initial video or position progress',
+          type: PlayerErrorType.source,
+          code: 'initial_black_screen_timeout',
+        ),
+        session,
+      );
+    });
+  }
+
+  void _cancelStartupProgressWatchdog() {
+    _startupProgressTimer?.cancel();
+    _startupProgressTimer = null;
+  }
+
   /// Sustained playback restores the refresh, retry and recreation budgets.
   void _armBudgetReset(int session) {
     _budgetTimer?.cancel();
@@ -1505,6 +1591,7 @@ final class PlaybackSession {
   void _cancelWatchdogs() {
     _bufferingTimer?.cancel();
     _bufferingTimer = null;
+    _cancelStartupProgressWatchdog();
     _pauseTimer?.cancel();
     _pauseTimer = null;
     _budgetTimer?.cancel();
@@ -1626,7 +1713,8 @@ final class PlaybackSession {
     }
     _recoveryCause = error.code ?? error.type.name;
     _emit(_state.copyWith(status: PlaybackStatus.buffering, recovery: _recoveries, recoveryCause: _recoveryCause));
-    final transport = error.type == PlayerErrorType.network ||
+    final transport =
+        error.type == PlayerErrorType.network ||
         error.type == PlayerErrorType.source ||
         error.code == 'buffering_stall_timeout';
 
@@ -1659,6 +1747,7 @@ final class PlaybackSession {
         source != null &&
         const {
           'video_frame_stall_timeout',
+          'initial_black_screen_timeout',
           'buffering_stall_timeout',
           'playback_stall_timeout',
           'unexpected_pause_timeout',
@@ -1672,7 +1761,7 @@ final class PlaybackSession {
 
     if (source != null &&
         !_state.audioOnly &&
-        _decoders.shouldFallback(error) &&
+        (_decoders.shouldFallback(error) || error.code == 'initial_black_screen_timeout') &&
         !(error.code?.startsWith('audio_') ?? false)) {
       try {
         final mode = _decoders.fallback(_decoder, error);
@@ -1736,7 +1825,20 @@ final class PlaybackSession {
     _plan = plan;
     PlaybackSource next;
     if (attempt == 0) {
-      next = _matching(plan, previous) ?? plan.sources.first;
+      final matched = _matching(plan, previous);
+      final staticIptvUnchanged =
+          matched != null &&
+          previous is LineSource &&
+          matched.url == previous.url &&
+          _request?.site == SiteIds.iptv &&
+          plan.lines.length > 1;
+      if (staticIptvUnchanged) {
+        _lines.markFailed(previous.line);
+        final line = _lines.next(plan.lines);
+        next = line != null ? LineSource(line) : matched;
+      } else {
+        next = matched ?? plan.sources.first;
+      }
     } else {
       if (previous is LineSource) _lines.markFailed(previous.line);
       final line = _lines.next(plan.lines);

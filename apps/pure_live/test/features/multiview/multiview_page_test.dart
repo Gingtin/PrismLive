@@ -1356,5 +1356,46 @@ void main() {
       expect(video().keepScreenOn, isFalse);
       await _close(tester, services);
     });
+
+    testWidgets('mobile background hides audio when enableBackgroundPlay is false and keeps audio when true', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      try {
+        final (services, _) = await _pump(tester, const Size(393, 852));
+        await tester.runAsync(() => services.store.settings.set(Settings.enableBackgroundPlay, false));
+        await _pick(tester, '1');
+        expect(_cellView(tester, 1).cell.session!.state.status, PlaybackStatus.playing);
+
+        // Hide app past the 1s delay -> active cell pauses cleanly.
+        tester.binding
+          ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+          ..handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump(const Duration(seconds: 1));
+        await _wait(tester);
+        expect(_cellView(tester, 1).cell.session!.state.status, PlaybackStatus.paused);
+
+        // Resume -> background-paused cell resumes.
+        tester.binding
+          ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+          ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await _wait(tester);
+        expect(_cellView(tester, 1).cell.session!.state.status, PlaybackStatus.playing);
+
+        // With enableBackgroundPlay true, audio stays playing while offscreen stops video decoding.
+        await tester.runAsync(() => services.store.settings.set(Settings.enableBackgroundPlay, true));
+        tester.binding
+          ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+          ..handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump(const Duration(seconds: 1));
+        await _wait(tester);
+        expect(_cellView(tester, 1).cell.offscreen, isTrue);
+        expect(_cellView(tester, 1).cell.session!.state.status, PlaybackStatus.playing);
+
+        await _close(tester, services);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
   });
 }

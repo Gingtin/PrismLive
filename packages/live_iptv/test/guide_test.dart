@@ -205,5 +205,59 @@ void main() {
       expect(diceCoefficient('a', 'a'), 1);
       expect(fuzzyScore('cctv 1', 'CCTV-1 综合'), 2);
     });
+
+    test('Batch 8: numeric boundaries, +, line/quality suffixes, tvg-name fallback and GuideResolver', () {
+      final guides = [
+        guide('c1', 'CCTV-1 综合'),
+        guide('c10', 'CCTV-10'),
+        guide('c11', 'CCTV-11'),
+        guide('c5', 'CCTV-5'),
+        guide('c5p', 'CCTV-5+'),
+        guide('hunan', '湖南卫视'),
+      ];
+      final index = GuideIndex(guides);
+
+      // Variant names strip line & quality suffixes without colliding with CCTV-10/11.
+      for (final variant in ['CCTV-1', 'CCTV-1 (线路1)', 'CCTV-1 4K', 'CCTV-1超高清', 'CCTV-1高清']) {
+        expect(index.match(channel(variant)), epgChannelKey('s', 'c1'), reason: variant);
+        expect(
+          resolveGuideChannel(channel: channel(variant), sourceId: 's', guideChannels: guides),
+          epgChannelKey('s', 'c1'),
+        );
+      }
+
+      // '+' distinguishes CCTV-5+ from CCTV-5.
+      expect(index.match(channel('CCTV-5+')), epgChannelKey('s', 'c5p'));
+      expect(index.match(channel('CCTV-5+ 高清')), epgChannelKey('s', 'c5p'));
+      expect(index.match(channel('CCTV-5')), epgChannelKey('s', 'c5'));
+      expect(
+        resolveGuideChannel(channel: channel('CCTV-5'), sourceId: 's', guideChannels: guides),
+        epgChannelKey('s', 'c5'),
+      );
+      expect(
+        resolveGuideChannel(channel: channel('CCTV-5+'), sourceId: 's', guideChannels: guides),
+        epgChannelKey('s', 'c5p'),
+      );
+
+      // Absent CCTV-1 must NOT falsely match CCTV-10/11.
+      final withoutC1 = [guide('c10', 'CCTV-10'), guide('c11', 'CCTV-11')];
+      expect(GuideIndex(withoutC1).match(channel('CCTV-1')), isNull);
+      expect(resolveGuideChannel(channel: channel('CCTV-1'), sourceId: 's', guideChannels: withoutC1), isNull);
+
+      // tvg-name fallback resolves localized/generic channel names.
+      final byTvgName = IptvChannel(
+        id: 'x',
+        playlistId: 'p',
+        entry: IptvEntry(name: '央视一套 4K (线路2)', tvgName: 'CCTV-1', streamUrl: 'http://f/x'),
+      );
+      expect(index.match(byTvgName), epgChannelKey('s', 'c1'));
+      expect(resolveGuideChannel(channel: byTvgName, sourceId: 's', guideChannels: guides), epgChannelKey('s', 'c1'));
+
+      // GuideResolver matches resolveGuideChannel consistently across batches.
+      final resolver = GuideResolver(sourceId: 's', guideChannels: guides);
+      expect(resolver.resolve(channel('湖南卫视4K')), epgChannelKey('s', 'hunan'));
+      expect(resolver.resolve(byTvgName), epgChannelKey('s', 'c1'));
+      expect(resolver.resolve(channel('未知频道')), isNull);
+    });
   });
 }

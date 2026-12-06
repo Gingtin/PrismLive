@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
@@ -7,6 +8,45 @@ import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
+
+/// Keeps domestic platforms (`SourceRegion.domestic`) in [currentVisible]
+/// (preserving their order, keeping IPTV if already shown) and appends any
+/// hidden non-IPTV domestic platforms in [allIds] order. Returns null if empty.
+List<String>? keepDomesticHotAreas(List<String> allIds, List<String> currentVisible) {
+  final result = <String>[];
+  void addIfAbsent(String id) {
+    if (!result.contains(id)) result.add(id);
+  }
+
+  for (final id in currentVisible) {
+    if (SiteIds.descriptorOf(id).region == SourceRegion.domestic) {
+      addIfAbsent(id);
+    }
+  }
+  for (final id in allIds) {
+    if (id != SiteIds.iptv && SiteIds.descriptorOf(id).region == SourceRegion.domestic) {
+      addIfAbsent(id);
+    }
+  }
+  return result.isEmpty ? null : result;
+}
+
+/// Drops platforms that require a proxy (`NetworkMode.proxyRequired`) from
+/// [currentVisible] (preserving user order). Falls back to all non-proxy
+/// platforms in [allIds] if filtering [currentVisible] leaves none, or null
+/// when every platform requires a proxy.
+List<String>? hideProxyRequiredHotAreas(List<String> allIds, List<String> currentVisible) {
+  final filtered = [
+    for (final id in currentVisible)
+      if (SiteIds.descriptorOf(id).networkMode != NetworkMode.proxyRequired) id,
+  ];
+  if (filtered.isNotEmpty) return filtered;
+  final fallback = [
+    for (final id in allIds)
+      if (SiteIds.descriptorOf(id).networkMode != NetworkMode.proxyRequired) id,
+  ];
+  return fallback.isEmpty ? null : fallback;
+}
 
 /// The platform list after showing ([show]) or hiding platform [id] in
 /// [visible]; null when hiding the last one (3.x kept at least one).
@@ -69,6 +109,14 @@ class HotAreasPage extends ConsumerWidget {
 
   Future<void> _toggle(WidgetRef ref, List<String> visible, String id, bool show) async {
     final next = toggleHotArea(visible, id, show: show);
+    if (next == null) {
+      AppNavigator.toast(i18n('at_least_one_platform_required'));
+      return;
+    }
+    await _save(ref, next);
+  }
+
+  Future<void> _applyPreset(WidgetRef ref, List<String>? next) async {
     if (next == null) {
       AppNavigator.toast(i18n('at_least_one_platform_required'));
       return;
@@ -204,7 +252,24 @@ class HotAreasPage extends ConsumerWidget {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ActionChip(
+                          key: const ValueKey('hot-areas-preset-domestic'),
+                          label: Text(i18n('hot_areas_preset_domestic')),
+                          onPressed: () => _applyPreset(ref, keepDomesticHotAreas(sites.ids, visible)).ignore(),
+                        ),
+                        ActionChip(
+                          key: const ValueKey('hot-areas-preset-hide-proxy'),
+                          label: Text(i18n('hot_areas_preset_hide_proxy')),
+                          onPressed: () => _applyPreset(ref, hideProxyRequiredHotAreas(sites.ids, visible)).ignore(),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
                     Row(
                       children: [
                         Expanded(

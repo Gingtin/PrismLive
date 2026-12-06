@@ -162,6 +162,16 @@ final class MpvEngineConfig {
     return null;
   }
 
+  /// The `vo` of an open; `mediacodec_embed` on Android cannot render CPU
+  /// software frames, so software decoding falls back to `gpu`.
+  String? voFor({required bool software}) {
+    final base = videoOutput;
+    if (software && platform == MpvPlatform.android && base == 'mediacodec_embed') {
+      return 'gpu';
+    }
+    return base;
+  }
+
   /// The `ao` sent to mpv (3.x's `effectiveMpvAudioOutputDriverForPlatform`):
   /// Android prefers AudioTrack with AAudio and OpenSL ES as fallbacks,
   /// Linux uses ALSA, the others keep mpv's default.
@@ -223,18 +233,16 @@ final class MpvEngineConfig {
       // Low-latency TCP connection handshake
       'tcp-fastopen': 'yes',
       // Automatic transport-level reconnect and socket read-write deadline for live streams
-      'stream-lavf-o': 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3,rw_timeout=6000000',
-      'demuxer-lavf-o': 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3,rw_timeout=6000000',
+      'stream-lavf-o':
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
+      'demuxer-lavf-o':
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
       // Leave a failing hardware decoder after the first failing frame.
       'hwdec-software-fallback': '1',
       'ao': ?audioOutput,
       if (af.isNotEmpty) 'af': af,
       if (vf.isNotEmpty) 'vf': vf,
-      if (smoothMotion) ...{
-        'video-sync': 'display-resample',
-        'interpolation': 'yes',
-        'tscale': 'oversample',
-      },
+      if (smoothMotion) ...{'video-sync': 'display-resample', 'interpolation': 'yes', 'tscale': 'oversample'},
       if (volumeGainDb > 0) 'volume-gain': '${volumeGainDb.clamp(0, maxVolumeGainDb)}',
       if (videoBrightness != 0) 'brightness': '$videoBrightness',
       if (videoContrast != 0) 'contrast': '$videoContrast',

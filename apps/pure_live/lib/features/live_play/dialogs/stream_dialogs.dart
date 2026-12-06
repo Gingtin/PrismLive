@@ -328,6 +328,10 @@ class _RoomStreamPanelState extends State<RoomStreamPanel> {
 @visibleForTesting
 DlnaDiscoveryStarter castDiscovery = startDlnaDiscovery;
 
+/// Creates the Android Wi-Fi multicast lock (tests replace it).
+@visibleForTesting
+MulticastLock Function() castMulticastLock = MulticastLock.new;
+
 /// The DLNA receivers for [url] (3.x `LiveDlnaPage`): searches for 20 s,
 /// lists the receivers and casts to the one tapped (a spinner while it
 /// starts, then the primary colour with a tick); the logic is
@@ -354,7 +358,8 @@ class CastDevices extends StatefulWidget {
 class _CastDevicesState extends State<CastDevices> {
   late final DlnaCastController _cast;
   late final StreamSubscription<DlnaCastState> _changes;
-  final MulticastLock _lock = MulticastLock();
+  late final MulticastLock _lock = castMulticastLock();
+  bool _lockHeld = false;
 
   @override
   void initState() {
@@ -371,18 +376,24 @@ class _CastDevicesState extends State<CastDevices> {
     _changes = _cast.changes.listen((_) {
       if (mounted) setState(() {});
     });
-    // Many phones drop SSDP announcements without the multicast lock.
-    unawaited(_lock.acquire());
     unawaited(_cast.startSearch());
   }
 
   /// Each search (the first and a refresh) asks for Android 17's
-  /// local-network permission first; refused, the user is told and the
-  /// search fails ("DLNA 设备搜索失败").
+  /// local-network permission first and acquires the Wi-Fi multicast lock
+  /// before round-0 M-SEARCH sockets start sending; refused, the user is told
+  /// and the search fails ("DLNA 设备搜索失败").
   Future<DlnaDiscoverySession> _discover() async {
     if (!await SystemAccess.requestLocalNetwork()) {
       AppNavigator.toast(i18n('local_network_denied_cast'));
       throw StateError('Local network access refused');
+    }
+    if (!_lockHeld) {
+      try {
+        _lockHeld = await _lock.acquire().timeout(const Duration(seconds: 1), onTimeout: () => false);
+      } on Object {
+        _lockHeld = false;
+      }
     }
     return await castDiscovery();
   }
@@ -391,7 +402,10 @@ class _CastDevicesState extends State<CastDevices> {
   void dispose() {
     unawaited(_changes.cancel());
     unawaited(_cast.close());
-    unawaited(_lock.release());
+    if (_lockHeld) {
+      _lockHeld = false;
+      unawaited(_lock.release());
+    }
     super.dispose();
   }
 

@@ -312,6 +312,36 @@ void main() {
       await _close(tester, app);
     });
 
+    testWidgets('P1-4: fullscreen lock intercepts Android back, reveals unlock button, and toasts', (tester) async {
+      final toasts = <String>[];
+      final app = await _app(tester);
+      final previousToast = AppNavigator.toast;
+      AppNavigator.toast = toasts.add;
+      addTearDown(() => AppNavigator.toast = previousToast);
+
+      await _openRoom(tester);
+      await tester.tap(_key('live-play-fullscreen'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(_key('live-play-lock'));
+      await tester.pump();
+
+      // Let controls auto-hide so we also verify back reveals the unlock button.
+      await tester.pump(const Duration(seconds: 5));
+      await _nativeBack(tester);
+      expect(find.byType(LivePlayPage), findsOneWidget, reason: 'locked fullscreen must stay in room');
+      expect(_key('live-play-portrait-stack'), findsNothing, reason: 'must remain in fullscreen while locked');
+      expect(_key('live-play-unlock'), findsOneWidget, reason: 'unlock button stays accessible after back attempt');
+      expect(toasts, contains('屏幕已锁定，请先点击解锁按钮'));
+
+      // Unlocking lets Android back exit fullscreen normally.
+      await tester.tap(_key('live-play-unlock'));
+      await tester.pump();
+      await _nativeBack(tester);
+      expect(_key('live-play-portrait-stack'), findsOneWidget);
+      await _close(tester, app);
+    });
+
     testWidgets('c3: a room taking over keeps the back when the one before closes', (tester) async {
       final calls = <bool>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel(_channel), (call) async {

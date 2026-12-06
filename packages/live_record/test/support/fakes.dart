@@ -85,6 +85,13 @@ final class FakeFfmpeg implements FfmpegRunner {
   /// segment); null: every join succeeds.
   bool Function(String manifest)? joinFails;
 
+  /// Optional argument-aware override for [joinFails] (lets tests simulate
+  /// strict `-xerror` failure vs `tolerant` salvage success).
+  bool Function(List<String> arguments, String manifest)? joinFailsArgs;
+
+  /// Optional logs emitted during a join execution before it exits.
+  String? joinLog;
+
   @override
   Future<FfmpegExecution> start(List<String> arguments) async {
     runs.add(arguments);
@@ -95,7 +102,8 @@ final class FakeFfmpeg implements FfmpegRunner {
       final manifest = File(arguments[arguments.indexOf('-i') + 1]).readAsStringSync();
       joinManifests.add(manifest);
       File(output).writeAsStringSync('mp4');
-      final fails = joinFails?.call(manifest) ?? false;
+      if (joinLog case final line?) execution.log(line);
+      final fails = joinFailsArgs?.call(arguments, manifest) ?? joinFails?.call(manifest) ?? false;
       final samples = List.of(joinStatistics);
       void next() {
         if (samples.isEmpty) {

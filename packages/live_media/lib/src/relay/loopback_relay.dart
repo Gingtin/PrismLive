@@ -44,7 +44,7 @@ final class LoopbackRelay {
   /// window and prefetches its segments (recording, M8.1).
   static Future<LoopbackRelay> start({
     ProxyPolicy proxy = const FixedProxyPolicy(),
-    Duration idleTimeout = const Duration(seconds: 15),
+    Duration idleTimeout = const Duration(seconds: 10),
     SpliceTimings timings = const SpliceTimings(),
     MediaTlsExemptions tls = MediaTlsExemptions.known,
     FlvSourceOpener Function(String site, {required bool rewriteLegacyHevc})? opener,

@@ -353,6 +353,34 @@ void main() {
       await _close(tester, room);
     });
 
+    testWidgets('P1-4: long-press 2.0X speedup is disabled on live streams and enabled on on-demand streams', (
+      tester,
+    ) async {
+      // Live stream: long press does not activate 2.0X speedup.
+      var room = await _pump(tester, width: 852, height: 393);
+      final livePicture = tester.getCenter(find.byType(RoomPlayer));
+      final liveHold = await tester.startGesture(livePicture);
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(find.text('2.0X 极速快进中'), findsNothing);
+      expect(room.engine.rates, isEmpty);
+      await liveHold.up();
+      await tester.pump();
+      await _close(tester, room);
+
+      // Replay / on-demand stream: long press enables 2.0X and restores 1.0X on release.
+      room = await _pump(tester, width: 852, height: 393, detail: liveRoom(status: LiveStatus.replay));
+      final vodPicture = tester.getCenter(find.byType(RoomPlayer));
+      final vodHold = await tester.startGesture(vodPicture);
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(find.text('2.0X 极速快进中'), findsOneWidget);
+      expect(room.engine.rates, [2.0]);
+      await vodHold.up();
+      await tester.pump();
+      expect(find.text('2.0X 极速快进中'), findsNothing);
+      expect(room.engine.rates, [2.0, 1.0]);
+      await _close(tester, room);
+    });
+
     testWidgets("A18.2 c8: a Mac's full screen space and the room's full screen are one", (tester) async {
       final room = await _pump(tester, width: 1280, height: 800, platform: TargetPlatform.macOS);
       addTearDown(() => DesktopWindow.fullScreen.value = false);

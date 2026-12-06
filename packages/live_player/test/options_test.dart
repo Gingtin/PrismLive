@@ -11,6 +11,14 @@ void main() {
     expect(properties['demuxer-lavf-probesize'], '1048576');
     expect(properties['demuxer-lavf-analyzeduration'], '1');
     expect(properties['network-timeout'], '15');
+    expect(
+      properties['stream-lavf-o'],
+      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
+    );
+    expect(
+      properties['demuxer-lavf-o'],
+      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
+    );
     expect(properties['hwdec-software-fallback'], '1');
     expect(properties['demuxer-max-bytes'], '33554432');
     expect(properties['demuxer-max-back-bytes'], '4194304');
@@ -61,6 +69,13 @@ void main() {
     expect(const MpvEngineConfig(hardwareDecoding: false).preferredHardwareDecoder, 'no');
     expect(const MpvEngineConfig(androidCompatibility: true).preferredHardwareDecoder, 'mediacodec');
     expect(const MpvEngineConfig(androidCompatibility: true).videoOutput, 'mediacodec_embed');
+    expect(const MpvEngineConfig(androidCompatibility: true).voFor(software: false), 'mediacodec_embed');
+    expect(const MpvEngineConfig(androidCompatibility: true).voFor(software: true), 'gpu');
+    expect(
+      const MpvEngineConfig(customOutput: true, videoOutputDriver: 'mediacodec_embed').voFor(software: true),
+      'gpu',
+    );
+    expect(const MpvEngineConfig().voFor(software: true), isNull);
     expect(const MpvEngineConfig(customOutput: true, hardwareDecoder: 'bogus').preferredHardwareDecoder, 'auto');
     expect(const MpvEngineConfig(customOutput: true).audioOutput, 'audiotrack,aaudio,opensles,');
     expect(

@@ -69,15 +69,20 @@ String _windowsGbk(Uint8List bytes) {
 /// while a discovery runs.
 final class MulticastLock {
   /// Creates the lock over [channel].
-  new({this.channel = const MethodChannel('pure_live/multicast_lock')});
+  new({this.channel = const MethodChannel('pure_live/multicast_lock'), this.isAndroid});
 
   /// The native channel.
   final MethodChannel channel;
 
+  /// Optional override for platform detection in tests; null uses `Platform.isAndroid`.
+  final bool? isAndroid;
+
+  bool get _supported => isAndroid ?? Platform.isAndroid;
+
   /// Takes the lock; false where there is none (not Android, no Wi-Fi
   /// service, permission refused).
   Future<bool> acquire() async {
-    if (!Platform.isAndroid) return false;
+    if (!_supported) return false;
     try {
       return await channel.invokeMethod<bool>('acquire') ?? false;
     } on PlatformException {
@@ -87,7 +92,7 @@ final class MulticastLock {
 
   /// Gives the lock back.
   Future<void> release() async {
-    if (!Platform.isAndroid) return;
+    if (!_supported) return;
     try {
       await channel.invokeMethod<void>('release');
     } on PlatformException {

@@ -25,9 +25,14 @@ import 'package:pure_live/platform/live_alert_channel.dart';
 /// also reads the recorder's checks of the same rooms.
 final Provider<FavoriteController> favoriteControllerProvider = Provider((ref) {
   final services = ref.watch(appServicesProvider);
+  final isAndroid = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   final controller = FavoriteController(
     store: services.store,
-    refresher: FollowRefresher(sites: services.sites),
+    refresher: FollowRefresher(
+      sites: services.sites,
+      maxPerPlatformConcurrency: isAndroid ? 3 : null,
+      platformJitter: isAndroid ? const Duration(milliseconds: 120) : Duration.zero,
+    ),
     followsReady: services.followsReady,
     postLiveAlert: ref.watch(liveAlertPosterProvider),
     liveAlertBackground: ref.watch(liveAlertBackgroundProvider),
@@ -548,6 +553,7 @@ final class FavoriteController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    refresher.cancelPendingDelays();
     _autoRefresh?.cancel();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());

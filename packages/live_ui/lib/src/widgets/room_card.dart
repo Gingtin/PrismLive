@@ -51,6 +51,7 @@ final class RoomCardData {
     this.avatarUrl,
     this.coverUrl,
     this.keyframeUrl,
+    this.useRealtimeCover = true,
     this.identityKey,
     this.isLive = false,
     this.isReplay = false,
@@ -86,6 +87,9 @@ final class RoomCardData {
 
   /// Real-time live keyframe URL (if supported by the platform).
   final String? keyframeUrl;
+
+  /// Whether cards should prefer real-time keyframe URLs and local snapshots.
+  final bool useRealtimeCover;
 
   /// Room identity key (e.g. `bilibili:123456`) used for local realtime snapshot cache.
   final String? identityKey;
@@ -127,6 +131,7 @@ final class RoomCardData {
       other.avatarUrl == avatarUrl &&
       other.coverUrl == coverUrl &&
       other.keyframeUrl == keyframeUrl &&
+      other.useRealtimeCover == useRealtimeCover &&
       other.identityKey == identityKey &&
       other.isLive == isLive &&
       other.isReplay == isReplay &&
@@ -145,6 +150,7 @@ final class RoomCardData {
     avatarUrl,
     coverUrl,
     keyframeUrl,
+    useRealtimeCover,
     identityKey,
     isLive,
     isReplay,

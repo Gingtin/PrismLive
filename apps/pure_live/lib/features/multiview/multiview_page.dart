@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:live_core/live_core.dart';
+import 'package:live_media/live_media.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
@@ -14,6 +15,7 @@ import 'package:pure_live/app/desktop/desktop_window.dart';
 import 'package:pure_live/app/desktop/display_geometry.dart';
 import 'package:pure_live/app/desktop/projection_channel.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/features/multiview/logic/multiview_audio_focus.dart';
 import 'package:pure_live/features/multiview/logic/multiview_controller.dart';
 import 'package:pure_live/features/multiview/logic/multiview_geometry.dart';
 import 'package:pure_live/features/multiview/widgets/cell_controls.dart';
@@ -29,6 +31,7 @@ import 'package:pure_live/platform/system_ui.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/audio/audio_focus.dart';
 import 'package:pure_live/shared/danmaku/danmaku_overlay.dart';
 import 'package:pure_live/shared/danmaku/danmaku_settings.dart';
 import 'package:pure_live/shared/danmaku/danmaku_settings_content.dart';
@@ -123,6 +126,10 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
   Set<int> _railOffscreen = const {};
   bool _appHidden = false;
   late final AppLifecycleListener _lifecycle;
+  MultiviewAudioFocus? _audioFocus;
+  Timer? _hiddenPauseTimer;
+  Set<int> _backgroundPausedIds = const {};
+  static const Duration _hiddenPauseDelay = Duration(seconds: 1);
   ProjectionChannel? _projection;
   String? _projectionDisplay;
   bool _projectionChoosing = false;
@@ -141,7 +148,14 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
     _controller = MultiviewController(
       siteOf: sites.maybeOf,
       newSession: () => sessions(config: config),
-      sessionBuilder: ({decoders}) => services.newPlaybackSession(config: config, decoders: decoders),
+      sessionBuilder: sessions == services.newPlaybackSession
+          ? ({decoders}) => services.newPlaybackSession(
+              config: decoders?.preferred == DecoderMode.software
+                  ? _engineConfig(store.settings, hardwareDecoding: false)
+                  : config,
+              decoders: decoders,
+            )
+          : null,
       danmakuFor: danmaku.connectionFor,
       danmakuSupports: danmaku.supports,
       store: store,
@@ -150,6 +164,15 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
       toast: (message) => AppNavigator.toast(message),
       emotes: ref.read(emoteLibraryProvider),
     )..addListener(_onControllerChanged);
+    if (SystemAudioFocus.available) {
+      _audioFocus = MultiviewAudioFocus(
+        controller: _controller,
+        port: SystemAudioFocus.instance,
+        mixWithOthers: store.settings.get(Settings.allowAudioMixing),
+        mixingChanges: store.settings.watch(Settings.allowAudioMixing).skip(1),
+        mayPlayNow: () => !_appHidden || store.settings.get(Settings.enableBackgroundPlay),
+      )..start();
+    }
     _remote = services.remoteControl;
     _remoteTarget = playbackRemoteTarget(
       available: () => mounted && (ModalRoute.isCurrentOf(context) ?? true),
@@ -182,9 +205,9 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
 
   /// The player settings (M9) as the engine's configuration (as the live
   /// room).
-  static MpvEngineConfig _engineConfig(SettingsStore settings) => MpvEngineConfig(
+  static MpvEngineConfig _engineConfig(SettingsStore settings, {bool? hardwareDecoding}) => MpvEngineConfig(
     platform: mpvPlatformOf(defaultTargetPlatform) ?? MpvPlatform.linux,
-    hardwareDecoding: settings.get(Settings.enableCodec),
+    hardwareDecoding: hardwareDecoding ?? settings.get(Settings.enableCodec),
     customOutput: settings.get(Settings.customPlayerOutput),
     videoOutputDriver: settings.get(Settings.videoOutputDriver),
     hardwareDecoder: settings.get(Settings.videoHardwareDecoder),
@@ -205,6 +228,9 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
 
   @override
   void dispose() {
+    _hiddenPauseTimer?.cancel();
+    _hiddenPauseTimer = null;
+    unawaited(_audioFocus?.dispose());
     if (_remoteTarget case final target?) _remote?.unregister(target);
     unawaited(_projection?.close());
     _lifecycle.dispose();
@@ -510,6 +536,33 @@ class _MultiviewPageState extends ConsumerState<MultiviewPage> {
     if (hidden == _appHidden) return;
     _appHidden = hidden;
     _setOffscreen(_railOffscreen);
+    if (!_mobile) return;
+    if (hidden) {
+      _hiddenPauseTimer?.cancel();
+      final store = ref.read(storeProvider);
+      if (!store.settings.get(Settings.enableBackgroundPlay)) {
+        _hiddenPauseTimer = Timer(_hiddenPauseDelay, () {
+          _hiddenPauseTimer = null;
+          if (!mounted || !_appHidden) return;
+          if (ref.read(storeProvider).settings.get(Settings.enableBackgroundPlay)) return;
+          unawaited(
+            _controller.pauseAll().then((paused) {
+              if (mounted && _appHidden) {
+                _backgroundPausedIds = {..._backgroundPausedIds, ...paused};
+              }
+            }),
+          );
+        });
+      }
+    } else {
+      _hiddenPauseTimer?.cancel();
+      _hiddenPauseTimer = null;
+      if (_backgroundPausedIds.isNotEmpty) {
+        final ids = _backgroundPausedIds;
+        _backgroundPausedIds = const {};
+        unawaited(_controller.resumeCells(ids));
+      }
+    }
   }
 
   // ---- display modes and leaving ----

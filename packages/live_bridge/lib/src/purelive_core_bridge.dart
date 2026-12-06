@@ -48,8 +48,13 @@ final class PureLiveCoreBridge {
 
   /// Creates a real-time danmaku deduplication filter
   DanmakuFilter createDanmakuFilter({int capacity = 256, int threshold = 3}) {
-    final handle = _bindings.danmakuFilterCreate(capacity, threshold);
-    return DanmakuFilter._native(_bindings, handle);
+    final cap = capacity < 1 ? 1 : capacity;
+    final thr = threshold < 0 ? 0 : threshold;
+    final handle = _bindings.danmakuFilterCreate(cap, thr);
+    if (handle == nullptr) {
+      return DanmakuFilter._fallbackOnly(cap, thr);
+    }
+    return DanmakuFilter._native(_bindings, handle, cap, thr);
   }
 }
 
@@ -68,23 +73,36 @@ int hammingDistance(int h1, int h2) {
   if (bridge != null) {
     return bridge._bindings.hammingDistance(h1, h2);
   }
-  return (h1 ^ h2).toRadixString(2).replaceAll('0', '').length;
+  var x = h1 ^ h2;
+  var count = 0;
+  while (x != 0) {
+    count += x & 1;
+    x = x >>> 1;
+  }
+  return count;
 }
 
 /// Real-time danmaku deduplication filter
 final class DanmakuFilter {
-  DanmakuFilter._native(this._bindings, this._handle)
-      : _capacity = 256,
-        _threshold = 3;
+  DanmakuFilter._native(
+    this._bindings,
+    Pointer<Void> handle,
+    this._capacity,
+    this._threshold,
+  ) : _handle = handle {
+    _finalizer.attach(this, (_bindings!, handle), detach: this);
+  }
 
   /// Creates a real-time danmaku deduplication filter, automatically using
   /// the native Rust implementation if available, or falling back to pure Dart.
   factory DanmakuFilter({int capacity = 256, int threshold = 3}) {
+    final cap = capacity < 1 ? 1 : capacity;
+    final thr = threshold < 0 ? 0 : threshold;
     final bridge = PureLiveCoreBridge.instance;
     if (bridge != null) {
-      return bridge.createDanmakuFilter(capacity: capacity, threshold: threshold);
+      return bridge.createDanmakuFilter(capacity: cap, threshold: thr);
     }
-    return DanmakuFilter._fallbackOnly(capacity, threshold);
+    return DanmakuFilter._fallbackOnly(cap, thr);
   }
 
   /// Creates a fallback pure Dart filter
@@ -92,8 +110,16 @@ final class DanmakuFilter {
       DanmakuFilter(capacity: capacity, threshold: threshold);
 
   DanmakuFilter._fallbackOnly(this._capacity, this._threshold)
-      : _bindings = null,
-        _handle = null;
+    : _bindings = null,
+      _handle = null;
+
+  static final Finalizer<(PureLiveCoreBindings, Pointer<Void>)> _finalizer =
+      Finalizer((resource) {
+        final (bindings, handle) = resource;
+        if (handle != nullptr) {
+          bindings.danmakuFilterFree(handle);
+        }
+      });
 
   final PureLiveCoreBindings? _bindings;
   Pointer<Void>? _handle;
@@ -106,9 +132,16 @@ final class DanmakuFilter {
     _fallbackWindow.clear();
     final handle = _handle;
     final bindings = _bindings;
-    if (handle != null && bindings != null) {
+    if (handle != null && handle != nullptr && bindings != null) {
+      _finalizer.detach(this);
       bindings.danmakuFilterFree(handle);
-      _handle = bindings.danmakuFilterCreate(_capacity, _threshold);
+      final next = bindings.danmakuFilterCreate(_capacity, _threshold);
+      if (next == nullptr) {
+        _handle = null;
+      } else {
+        _handle = next;
+        _finalizer.attach(this, (bindings, next), detach: this);
+      }
     }
   }
 
@@ -116,7 +149,7 @@ final class DanmakuFilter {
   bool isDuplicate(String text) {
     final handle = _handle;
     final bindings = _bindings;
-    if (handle != null && bindings != null) {
+    if (handle != null && handle != nullptr && bindings != null) {
       return bindings.danmakuFilterIsDuplicate(handle, text);
     }
     final hash = _dartSimHash64(text);
@@ -136,7 +169,8 @@ final class DanmakuFilter {
   void dispose() {
     final handle = _handle;
     final bindings = _bindings;
-    if (handle != null && bindings != null) {
+    if (handle != null && handle != nullptr && bindings != null) {
+      _finalizer.detach(this);
       bindings.danmakuFilterFree(handle);
       _handle = null;
     }

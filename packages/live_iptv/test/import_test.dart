@@ -602,6 +602,39 @@ http://stream.example.com/hunan.m3u8
     expect(channels.map((c) => c.entry.name).toSet(), {'Ch1', 'Ch2'});
     expect(channels.map((c) => c.entry.groupTitle).toSet(), {'源1', '源2'});
   });
+
+  test('P0-6: aggregated IPTV lines preserve per-line custom headers during speed test and URL resolution', () async {
+    StreamProbe.clearCache();
+    const m3u = '''
+#EXTM3U
+#EXTINF:-1,CCTV-1 (线路1)
+https://line1.example/live.m3u8|user-agent=BoxOne&referer=https://r1.example/
+#EXTINF:-1,CCTV-1 (线路2)
+https://line2.example/live.m3u8|referer=https://r2.example/
+''';
+    http.bodies['https://line1.example/live.m3u8'] = utf8.encode('#EXTM3U\n#EXTINF:5,\n1.ts\n');
+    http.bodies['https://line2.example/live.m3u8'] = utf8.encode('#EXTM3U\n#EXTINF:5,\n2.ts\n');
+    await importer.importPlaylistText(m3u, 'multi.m3u');
+    final playlist = (await library.playlists()).single;
+    final channels = await library.channels(playlist.id);
+    expect(channels, hasLength(2));
+
+    final iptv = site();
+    final room = await iptv.getRoomDetail(roomId: channels.first.id);
+    final qualities = await iptv.getPlayQualities(detail: room);
+    final probed = {for (final r in http.requests) r.url.toString(): r.headers};
+    expect(probed['https://line1.example/live.m3u8']?['user-agent'], 'BoxOne');
+    expect(probed['https://line1.example/live.m3u8']?['referer'], 'https://r1.example/');
+    expect(probed['https://line2.example/live.m3u8']?['referer'], 'https://r2.example/');
+
+    final resolution = await iptv.resolvePlayUrlsRaw(detail: room, quality: qualities.first);
+    final resolvedByUrl = {for (final line in resolution.lines) line.url: line.headers};
+    expect(resolvedByUrl['https://line1.example/live.m3u8']?['user-agent'], 'BoxOne');
+    expect(resolvedByUrl['https://line1.example/live.m3u8']?.containsKey('User-Agent'), isFalse);
+    expect(resolvedByUrl['https://line1.example/live.m3u8']?['referer'], 'https://r1.example/');
+    expect(resolvedByUrl['https://line2.example/live.m3u8']?['User-Agent'], isNotEmpty);
+    expect(resolvedByUrl['https://line2.example/live.m3u8']?['referer'], 'https://r2.example/');
+  });
 }
 
 String p(String path) => File(path).absolute.path;

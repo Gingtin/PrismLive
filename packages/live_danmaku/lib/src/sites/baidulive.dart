@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:io' show gzip;
 
 import 'package:live_core/live_core.dart';
+import 'package:live_danmaku/src/codec/bounded_gzip.dart';
 import 'package:live_danmaku/src/connection.dart';
 import 'package:live_danmaku/src/connection_base.dart';
 import 'package:live_net/live_net.dart';
@@ -161,7 +161,7 @@ abstract final class BaiduLiveDanmakuProtocol {
   static List<int> inflate(List<int> bytes) {
     var body = bytes;
     for (var depth = 0; depth < 2 && body.length >= 2 && body[0] == 0x1f && body[1] == 0x8b; depth++) {
-      body = gzip.decode(body);
+      body = boundedGzipDecode(body);
     }
     return body;
   }

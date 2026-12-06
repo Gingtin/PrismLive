@@ -32,17 +32,16 @@ final class DanmakuSimilarityFilter {
   }) : _similarityThreshold = similarityThreshold.clamp(0, 100),
        _maxCacheSize = maxCacheSize.clamp(1, 1000),
        maxComparisons = maxComparisons.clamp(1, 256),
+       _simHashMaxDistance = simHashMaxDistance.clamp(0, 16),
        _simHashFilter = useSimHash
-           ? DanmakuSimHashFilter(
-               maxCapacity: maxCacheSize.clamp(1, 1000),
-               maxDistance: simHashMaxDistance,
-             )
+           ? DanmakuSimHashFilter(maxCapacity: maxCacheSize.clamp(1, 1000), maxDistance: simHashMaxDistance)
            : null,
        _clock = clock ?? DateTime.now;
 
   /// Whether to use the ultra-fast Rust SimHash engine.
   final bool useSimHash;
-  final DanmakuSimHashFilter? _simHashFilter;
+  DanmakuSimHashFilter? _simHashFilter;
+  int _simHashMaxDistance;
 
   int _similarityThreshold;
   Duration _cacheDuration;
@@ -73,11 +72,27 @@ final class DanmakuSimilarityFilter {
   /// Changes the settings; omitted ones stay. A smaller [maxCacheSize] drops
   /// the oldest entries at once.
   void updateConfig({int? similarityThreshold, Duration? cacheDuration, int? maxCacheSize}) {
-    if (similarityThreshold != null) _similarityThreshold = similarityThreshold.clamp(0, 100);
+    var simHashChanged = false;
+    if (similarityThreshold != null) {
+      _similarityThreshold = similarityThreshold.clamp(0, 100);
+      final nextDistance = ((100 - _similarityThreshold) / 5).round().clamp(0, 8);
+      if (nextDistance != _simHashMaxDistance) {
+        _simHashMaxDistance = nextDistance;
+        simHashChanged = true;
+      }
+    }
     if (cacheDuration != null) _cacheDuration = cacheDuration;
     if (maxCacheSize != null) {
-      _maxCacheSize = maxCacheSize.clamp(1, 1000);
+      final clamped = maxCacheSize.clamp(1, 1000);
+      if (clamped != _maxCacheSize) {
+        _maxCacheSize = clamped;
+        simHashChanged = true;
+      }
       _trim();
+    }
+    if (useSimHash && (_simHashFilter == null || simHashChanged)) {
+      _simHashFilter?.dispose();
+      _simHashFilter = DanmakuSimHashFilter(maxCapacity: _maxCacheSize, maxDistance: _simHashMaxDistance);
     }
   }
 
@@ -124,6 +139,7 @@ final class DanmakuSimilarityFilter {
   void dispose() {
     _cache.clear();
     _simHashFilter?.dispose();
+    _simHashFilter = null;
   }
 
   void _refresh(String key, _Cached cached, DateTime now) {

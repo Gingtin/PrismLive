@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:live_iptv/src/model.dart';
 import 'package:live_net/live_net.dart';
@@ -24,12 +25,7 @@ enum StreamHealth {
 /// The result of a stream health probe.
 class StreamProbeResult {
   /// Creates a probe result.
-  const new({
-    required this.health,
-    this.statusCode,
-    this.message,
-    this.latency,
-  });
+  const new({required this.health, this.statusCode, this.message, this.latency});
 
   /// The evaluated health of the stream.
   final StreamHealth health;
@@ -99,6 +95,9 @@ abstract final class StreamProbe {
   /// Upper bound for a probe request.
   static const Duration defaultProbeTimeout = Duration(seconds: 4);
 
+  static const String _defaultUserAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
   static final Map<String, ({StreamProbeResult result, DateTime timestamp})> _cache = {};
 
   /// Default cache time-to-live for stream probe results.
@@ -121,6 +120,105 @@ abstract final class StreamProbe {
   /// Clears the stream probe cache.
   static void clearCache() => _cache.clear();
 
+  static bool _hasHeader(Map<String, String>? headers, String target) {
+    if (headers == null || headers.isEmpty) return false;
+    final lower = target.toLowerCase();
+    return headers.keys.any((key) => key.toLowerCase() == lower);
+  }
+
+  static Map<String, String> _mergeHeaders(Map<String, String>? custom, {required bool includeRange}) => {
+    ...?custom,
+    if (!_hasHeader(custom, 'user-agent')) 'user-agent': _defaultUserAgent,
+    if (!_hasHeader(custom, 'accept')) 'accept': '*/*',
+    if (includeRange && !_hasHeader(custom, 'range')) 'range': 'bytes=0-4096',
+  };
+
+  static Future<({int status, Map<String, List<String>> headers, List<int> bytes})> _fetchPrefix(
+    LiveHttp http,
+    LiveRequest request,
+    Stopwatch stopwatch,
+    Duration timeout,
+  ) async {
+    try {
+      final streamed = await http.open(request);
+      if (streamed.status < 200 || streamed.status >= 300) {
+        await streamed.discard();
+        return (status: streamed.status, headers: streamed.headers, bytes: const <int>[]);
+      }
+      final isHlsCandidate =
+          (streamed.header('content-type')?.toLowerCase().contains('mpegurl') ?? false) ||
+          request.url.path.toLowerCase().endsWith('.m3u8');
+      final bytes = await _readStreamPrefix(
+        streamed.body,
+        maxBytes: 4096,
+        stopOnNonTextChunk: !isHlsCandidate,
+        timeout: timeout - stopwatch.elapsed,
+        site: request.site,
+      );
+      return (status: streamed.status, headers: streamed.headers, bytes: bytes);
+    } on Object catch (error) {
+      // Mocks that only implement LiveHttp.send leave open() unimplemented.
+      if (error is! UnimplementedError) rethrow;
+      final response = await http.send(request);
+      return (status: response.status, headers: response.headers, bytes: response.bytes.take(4096).toList());
+    }
+  }
+
+  static Future<List<int>> _readStreamPrefix(
+    Stream<List<int>> body, {
+    required int maxBytes,
+    required bool stopOnNonTextChunk,
+    required Duration timeout,
+    required String site,
+  }) async {
+    if (timeout <= Duration.zero) {
+      await body.listen(null).cancel();
+      throw TimeoutException('Stream probe timed out before reading body');
+    }
+    final builder = BytesBuilder(copy: false);
+    final done = Completer<List<int>>();
+    late final StreamSubscription<List<int>> sub;
+    final timer = Timer(timeout, () {
+      if (!done.isCompleted) {
+        done.completeError(TransportFailure(site, TransportReason.timeout, 'Stream body timed out'));
+      }
+    });
+    var inspectedFirstChunk = false;
+    sub = body.listen(
+      (chunk) {
+        if (done.isCompleted || chunk.isEmpty) return;
+        final remaining = maxBytes - builder.length;
+        if (remaining > 0) {
+          builder.add(chunk.length <= remaining ? chunk : chunk.sublist(0, remaining));
+        }
+        if (stopOnNonTextChunk && !inspectedFirstChunk) {
+          inspectedFirstChunk = true;
+          final prefix = utf8.decode(builder.toBytes(), allowMalformed: true).trimLeft();
+          if (!prefix.startsWith('#')) {
+            done.complete(builder.takeBytes());
+            return;
+          }
+        }
+        if (builder.length >= maxBytes && !done.isCompleted) {
+          done.complete(builder.takeBytes());
+        }
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!done.isCompleted) done.completeError(error, stack);
+      },
+      onDone: () {
+        if (!done.isCompleted) done.complete(builder.takeBytes());
+      },
+      cancelOnError: true,
+    );
+    try {
+      return await done.future;
+    } finally {
+      timer.cancel();
+      await sub.cancel();
+    }
+  }
+
   /// Probes the stream at [url] using [http].
   static Future<StreamProbeResult> probe(
     LiveHttp http,
@@ -130,26 +228,51 @@ abstract final class StreamProbe {
     CancelToken? cancel,
   }) async {
     final stopwatch = Stopwatch()..start();
-    try {
-      final request = LiveRequest(
-        site: 'iptv',
-        url: url,
-        headers: {
-          ...?headers,
-          'range': 'bytes=0-4096',
-          'accept': '*/*',
-        },
-        timeout: timeout,
-        cancel: cancel,
+    if (url.scheme != 'http' && url.scheme != 'https') {
+      return const StreamProbeResult(
+        health: StreamHealth.live,
+        latency: Duration(milliseconds: 120),
+        message: 'Dynamic live stream',
       );
-      final response = await http.send(request);
+    }
+    try {
+      final callerSpecifiedRange = _hasHeader(headers, 'range');
+      var response = await _fetchPrefix(
+        http,
+        LiveRequest(
+          site: 'iptv',
+          url: url,
+          headers: _mergeHeaders(headers, includeRange: true),
+          timeout: timeout,
+          cancel: cancel,
+        ),
+        stopwatch,
+        timeout,
+      );
+      if (response.status == 416 && !callerSpecifiedRange) {
+        final remaining = timeout - stopwatch.elapsed;
+        if (remaining > const Duration(milliseconds: 50)) {
+          response = await _fetchPrefix(
+            http,
+            LiveRequest(
+              site: 'iptv',
+              url: url,
+              headers: _mergeHeaders(headers, includeRange: false),
+              timeout: remaining,
+              cancel: cancel,
+            ),
+            stopwatch,
+            timeout,
+          );
+        }
+      }
       stopwatch.stop();
       final status = response.status;
 
       if (status >= 200 && status < 300) {
         final bodyPrefix = utf8.decode(response.bytes.take(4096).toList(), allowMalformed: true);
         if (bodyPrefix.contains('#EXTM3U')) {
-          if (bodyPrefix.contains('#EXTINF:')) {
+          if (bodyPrefix.contains('#EXTINF:') || bodyPrefix.contains('#EXT-X-STREAM-INF:')) {
             return StreamProbeResult(
               health: StreamHealth.live,
               statusCode: status,
@@ -215,6 +338,9 @@ abstract final class StreamProbe {
       );
     } on Object catch (error) {
       stopwatch.stop();
+      if (cancel?.isCancelled == true || (error is TransportFailure && error.reason == TransportReason.cancelled)) {
+        return StreamProbeResult(health: StreamHealth.unknown, latency: stopwatch.elapsed, message: 'Cancelled');
+      }
       final msg = error.toString().toLowerCase();
       if (msg.contains('resolve') ||
           msg.contains('not known') ||
@@ -271,21 +397,17 @@ abstract final class StreamProbe {
         final uri = Uri.tryParse(urlStr);
 
         StreamProbeResult result;
-        if (uri == null || !{'http', 'https'}.contains(uri.scheme)) {
-          result = const StreamProbeResult(
-            health: StreamHealth.dead,
-            message: 'Invalid URL scheme',
-          );
+        if (uri == null || uri.scheme.isEmpty) {
+          result = const StreamProbeResult(health: StreamHealth.dead, message: 'Invalid URL scheme');
         } else {
           try {
-            result = await probe(http, uri, timeout: timeout, cancel: cancel);
+            result = await probe(http, uri, headers: channel.entry.httpHeaders, timeout: timeout, cancel: cancel);
           } on Object catch (e) {
-            result = StreamProbeResult(
-              health: StreamHealth.dead,
-              message: e.toString(),
-            );
+            if (cancel?.isCancelled == true) break;
+            result = StreamProbeResult(health: StreamHealth.dead, message: e.toString());
           }
         }
+        if (cancel?.isCancelled == true) break;
         cacheResult(urlStr, result);
 
         completed++;
@@ -300,22 +422,21 @@ abstract final class StreamProbe {
             offlineCount++;
         }
 
-        controller.add(StreamProbeProgress(
-          completed: completed,
-          total: channels.length,
-          liveCount: liveCount,
-          offlineCount: offlineCount,
-          deadCount: deadCount,
-          currentChannel: channel,
-          currentResult: result,
-        ));
+        controller.add(
+          StreamProbeProgress(
+            completed: completed,
+            total: channels.length,
+            liveCount: liveCount,
+            offlineCount: offlineCount,
+            deadCount: deadCount,
+            currentChannel: channel,
+            currentResult: result,
+          ),
+        );
       }
     }
 
-    final workers = List.generate(
-      concurrency.clamp(1, channels.length),
-      (_) => worker(),
-    );
+    final workers = List.generate(concurrency.clamp(1, channels.length), (_) => worker());
 
     unawaited(Future.wait(workers).whenComplete(controller.close));
 
@@ -334,10 +455,7 @@ abstract final class StreamProbe {
   /// 2. Temporarily offline (`offline`), maintaining original relative order.
   /// 3. Unknown, maintaining original relative order.
   /// 4. Permanently dead (`dead`) at the bottom.
-  static List<IptvChannel> sortChannelsByHealth(
-    List<IptvChannel> channels,
-    Map<String, StreamProbeResult> results,
-  ) {
+  static List<IptvChannel> sortChannelsByHealth(List<IptvChannel> channels, Map<String, StreamProbeResult> results) {
     return List<IptvChannel>.of(channels)..sort((a, b) {
       final resA = results[a.entry.streamUrl.trim()] ?? getCached(a.entry.streamUrl.trim());
       final resB = results[b.entry.streamUrl.trim()] ?? getCached(b.entry.streamUrl.trim());
@@ -356,38 +474,40 @@ abstract final class StreamProbe {
   }
 
   /// Filters out permanently dead channels.
-  static List<IptvChannel> filterDeadChannels(
-    List<IptvChannel> channels,
-    Map<String, StreamProbeResult> results,
-  ) => channels.where((c) {
-    final res = results[c.entry.streamUrl.trim()] ?? getCached(c.entry.streamUrl.trim());
-    return res?.health != StreamHealth.dead;
-  }).toList();
+  static List<IptvChannel> filterDeadChannels(List<IptvChannel> channels, Map<String, StreamProbeResult> results) =>
+      channels.where((c) {
+        final res = results[c.entry.streamUrl.trim()] ?? getCached(c.entry.streamUrl.trim());
+        return res?.health != StreamHealth.dead;
+      }).toList();
 
   /// Quickly probes a list of stream URLs concurrently and returns them sorted by responsiveness.
   static Future<List<String>> sortLinesBySpeed(
     LiveHttp http,
     List<String> urls, {
+    Map<String, String>? headers,
+    Map<String, Map<String, String>>? headersByUrl,
     Duration timeout = const Duration(milliseconds: 1600),
     CancelToken? cancel,
   }) async {
     if (urls.length <= 1) return urls;
 
     final results = <String, StreamProbeResult>{};
-    await Future.wait(urls.map((u) async {
-      final cached = getCached(u);
-      if (cached != null) {
-        results[u] = cached;
-        return;
-      }
-      final uri = Uri.tryParse(u);
-      if (uri == null) return;
-      try {
-        final r = await probe(http, uri, timeout: timeout, cancel: cancel);
-        results[u] = r;
-        cacheResult(u, r);
-      } on Object catch (_) {}
-    }));
+    await Future.wait(
+      urls.map((u) async {
+        final cached = getCached(u);
+        if (cached != null) {
+          results[u] = cached;
+          return;
+        }
+        final uri = Uri.tryParse(u);
+        if (uri == null) return;
+        try {
+          final r = await probe(http, uri, headers: headersByUrl?[u] ?? headers, timeout: timeout, cancel: cancel);
+          results[u] = r;
+          if (cancel?.isCancelled != true) cacheResult(u, r);
+        } on Object catch (_) {}
+      }),
+    );
 
     return List<String>.of(urls)..sort((a, b) {
       final resA = results[a];
@@ -395,9 +515,12 @@ abstract final class StreamProbe {
       final rankA = _healthRank(resA?.health);
       final rankB = _healthRank(resB?.health);
       if (rankA != rankB) return rankA.compareTo(rankB);
-      final latA = resA?.latency?.inMilliseconds ?? 99999;
-      final latB = resB?.latency?.inMilliseconds ?? 99999;
-      return latA.compareTo(latB);
+      if (resA?.health == StreamHealth.live && resB?.health == StreamHealth.live) {
+        final latA = resA?.latency?.inMilliseconds ?? 99999;
+        final latB = resB?.latency?.inMilliseconds ?? 99999;
+        if (latA != latB) return latA.compareTo(latB);
+      }
+      return urls.indexOf(a).compareTo(urls.indexOf(b));
     });
   }
 }

@@ -114,7 +114,8 @@ final class AudiencePolicy {
       anchorName: duration == null ? name : '$name · $duration',
       avatarUrl: normalizeImageUrl(room.avatar),
       coverUrl: normalizeImageUrl(preferRealtimeCover && hasKeyframe ? keyframe : room.cover),
-      keyframeUrl: hasKeyframe ? normalizeImageUrl(keyframe) : null,
+      keyframeUrl: preferRealtimeCover && hasKeyframe ? normalizeImageUrl(keyframe) : null,
+      useRealtimeCover: preferRealtimeCover,
       identityKey: room.identityKey,
       isLive: room.isLiveNow,
       isReplay: room.isRecord,
@@ -165,6 +166,7 @@ bool mixesPlatforms(Iterable<LiveRoom> rooms) {
 AudiencePolicy watchAudiencePolicy(WidgetRef ref) => AudiencePolicy(
   preferRealOnline: watchSetting(ref, Settings.preferRealOnlineCounts),
   realOnlinePlatforms: {for (final id in watchSetting(ref, Settings.realOnlinePlatforms)) id.trim().toLowerCase()},
+  preferRealtimeCover: watchSetting(ref, Settings.preferRealtimeCover),
 );
 
 /// Whether this device takes the phone forms (3.x `PlatformUtils.isMobile`).

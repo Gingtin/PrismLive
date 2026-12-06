@@ -594,7 +594,10 @@ final class ExactWebSocket implements SocketChannel {
     _handshakeTimer?.cancel();
     _closeTimer?.cancel();
     unawaited(_subscription?.cancel());
-    _socket?.destroy();
+    final socket = _socket;
+    if (socket != null) {
+      unawaited(socket.flush().catchError((Object _) {}).whenComplete(() => socket.close().catchError((Object _) {})));
+    }
     unawaited(_incoming.close());
     if (!_done.isCompleted) _done.complete();
   }

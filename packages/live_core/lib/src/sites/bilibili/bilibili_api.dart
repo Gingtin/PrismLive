@@ -231,6 +231,7 @@ abstract final class BilibiliApi {
     return LiveRoom(
       roomId: id,
       platform: _site,
+      userId: _uid(item['uid']),
       title: decodeHtmlEntities(jsonString(item['title']) ?? ''),
       nick: decodeHtmlEntities(jsonString(item['uname']) ?? ''),
       avatar: _image(item['face']),
@@ -281,6 +282,7 @@ abstract final class BilibiliApi {
     return LiveRoom(
       roomId: id,
       platform: _site,
+      userId: _uid(item['uid']),
       title: _highlighted(item['title']),
       nick: _highlighted(item['uname']),
       avatar: _image(item['uface'], '@400w.jpg'),
@@ -306,6 +308,7 @@ abstract final class BilibiliApi {
     return LiveRoom(
       roomId: id,
       platform: _site,
+      userId: _uid(item['uid']),
       nick: _highlighted(item['uname']),
       avatar: _image(item['uface'], '@400w.jpg'),
       area: _highlighted(item['cate_name']),
@@ -365,6 +368,7 @@ abstract final class BilibiliApi {
       room: LiveRoom(
         roomId: id,
         platform: _site,
+        userId: _uid(room['uid']),
         title: decodeHtmlEntities(jsonString(room['title']) ?? ''),
         nick: decodeHtmlEntities(jsonString(base?['uname']) ?? ''),
         avatar: _image(base?['face'], '@100w.jpg'),
@@ -1066,6 +1070,11 @@ extension on String {
 Map<String, dynamic>? _object(Object? value) => value is Map<String, dynamic> ? value : null;
 
 List<Object?> _list(Object? value) => value is List ? value.cast<Object?>() : const [];
+
+String? _uid(Object? raw) {
+  final value = jsonInt(raw);
+  return value != null && value > 0 ? '$value' : null;
+}
 
 String _snippet(String body) {
   final text = body.trim().replaceAll(RegExp(r'\s+'), ' ');
