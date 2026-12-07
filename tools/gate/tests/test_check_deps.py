@@ -30,6 +30,8 @@ class CheckDepsTest(unittest.TestCase):
         errors, members = deps.check(ROOT)
         self.assertEqual(errors, [])
         self.assertIn("tools/check_latest", members)
+        self.assertIn("packages/live_bridge", members)
+        self.assertIn("packages/live_plugin_runtime", members)
 
     def test_pure_dart_package_must_not_use_flutter(self):
         root = self.workspace(["packages/live_core"])
@@ -57,6 +59,28 @@ class CheckDepsTest(unittest.TestCase):
         errors, _ = deps.check(root)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("Flutter SDK", errors[0])
+
+    def test_bridge_and_plugin_runtime_are_pure_dart(self):
+        root = self.workspace(["packages/live_bridge", "packages/live_plugin_runtime"])
+        write(root / "packages/live_bridge/pubspec.yaml", """\
+            name: live_bridge
+            dependencies:
+              flutter:
+                sdk: flutter
+            """)
+        write(root / "packages/live_plugin_runtime/pubspec.yaml", """\
+            name: live_plugin_runtime
+            dependencies:
+              live_core: any
+            """)
+        write(
+            root / "packages/live_plugin_runtime/lib/bad.dart",
+            "import 'package:flutter/widgets.dart';\n",
+        )
+        errors, _ = deps.check(root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("Flutter SDK", errors[0])
+        self.assertIn("package:flutter", errors[1])
 
     def test_upward_dependency_is_rejected(self):
         root = self.workspace(["packages/live_core", "packages/live_net"])
