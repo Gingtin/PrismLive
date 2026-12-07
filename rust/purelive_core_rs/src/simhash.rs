@@ -1,7 +1,8 @@
 //! 2-gram SimHash fingerprinting and real-time spam/screen-flooding danmaku deduplication.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+
+use parking_lot::Mutex;
 
 /// 64-bit FNV-1a hash for string slices.
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -33,8 +34,7 @@ pub fn compute_simhash64(text: &str) -> u64 {
     if chars.len() == 1 {
         let mut buf = [0u8; 4];
         let bytes = chars[0].encode_utf8(&mut buf).as_bytes();
-        let h = fnv1a_64(bytes);
-        return h;
+        return fnv1a_64(bytes);
     }
 
     // 2-gram character extraction
@@ -44,19 +44,19 @@ pub fn compute_simhash64(text: &str) -> u64 {
         s.push(window[1]);
         let h = fnv1a_64(s.as_bytes());
 
-        for i in 0..64 {
+        for (i, slot) in v.iter_mut().enumerate() {
             let bit = (h >> i) & 1;
             if bit == 1 {
-                v[i] += 1;
+                *slot += 1;
             } else {
-                v[i] -= 1;
+                *slot -= 1;
             }
         }
     }
 
     let mut fingerprint = 0u64;
-    for i in 0..64 {
-        if v[i] > 0 {
+    for (i, &weight) in v.iter().enumerate() {
+        if weight > 0 {
             fingerprint |= 1u64 << i;
         }
     }
@@ -71,6 +71,8 @@ pub fn hamming_distance(h1: u64, h2: u64) -> u32 {
 }
 
 /// Real-time danmaku deduplication filter with a bounded sliding window.
+///
+/// Uses `parking_lot::Mutex` so lock acquisition is infallible and cannot poison.
 pub struct DanmakuDedupFilter {
     capacity: usize,
     threshold: u32,
@@ -80,10 +82,11 @@ pub struct DanmakuDedupFilter {
 impl DanmakuDedupFilter {
     /// Creates a new filter with [capacity] max history items and [threshold] max Hamming distance.
     pub fn new(capacity: usize, threshold: u32) -> Self {
+        let effective_capacity = if capacity == 0 { 256 } else { capacity };
         Self {
-            capacity: if capacity == 0 { 256 } else { capacity },
+            capacity: effective_capacity,
             threshold,
-            window: Mutex::new(VecDeque::with_capacity(capacity)),
+            window: Mutex::new(VecDeque::with_capacity(effective_capacity)),
         }
     }
 
@@ -93,7 +96,7 @@ impl DanmakuDedupFilter {
     /// If unique, adds [text]'s fingerprint to the sliding window and returns false.
     pub fn is_duplicate(&self, text: &str) -> bool {
         let hash = compute_simhash64(text);
-        let mut guard = self.window.lock().unwrap();
+        let mut guard = self.window.lock();
 
         for &existing in guard.iter() {
             if hamming_distance(hash, existing) <= self.threshold {
@@ -110,7 +113,7 @@ impl DanmakuDedupFilter {
 
     /// Clears the filter window.
     pub fn clear(&self) {
-        let mut guard = self.window.lock().unwrap();
+        let mut guard = self.window.lock();
         guard.clear();
     }
 }
@@ -140,5 +143,14 @@ mod tests {
         assert!(filter.is_duplicate("主播66666"));
         // Unrelated should pass
         assert!(!filter.is_duplicate("打法很稳"));
+    }
+
+    #[test]
+    fn test_zero_capacity_defaults_and_clear_resets_window() {
+        let filter = DanmakuDedupFilter::new(0, 3);
+        assert!(!filter.is_duplicate("主播666666"));
+        assert!(filter.is_duplicate("主播666666"));
+        filter.clear();
+        assert!(!filter.is_duplicate("主播666666"));
     }
 }
