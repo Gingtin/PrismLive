@@ -24,6 +24,18 @@ BackupService backupServiceFor(LiveStore store, {IptvLibrary? iptv}) {
   return BackupService(store, extraPrivateIdentities: () => privateIptvIdentities(library));
 }
 
+/// Local-First incremental sync manager sharing the app's private IPTV filter.
+final Provider<LocalFirstSyncManager> localFirstSyncManagerProvider = Provider<LocalFirstSyncManager>((ref) {
+  final store = ref.watch(storeProvider);
+  return localFirstSyncManagerFor(store);
+});
+
+/// Creates a [LocalFirstSyncManager] aware of the app's private IPTV identities.
+LocalFirstSyncManager localFirstSyncManagerFor(LiveStore store, {IptvLibrary? iptv}) {
+  final library = iptv ?? StoreIptvLibrary(store);
+  return LocalFirstSyncManager(store, extraPrivateIdentities: () => privateIptvIdentities(library));
+}
+
 /// What a backup holds or a restore applies.
 enum BackupScope {
   /// Everything (3.x "create backup" / "recover backup").
