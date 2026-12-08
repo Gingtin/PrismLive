@@ -434,11 +434,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       final url = preview.subscriptionUrls[i];
       final itemName = preview.subscriptionUrls.length == 1 ? name : '$name #${i + 1}';
       final result = await _guarded(
-        () => importer.importPlaylistFromUrl(
-          url,
-          name: itemName,
-          confirmReplace: _confirmFor(IptvImportKind.playlist),
-        ),
+        () => importer.importPlaylistFromUrl(url, name: itemName, confirmReplace: _confirmFor(IptvImportKind.playlist)),
       );
       if (!mounted) return;
       await _announce(IptvImportKind.playlist, result);
@@ -448,11 +444,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       final m3u = preview.toM3u();
       if (m3u.isNotEmpty) {
         final result = await _guarded(
-          () => importer.importPlaylistText(
-            m3u,
-            name,
-            confirmReplace: _confirmFor(IptvImportKind.playlist),
-          ),
+          () => importer.importPlaylistText(m3u, name, confirmReplace: _confirmFor(IptvImportKind.playlist)),
         );
         if (!mounted) return;
         await _announce(IptvImportKind.playlist, result);
@@ -464,11 +456,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
         final url = preview.epgUrls[i];
         final epgName = preview.epgUrls.length == 1 ? '$name EPG' : '$name EPG #${i + 1}';
         final result = await _guarded(
-          () => importer.importGuideFromUrl(
-            url,
-            name: epgName,
-            confirmReplace: _confirmFor(IptvImportKind.guide),
-          ),
+          () => importer.importGuideFromUrl(url, name: epgName, confirmReplace: _confirmFor(IptvImportKind.guide)),
         );
         if (!mounted) return;
         await _announce(IptvImportKind.guide, result);
@@ -901,10 +889,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
         ],
       ),
       const SizedBox(height: 12),
-      IptvUniversalIntakeCard(
-        busy: _importing || _defaultGuideLoading,
-        onImport: _importFromIntakePreview,
-      ),
+      IptvUniversalIntakeCard(busy: _importing || _defaultGuideLoading, onImport: _importFromIntakePreview),
       const SizedBox(height: 12),
       if (_defaultPlaylistLoading && !hotRemoved)
         IptvStateCard(

@@ -6,12 +6,7 @@ import 'package:meta/meta.dart';
 @immutable
 final class StreamTeeSession {
   /// Creates an active relay session handle.
-  const new({
-    required this.sessionId,
-    required this.loopbackUrl,
-    required this.site,
-    required this.isFlv,
-  });
+  const new({required this.sessionId, required this.loopbackUrl, required this.site, required this.isFlv});
 
   /// Unique session identifier used by the Rust relay and Stream Tee recorder.
   final String sessionId;
@@ -92,11 +87,7 @@ final class RustStreamTeeBackend implements StreamTeeBackend {
 
     final bridge = PureLiveCoreBridge.instance;
     if (bridge == null) return null;
-    _relay = bridge.createRelay(
-      defaultProxy: defaultProxy,
-      siteProxies: siteProxies,
-    );
-    return _relay;
+    return _relay = bridge.createRelay(defaultProxy: defaultProxy, siteProxies: siteProxies);
   }
 
   @override
@@ -213,12 +204,7 @@ final class StreamTeeCoordinator {
     );
     if (loopbackUrl == null || loopbackUrl.isEmpty) return null;
 
-    final session = StreamTeeSession(
-      sessionId: sessionId,
-      loopbackUrl: loopbackUrl,
-      site: site,
-      isFlv: isFlv,
-    );
+    final session = StreamTeeSession(sessionId: sessionId, loopbackUrl: loopbackUrl, site: site, isFlv: isFlv);
     _sessions[sessionId] = session;
     return session;
   }

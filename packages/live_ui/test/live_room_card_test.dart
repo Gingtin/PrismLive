@@ -154,23 +154,15 @@ void main() {
     testWidgets('proxy and private badges stay visible when platform badge is hidden and room is unfollowed', (
       tester,
     ) async {
-      const proxyPrivate = LiveRoomCardData(
-        platform: 'twitch',
+      const proxyPrivate = RoomCardData(
+        platformId: 'twitch',
         platformName: 'Twitch',
         title: 'Private Proxy Stream',
-        anchor: 'Host',
+        anchorName: 'Host',
         proxyMode: ProxyBadgeMode.proxyRequired,
         isPrivate: true,
       );
-      await tester.pumpWidget(
-        _host(
-          const LiveRoomCard(
-            data: proxyPrivate,
-            followed: false,
-            mixedPlatforms: false,
-          ),
-        ),
-      );
+      await tester.pumpWidget(_host(const LiveRoomCard(data: proxyPrivate)));
       expect(find.byType(ProxyBadge), findsOneWidget);
       expect(find.byType(PrivateBadge), findsOneWidget);
     });

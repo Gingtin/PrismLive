@@ -22,12 +22,7 @@ typedef IptvUniversalIntakeSubmit = Future<void> Function(
 /// streams are detected.
 class IptvUniversalIntakeCard extends StatefulWidget {
   /// Creates the universal intake card.
-  const new({
-    required this.onImport,
-    this.busy = false,
-    this.initialText = '',
-    super.key,
-  });
+  const new({required this.onImport, this.busy = false, this.initialText = '', super.key});
 
   /// Invoked when the user taps the primary import button.
   final IptvUniversalIntakeSubmit onImport;
@@ -147,7 +142,8 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final tokens = theme.extension<PureLiveTokens>() ??
+    final tokens =
+        theme.extension<PureLiveTokens>() ??
         (theme.brightness == Brightness.dark ? PureLiveTokens.darkCinema : PureLiveTokens.cleanLight);
     final hasInput = _input.text.trim().isNotEmpty;
     final actionable = !_preview.isEmpty;
@@ -170,9 +166,7 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
               children: [
                 Icon(AppIcons.pasteText, size: 20, color: scheme.primary),
                 const SizedBox(width: 8),
-                Expanded(
-                  child: Text('万能导源 · 粘贴即识别', style: context.textStyles.t15.emphasis),
-                ),
+                Expanded(child: Text('万能导源 · 粘贴即识别', style: context.textStyles.t15.emphasis)),
                 TextButton.icon(
                   key: const ValueKey('iptv-universal-intake-paste'),
                   onPressed: disabled ? null : () => unawaited(_pasteFromClipboard()),
@@ -236,11 +230,7 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
                 controller: _mirror,
                 enabled: !disabled,
                 style: context.textStyles.t13,
-                decoration: iptvFieldDecoration(
-                  context,
-                  label: 'GitHub 镜像加速前缀（可选）',
-                  hint: 'https://ghfast.top/',
-                ),
+                decoration: iptvFieldDecoration(context, label: 'GitHub 镜像加速前缀（可选）', hint: 'https://ghfast.top/'),
               ),
             ],
             if (actionable) ...[
@@ -250,11 +240,7 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
                 controller: _name,
                 enabled: !disabled,
                 style: context.textStyles.t13,
-                decoration: iptvFieldDecoration(
-                  context,
-                  label: '源名称（留空自动命名）',
-                  hint: _defaultNameFor(_preview),
-                ),
+                decoration: iptvFieldDecoration(context, label: '源名称（留空自动命名）', hint: _defaultNameFor(_preview)),
               ),
               if (_preview.epgUrls.isNotEmpty) ...[
                 const SizedBox(height: 8),
@@ -286,11 +272,7 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
 }
 
 class _PreviewSummaryBanner extends StatelessWidget {
-  const new({
-    required this.preview,
-    required this.kindLabel,
-    required this.wasBlobRewritten,
-  });
+  const new({required this.preview, required this.kindLabel, required this.wasBlobRewritten});
 
   final SourceIntakePreview preview;
   final String kindLabel;
@@ -300,7 +282,9 @@ class _PreviewSummaryBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final actionable = !preview.isEmpty;
-    final bg = actionable ? scheme.primaryContainer.withValues(alpha: 0.45) : scheme.errorContainer.withValues(alpha: 0.45);
+    final bg = actionable
+        ? scheme.primaryContainer.withValues(alpha: 0.45)
+        : scheme.errorContainer.withValues(alpha: 0.45);
     final fg = actionable ? scheme.onPrimaryContainer : scheme.onErrorContainer;
 
     final details = <String>[
@@ -316,10 +300,7 @@ class _PreviewSummaryBanner extends StatelessWidget {
     return Container(
       key: const ValueKey('iptv-universal-intake-badge'),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(10),
-      ),
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(10)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -328,7 +309,9 @@ class _PreviewSummaryBanner extends StatelessWidget {
             children: [
               Icon(actionable ? AppIcons.selected : AppIcons.info, size: 16, color: fg),
               const SizedBox(width: 6),
-              Expanded(child: Text(kindLabel, style: context.textStyles.t13.emphasis.copyWith(color: fg))),
+              Expanded(
+                child: Text(kindLabel, style: context.textStyles.t13.emphasis.copyWith(color: fg)),
+              ),
             ],
           ),
           if (details.isNotEmpty) ...[

@@ -419,7 +419,8 @@ final class _Parts {
       textScaler: MediaQuery.textScalerOf(context),
       fontSizes: LiveFontSizes.of(theme.textTheme),
     );
-    final tokens = theme.extension<PureLiveTokens>() ??
+    final tokens =
+        theme.extension<PureLiveTokens>() ??
         (theme.brightness == Brightness.dark ? PureLiveTokens.darkCinema : PureLiveTokens.cleanLight);
     final showProxy = data.proxyMode != null && data.proxyMode != ProxyBadgeMode.direct;
     final hasTopLeft = showPlatform || card.followed || showProxy || data.isPrivate;
@@ -479,29 +480,29 @@ final class _Parts {
                       ],
                     ),
                   ),
-              if (showReplay)
-                Positioned(
-                  right: card.showDelete ? 48 : 8,
-                  top: 8,
-                  child: CoverChip(
-                    key: const ValueKey('room-card-replay-badge'),
-                    icon: AppIcons.replay,
-                    text: words.replay,
-                    background: scheme.primary,
-                    foreground: scheme.onPrimary,
+                if (showReplay)
+                  Positioned(
+                    right: card.showDelete ? 48 : 8,
+                    top: 8,
+                    child: CoverChip(
+                      key: const ValueKey('room-card-replay-badge'),
+                      icon: AppIcons.replay,
+                      text: words.replay,
+                      background: scheme.primary,
+                      foreground: scheme.onPrimary,
+                    ),
                   ),
-                ),
-              if (restricted != null)
-                Positioned(
-                  left: 8,
-                  bottom: 8,
-                  child: CoverChip(
-                    key: const ValueKey('room-card-restriction'),
-                    icon: AppIcons.restrictedBadge,
-                    text: restricted,
+                if (restricted != null)
+                  Positioned(
+                    left: 8,
+                    bottom: 8,
+                    child: CoverChip(
+                      key: const ValueKey('room-card-restriction'),
+                      icon: AppIcons.restrictedBadge,
+                      text: restricted,
+                    ),
                   ),
-                ),
-              if (statusChip != null) Positioned(right: 8, bottom: 8, child: statusChip),
+                if (statusChip != null) Positioned(right: 8, bottom: 8, child: statusChip),
                 if (card.showDelete) Positioned(right: 0, top: 0, child: deleteButton(onCover: true)),
               ],
             ),

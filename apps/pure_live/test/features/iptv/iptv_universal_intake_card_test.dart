@@ -60,18 +60,12 @@ void main() {
         ),
       );
 
-      await tester.enterText(
-        find.byKey(const ValueKey('iptv-universal-intake-input')),
-        'CCTV-1,rtp://239.1.1.1:8000',
-      );
+      await tester.enterText(find.byKey(const ValueKey('iptv-universal-intake-input')), 'CCTV-1,rtp://239.1.1.1:8000');
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('iptv-universal-intake-udpxy')), findsOneWidget);
 
-      await tester.enterText(
-        find.byKey(const ValueKey('iptv-universal-intake-udpxy')),
-        'http://192.168.5.2:4022',
-      );
+      await tester.enterText(find.byKey(const ValueKey('iptv-universal-intake-udpxy')), 'http://192.168.5.2:4022');
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const ValueKey('iptv-universal-intake-submit')));
@@ -102,10 +96,7 @@ void main() {
 
       expect(find.byKey(const ValueKey('iptv-universal-intake-mirror')), findsOneWidget);
 
-      await tester.enterText(
-        find.byKey(const ValueKey('iptv-universal-intake-mirror')),
-        'https://ghfast.top/',
-      );
+      await tester.enterText(find.byKey(const ValueKey('iptv-universal-intake-mirror')), 'https://ghfast.top/');
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const ValueKey('iptv-universal-intake-submit')));

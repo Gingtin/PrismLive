@@ -28,22 +28,12 @@ void main() {
       final plaintext = utf8.encode('Hello PureLive 4.x Local-First Sync!');
       final aad = utf8.encode('metadata-header');
 
-      final encrypted = SyncCipher.encryptAesGcm(
-        plaintext,
-        key: key,
-        iv: iv,
-        additionalData: aad,
-      );
+      final encrypted = SyncCipher.encryptAesGcm(plaintext, key: key, iv: iv, additionalData: aad);
 
       // Ciphertext length must be plaintext length + 16 bytes auth tag
       expect(encrypted.length, plaintext.length + 16);
 
-      final decrypted = SyncCipher.decryptAesGcm(
-        encrypted,
-        key: key,
-        iv: iv,
-        additionalData: aad,
-      );
+      final decrypted = SyncCipher.decryptAesGcm(encrypted, key: key, iv: iv, additionalData: aad);
 
       expect(utf8.decode(decrypted), 'Hello PureLive 4.x Local-First Sync!');
     });
@@ -59,10 +49,7 @@ void main() {
       final tampered = Uint8List.fromList(encrypted);
       tampered[5] ^= 0x01;
 
-      expect(
-        () => SyncCipher.decryptAesGcm(tampered, key: key, iv: iv),
-        throwsA(isA<FormatException>()),
-      );
+      expect(() => SyncCipher.decryptAesGcm(tampered, key: key, iv: iv), throwsA(isA<FormatException>()));
     });
 
     test('AES-256-GCM detects auth tag tampering', () {
@@ -76,10 +63,7 @@ void main() {
       final tampered = Uint8List.fromList(encrypted);
       tampered[tampered.length - 1] ^= 0xFF;
 
-      expect(
-        () => SyncCipher.decryptAesGcm(tampered, key: key, iv: iv),
-        throwsA(isA<FormatException>()),
-      );
+      expect(() => SyncCipher.decryptAesGcm(tampered, key: key, iv: iv), throwsA(isA<FormatException>()));
     });
 
     test('AES-256-GCM detects additional data mismatch', () {
@@ -87,20 +71,10 @@ void main() {
       final iv = Uint8List(12)..fillRange(0, 12, 2);
       final plaintext = utf8.encode('Payload');
 
-      final encrypted = SyncCipher.encryptAesGcm(
-        plaintext,
-        key: key,
-        iv: iv,
-        additionalData: utf8.encode('headerA'),
-      );
+      final encrypted = SyncCipher.encryptAesGcm(plaintext, key: key, iv: iv, additionalData: utf8.encode('headerA'));
 
       expect(
-        () => SyncCipher.decryptAesGcm(
-          encrypted,
-          key: key,
-          iv: iv,
-          additionalData: utf8.encode('headerB'),
-        ),
+        () => SyncCipher.decryptAesGcm(encrypted, key: key, iv: iv, additionalData: utf8.encode('headerB')),
         throwsA(isA<FormatException>()),
       );
     });
@@ -143,18 +117,12 @@ void main() {
         kdfConfig: const SyncKdfConfig.pbkdf2(iterations: 10000),
       );
 
-      expect(
-        () => SyncCipher.unpackEncryptedPayload(packet, 'WrongPassphrase'),
-        throwsA(isA<FormatException>()),
-      );
+      expect(() => SyncCipher.unpackEncryptedPayload(packet, 'WrongPassphrase'), throwsA(isA<FormatException>()));
 
       // Tamper KDF iteration parameter in authenticated header
       final tamperedHeader = Uint8List.fromList(packet);
       tamperedHeader[11] ^= 0x01;
-      expect(
-        () => SyncCipher.unpackEncryptedPayload(tamperedHeader, passphrase),
-        throwsA(isA<FormatException>()),
-      );
+      expect(() => SyncCipher.unpackEncryptedPayload(tamperedHeader, passphrase), throwsA(isA<FormatException>()));
     });
 
     test('Backward compatibility: unpacks legacy PLSYNC1 packets', () {
@@ -185,10 +153,7 @@ void main() {
         return Uint8List.fromList(digest.sublist(0, keyLength));
       });
 
-      final packet = SyncCipher.packEncryptedPayload(
-        const {'kdf': 'argon2id'},
-        'ArgonPass!2026',
-      );
+      final packet = SyncCipher.packEncryptedPayload(const {'kdf': 'argon2id'}, 'ArgonPass!2026');
       expect(invoked, isTrue);
       expect(packet[7], SyncKdfAlgorithm.argon2id.id);
 
@@ -197,15 +162,15 @@ void main() {
 
       // Clearing deriver must fail cleanly when unpacking an Argon2id packet
       SyncCipher.registerArgon2idDeriver(null);
-      expect(
-        () => SyncCipher.unpackEncryptedPayload(packet, 'ArgonPass!2026'),
-        throwsA(isA<StateError>()),
-      );
+      expect(() => SyncCipher.unpackEncryptedPayload(packet, 'ArgonPass!2026'), throwsA(isA<StateError>()));
     });
 
     test('Async Isolate pack and unpack roundtrip', () async {
       const passphrase = 'AsyncIsolatePassphrase!2026';
-      final delta = <String, Object?>{'async': true, 'items': [1, 2, 3]};
+      final delta = <String, Object?>{
+        'async': true,
+        'items': [1, 2, 3],
+      };
 
       final packet = await SyncCipher.packEncryptedPayloadAsync(
         delta,

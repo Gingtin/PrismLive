@@ -232,13 +232,13 @@ class _PopularPageState extends ConsumerState<PopularPage> with TickerProviderSt
                                   label: platformName(id, fallback: sites.of(id).name),
                                   trailing: switch (SiteIds.descriptorOf(id).networkMode) {
                                     NetworkMode.proxyRequired => const ProxyBadge(
-                                        mode: ProxyBadgeMode.proxyRequired,
-                                        compact: true,
-                                      ),
+                                      mode: ProxyBadgeMode.proxyRequired,
+                                      compact: true,
+                                    ),
                                     NetworkMode.proxyRecommended => const ProxyBadge(
-                                        mode: ProxyBadgeMode.proxyRecommended,
-                                        compact: true,
-                                      ),
+                                      mode: ProxyBadgeMode.proxyRecommended,
+                                      compact: true,
+                                    ),
                                     NetworkMode.direct => null,
                                   },
                                 ),

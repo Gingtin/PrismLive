@@ -14,11 +14,7 @@ typedef StreamLineProber = Future<StreamProbeResult> Function(AggregatedStreamLi
 @immutable
 final class RankedStreamLine {
   /// Creates a ranked line entry.
-  const new({
-    required this.line,
-    required this.probe,
-    required this.score,
-  });
+  const new({required this.line, required this.probe, required this.score});
 
   /// The underlying stream line metadata.
   final AggregatedStreamLine line;
@@ -34,24 +30,19 @@ final class RankedStreamLine {
 @immutable
 final class RankedChannelResult {
   /// Creates a ranked channel result.
-  const new({
-    required this.channel,
-    required this.rankedLines,
-    required this.ipv6Available,
-  });
+  const new({required this.channel, required this.rankedLines, required this.ipv6Available});
 
   /// Channel with its [AggregatedChannel.lines] reordered by best playback priority.
   final AggregatedChannel channel;
 
-  /// Detailed probe outcomes aligned with [channel.lines].
+  /// Detailed probe outcomes aligned with [AggregatedChannel.lines].
   final List<RankedStreamLine> rankedLines;
 
   /// Whether global IPv6 connectivity was active during ranking.
   final bool ipv6Available;
 
   /// Fastest playable line, or null if none verified live.
-  RankedStreamLine? get bestPlayable =>
-      rankedLines.where((entry) => entry.probe.isPlayable).firstOrNull;
+  RankedStreamLine? get bestPlayable => rankedLines.where((entry) => entry.probe.isPlayable).firstOrNull;
 }
 
 /// Probes and ranks multi-line channel backups by health, first-frame latency,
@@ -62,9 +53,7 @@ abstract final class ChannelLineOptimizer {
   /// Uses local network interface inspection only (zero external traffic).
   static Future<bool> hasGlobalIpv6() async {
     try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv6,
-      );
+      final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv6);
       for (final iface in interfaces) {
         for (final addr in iface.addresses) {
           if (!addr.isLoopback && !addr.isLinkLocal) {
@@ -100,37 +89,22 @@ abstract final class ChannelLineOptimizer {
     bool probeDemotedIpv6 = false,
   }) async {
     if (channel.lines.isEmpty) {
-      return RankedChannelResult(
-        channel: channel,
-        rankedLines: const [],
-        ipv6Available: ipv6Available,
-      );
+      return RankedChannelResult(channel: channel, rankedLines: const [], ipv6Available: ipv6Available);
     }
 
-    final effectiveProber = prober ??
+    final effectiveProber =
+        prober ??
         (AggregatedStreamLine line) {
           if (http == null) {
             return Future.value(
-              const StreamProbeResult(
-                health: StreamHealth.unknown,
-                message: 'No HTTP client supplied for probing',
-              ),
+              const StreamProbeResult(health: StreamHealth.unknown, message: 'No HTTP client supplied for probing'),
             );
           }
           final uri = Uri.tryParse(line.url);
           if (uri == null) {
-            return Future.value(
-              const StreamProbeResult(
-                health: StreamHealth.dead,
-                message: 'Invalid stream URL',
-              ),
-            );
+            return Future.value(const StreamProbeResult(health: StreamHealth.dead, message: 'Invalid stream URL'));
           }
-          return StreamProbe.probe(
-            http,
-            uri,
-            headers: line.headers,
-          );
+          return StreamProbe.probe(http, uri, headers: line.headers);
         };
 
     final concurrency = maxConcurrency < 1 ? 1 : maxConcurrency;
@@ -162,9 +136,7 @@ abstract final class ChannelLineOptimizer {
       }
     }
 
-    final workers = [
-      for (var i = 0; i < concurrency && i < channel.lines.length; i++) worker(),
-    ];
+    final workers = [for (var i = 0; i < concurrency && i < channel.lines.length; i++) worker()];
     await Future.wait(workers);
 
     var ordered = ranked.nonNulls.toList()..sort((a, b) => a.score.compareTo(b.score));
@@ -224,11 +196,7 @@ abstract final class ChannelLineOptimizer {
   }
 
   /// Computes a deterministic priority score (lower is better).
-  static int computeScore(
-    AggregatedStreamLine line,
-    StreamProbeResult probe, {
-    required bool ipv6Available,
-  }) {
+  static int computeScore(AggregatedStreamLine line, StreamProbeResult probe, {required bool ipv6Available}) {
     final healthTier = switch (probe.health) {
       StreamHealth.live => 0,
       StreamHealth.unknown => 100000,
@@ -245,8 +213,8 @@ abstract final class ChannelLineOptimizer {
     final protocolBias = line.isMulticast
         ? 500
         : line.url.toLowerCase().startsWith('https://')
-            ? 0
-            : 10;
+        ? 0
+        : 10;
 
     return healthTier + ipv6Penalty + latencyMs + protocolBias;
   }

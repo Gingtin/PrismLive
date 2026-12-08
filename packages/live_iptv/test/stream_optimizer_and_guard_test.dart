@@ -5,81 +5,23 @@ import 'package:live_iptv/live_iptv.dart';
 import 'package:live_net/live_net.dart';
 import 'package:test/test.dart';
 
-final class _InMemoryIptvLibrary implements IptvLibrary {
-  final Map<String, IptvPlaylist> _playlists = {};
-  final Map<String, List<IptvChannel>> _channels = {};
-  final Map<String, List<EpgMapping>> _mappings = {};
-
-  @override
-  Future<List<IptvPlaylist>> playlists() async => _playlists.values.toList();
-
-  @override
-  Future<IptvPlaylist?> playlist(String id) async => _playlists[id];
-
-  @override
-  Future<List<IptvChannel>> channels(String playlistId) async =>
-      List.unmodifiable(_channels[playlistId] ?? const []);
-
-  @override
-  Future<List<EpgMapping>> mappings(String playlistId) async =>
-      List.unmodifiable(_mappings[playlistId] ?? const []);
-
-  @override
-  Future<void> savePlaylist(
-    IptvPlaylist playlist,
-    List<IptvChannel> channels, {
-    IptvPlaylist? expected,
-    List<EpgMapping>? mappings,
-  }) async {
-    _playlists[playlist.id] = playlist;
-    _channels[playlist.id] = List.of(channels);
-    if (mappings != null) _mappings[playlist.id] = List.of(mappings);
-  }
-
-  @override
-  Future<void> deletePlaylist(String id) async {
-    _playlists.remove(id);
-    _channels.remove(id);
-    _mappings.remove(id);
-  }
-
-  @override
-  Future<List<EpgSource>> guideSources() async => const [];
-
-  @override
-  Future<EpgSource?> guideSource(String id) async => null;
-
-  @override
-  Future<List<EpgChannel>> guideChannels(String sourceId) async => const [];
-
-  @override
-  Future<void> saveGuide(
-    EpgSource source,
-    List<EpgChannel> channels,
-    List<EpgProgramme> programmes, {
-    EpgSource? expected,
-    DateTime? retainAfter,
-  }) async {}
-
-  @override
-  Future<void> deleteGuide(String id) async {}
-
-  @override
-  Future<void> saveMappings(String playlistId, List<EpgMapping> mappings) async {
-    _mappings[playlistId] = List.of(mappings);
-  }
-}
-
 final class _UnusedHttp implements LiveHttp {
   @override
   Future<LiveResponse> send(LiveRequest request) => throw UnimplementedError();
+
+  @override
+  Future<LiveStreamedResponse> open(LiveRequest request) => throw UnimplementedError();
+
+  @override
+  void close() {}
 }
 
 String _makeM3u(int count, {String prefix = 'Channel'}) {
   final buf = StringBuffer('#EXTM3U\n');
   for (var i = 1; i <= count; i++) {
-    buf.writeln('#EXTINF:-1,$prefix $i');
-    buf.writeln('https://cdn.example.com/$prefix/$i.m3u8');
+    buf
+      ..writeln('#EXTINF:-1,$prefix $i')
+      ..writeln('https://cdn.example.com/$prefix/$i.m3u8');
   }
   return buf.toString();
 }
@@ -87,13 +29,13 @@ String _makeM3u(int count, {String prefix = 'Channel'}) {
 void main() {
   group('IptvImporter Subscription Poisoning Guard & Rollback', () {
     late Directory tempDir;
-    late _InMemoryIptvLibrary library;
+    late MemoryIptvLibrary library;
     late IptvImporter importer;
     var seq = 0;
 
     setUp(() async {
       tempDir = await Directory.systemTemp.createTemp('prismlive_iptv_guard_');
-      library = _InMemoryIptvLibrary();
+      library = MemoryIptvLibrary();
       importer = IptvImporter(
         library: library,
         http: _UnusedHttp(),
@@ -240,17 +182,17 @@ void main() {
     });
 
     test('sortPlaylistChannels ranks by first-frame latency and demotes IPv6 when unavailable', () {
-      const slowV4 = IptvChannel(
+      final slowV4 = IptvChannel(
         id: '1',
         playlistId: 'p1',
         entry: IptvEntry(name: 'CCTV-1 Slow', streamUrl: 'http://10.0.0.1/live.m3u8'),
       );
-      const fastV6 = IptvChannel(
+      final fastV6 = IptvChannel(
         id: '2',
         playlistId: 'p1',
         entry: IptvEntry(name: 'CCTV-1 IPv6', streamUrl: 'http://[2409:8087::1]/live.m3u8'),
       );
-      const fastV4 = IptvChannel(
+      final fastV4 = IptvChannel(
         id: '3',
         playlistId: 'p1',
         entry: IptvEntry(name: 'CCTV-1 Fast', streamUrl: 'http://10.0.0.2/live.m3u8'),

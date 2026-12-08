@@ -14,7 +14,7 @@ enum SyncKdfAlgorithm {
   /// Argon2id (RFC 9106) provided via a registered native/FFI deriver.
   argon2id(0x02);
 
-  const SyncKdfAlgorithm(this.id);
+  new(this.id);
 
   /// Single-byte wire identifier stored in the authenticated `PLSYNC2` header.
   final int id;
@@ -31,14 +31,13 @@ enum SyncKdfAlgorithm {
 /// Parameters controlling key derivation for `PLSYNC2` encrypted sync packets.
 final class SyncKdfConfig {
   /// Creates a PBKDF2-HMAC-SHA256 configuration.
-  const SyncKdfConfig.pbkdf2({
-    this.iterations = SyncCipher.defaultPbkdf2Iterations,
-  })  : algorithm = SyncKdfAlgorithm.pbkdf2Sha256,
-        memoryKiB = 0,
-        parallelism = 0;
+  const new pbkdf2({this.iterations = SyncCipher.defaultPbkdf2Iterations})
+    : algorithm = SyncKdfAlgorithm.pbkdf2Sha256,
+      memoryKiB = 0,
+      parallelism = 0;
 
   /// Creates an Argon2id configuration (requires [SyncCipher.registerArgon2idDeriver]).
-  const SyncKdfConfig.argon2id({
+  const new argon2id({
     this.memoryKiB = SyncCipher.defaultArgon2MemoryKiB,
     this.iterations = SyncCipher.defaultArgon2Iterations,
     this.parallelism = SyncCipher.defaultArgon2Parallelism,
@@ -113,6 +112,7 @@ abstract final class SyncCipher {
   static bool get hasArgon2idDeriver => _argon2idDeriver != null;
 
   /// Registers (or clears when `null`) a native/FFI Argon2id key deriver.
+  // ignore: use_setters_to_change_properties
   static void registerArgon2idDeriver(Argon2idKeyDeriver? deriver) {
     _argon2idDeriver = deriver;
   }
@@ -137,8 +137,7 @@ abstract final class SyncCipher {
 
     for (var blockIndex = 1; blockIndex <= blocksNeeded; blockIndex++) {
       // U1 = HMAC(pass, salt || INT_32_BE(blockIndex))
-      final saltWithBlock = Uint8List(salt.length + 4)
-        ..setRange(0, salt.length, salt);
+      final saltWithBlock = Uint8List(salt.length + 4)..setRange(0, salt.length, salt);
       ByteData.sublistView(saltWithBlock, salt.length).setUint32(0, blockIndex);
 
       var u = Uint8List.fromList(hmac.convert(saltWithBlock).bytes);
@@ -157,27 +156,15 @@ abstract final class SyncCipher {
   }
 
   /// Derives a 32-byte key according to [config].
-  static Uint8List deriveKeyWithConfig(
-    String passphrase,
-    Uint8List salt,
-    SyncKdfConfig config, {
-    int keyLength = 32,
-  }) {
+  static Uint8List deriveKeyWithConfig(String passphrase, Uint8List salt, SyncKdfConfig config, {int keyLength = 32}) {
     _validateKdfConfig(config);
     switch (config.algorithm) {
       case SyncKdfAlgorithm.pbkdf2Sha256:
-        return deriveKey(
-          passphrase,
-          salt,
-          iterations: config.iterations,
-          keyLength: keyLength,
-        );
+        return deriveKey(passphrase, salt, iterations: config.iterations, keyLength: keyLength);
       case SyncKdfAlgorithm.argon2id:
         final deriver = _argon2idDeriver;
         if (deriver == null) {
-          throw StateError(
-            'Argon2id key derivation requested, but no Argon2idKeyDeriver is registered.',
-          );
+          throw StateError('Argon2id key derivation requested, but no Argon2idKeyDeriver is registered.');
         }
         final key = deriver(
           passphrase: passphrase,
@@ -188,9 +175,7 @@ abstract final class SyncCipher {
           keyLength: keyLength,
         );
         if (key.length != keyLength) {
-          throw StateError(
-            'Argon2idKeyDeriver returned ${key.length} bytes; expected $keyLength.',
-          );
+          throw StateError('Argon2idKeyDeriver returned ${key.length} bytes; expected $keyLength.');
         }
         return key;
     }
@@ -282,9 +267,7 @@ abstract final class SyncCipher {
     }
 
     if (diff != 0) {
-      throw const FormatException(
-        'AES-GCM authentication failed: data tampered or invalid passphrase',
-      );
+      throw const FormatException('AES-GCM authentication failed: data tampered or invalid passphrase');
     }
 
     return _gctr(ciphertext, key: key, initialCounter: _inc32(j0));
@@ -294,13 +277,8 @@ abstract final class SyncCipher {
   ///
   /// Defaults to [SyncKdfConfig.argon2id] when an Argon2id deriver is registered,
   /// otherwise falls back to [SyncKdfConfig.pbkdf2] with [defaultPbkdf2Iterations].
-  static Uint8List packEncryptedPayload(
-    Map<String, Object?> delta,
-    String passphrase, {
-    SyncKdfConfig? kdfConfig,
-  }) {
-    final config = kdfConfig ??
-        (hasArgon2idDeriver ? const SyncKdfConfig.argon2id() : const SyncKdfConfig.pbkdf2());
+  static Uint8List packEncryptedPayload(Map<String, Object?> delta, String passphrase, {SyncKdfConfig? kdfConfig}) {
+    final config = kdfConfig ?? (hasArgon2idDeriver ? const SyncKdfConfig.argon2id() : const SyncKdfConfig.pbkdf2());
     _validateKdfConfig(config);
 
     final salt = _randomBytes(_saltLength);
@@ -323,8 +301,7 @@ abstract final class SyncCipher {
     String passphrase, {
     SyncKdfConfig? kdfConfig,
   }) async {
-    final config = kdfConfig ??
-        (hasArgon2idDeriver ? const SyncKdfConfig.argon2id() : const SyncKdfConfig.pbkdf2());
+    final config = kdfConfig ?? (hasArgon2idDeriver ? const SyncKdfConfig.argon2id() : const SyncKdfConfig.pbkdf2());
     _validateKdfConfig(config);
 
     if (config.algorithm == SyncKdfAlgorithm.argon2id) {
@@ -337,7 +314,7 @@ abstract final class SyncCipher {
     final prefix = _encodeV2Prefix(config: config, salt: salt, iv: iv);
     final iterations = config.iterations;
 
-    return Isolate.run(() {
+    return await Isolate.run(() {
       final key = deriveKey(passphrase, salt, iterations: iterations);
       final encrypted = encryptAesGcm(jsonBytes, key: key, iv: iv, additionalData: prefix);
       final builder = BytesBuilder()
@@ -377,10 +354,7 @@ abstract final class SyncCipher {
 
   /// Asynchronous variant of [unpackEncryptedPayload] that offloads PBKDF2
   /// key derivation to a background isolate.
-  static Future<Map<String, Object?>> unpackEncryptedPayloadAsync(
-    List<int> packetBytes,
-    String passphrase,
-  ) async {
+  static Future<Map<String, Object?>> unpackEncryptedPayloadAsync(List<int> packetBytes, String passphrase) async {
     final bytes = Uint8List.fromList(packetBytes);
     if (_matchesPrefix(bytes, magicHeaderV2)) {
       if (bytes.length < _v2PrefixLength + _tagLength) {
@@ -390,10 +364,10 @@ abstract final class SyncCipher {
       if (algorithm == SyncKdfAlgorithm.argon2id) {
         return _unpackV2(bytes, passphrase);
       }
-      return Isolate.run(() => _unpackV2(bytes, passphrase));
+      return await Isolate.run(() => _unpackV2(bytes, passphrase));
     }
     if (_matchesPrefix(bytes, magicHeader)) {
-      return Isolate.run(() => _unpackLegacyV1(bytes, passphrase));
+      return await Isolate.run(() => _unpackLegacyV1(bytes, passphrase));
     }
     throw const FormatException('Invalid sync packet header');
   }
@@ -411,11 +385,7 @@ abstract final class SyncCipher {
 
     final config = switch (algorithm) {
       SyncKdfAlgorithm.pbkdf2Sha256 => SyncKdfConfig.pbkdf2(iterations: p0),
-      SyncKdfAlgorithm.argon2id => SyncKdfConfig.argon2id(
-          memoryKiB: p0,
-          iterations: p1,
-          parallelism: p2,
-        ),
+      SyncKdfAlgorithm.argon2id => SyncKdfConfig.argon2id(memoryKiB: p0, iterations: p1, parallelism: p2),
     };
     _validateKdfConfig(config, asFormatError: true);
 
@@ -424,12 +394,7 @@ abstract final class SyncCipher {
     final encryptedWithTag = Uint8List.sublistView(bytes, _v2PrefixLength);
 
     final key = deriveKeyWithConfig(passphrase, salt, config);
-    final decryptedJsonBytes = decryptAesGcm(
-      encryptedWithTag,
-      key: key,
-      iv: iv,
-      additionalData: prefix,
-    );
+    final decryptedJsonBytes = decryptAesGcm(encryptedWithTag, key: key, iv: iv, additionalData: prefix);
     return _decodeJsonMap(decryptedJsonBytes);
   }
 
@@ -445,12 +410,7 @@ abstract final class SyncCipher {
     final encryptedWithTag = Uint8List.sublistView(bytes, offset);
 
     final key = deriveKey(passphrase, salt, iterations: legacyPbkdf2Iterations);
-    final decryptedJsonBytes = decryptAesGcm(
-      encryptedWithTag,
-      key: key,
-      iv: iv,
-      additionalData: magicHeader,
-    );
+    final decryptedJsonBytes = decryptAesGcm(encryptedWithTag, key: key, iv: iv, additionalData: magicHeader);
     return _decodeJsonMap(decryptedJsonBytes);
   }
 
@@ -463,11 +423,7 @@ abstract final class SyncCipher {
     return decoded;
   }
 
-  static Uint8List _encodeV2Prefix({
-    required SyncKdfConfig config,
-    required Uint8List salt,
-    required Uint8List iv,
-  }) {
+  static Uint8List _encodeV2Prefix({required SyncKdfConfig config, required Uint8List salt, required Uint8List iv}) {
     final prefix = Uint8List(_v2PrefixLength)
       ..setRange(0, 7, magicHeaderV2)
       ..[7] = config.algorithm.id;
@@ -544,11 +500,7 @@ abstract final class SyncCipher {
     return copy;
   }
 
-  static Uint8List _gctr(
-    Uint8List data, {
-    required List<int> key,
-    required Uint8List initialCounter,
-  }) {
+  static Uint8List _gctr(Uint8List data, {required List<int> key, required Uint8List initialCounter}) {
     if (data.isEmpty) return Uint8List(0);
     final out = Uint8List(data.length);
     final counter = Uint8List.fromList(initialCounter);
@@ -570,11 +522,7 @@ abstract final class SyncCipher {
     return out;
   }
 
-  static Uint8List _ghash(
-    Uint8List h, {
-    required Uint8List aad,
-    required Uint8List ciphertext,
-  }) {
+  static Uint8List _ghash(Uint8List h, {required Uint8List aad, required Uint8List ciphertext}) {
     var y = Uint8List(16);
 
     void processBlocks(Uint8List data) {

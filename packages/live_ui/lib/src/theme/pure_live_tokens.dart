@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 /// StyleSeed 2.0 Semantic Design Tokens (PureLive 4.x+ NextGen Spec §4.1).
@@ -31,7 +32,6 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
     surfaceElevated: Color(0xFF0E0E10),
     cardBorderSubtle: Color(0x24FFFFFF),
     coverScrimBottom: Color(0xB3000000),
-    accentColor: Color(0xFF38BDF8),
     hudScrim: Color(0xCC000000),
     hudBorderHighlight: Color(0x33FFFFFF),
   );
@@ -65,7 +65,7 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
   /// Bottom gradient scrim over poster covers for crisp corner badge contrast.
   final Color coverScrimBottom;
 
-  /// Primary theme accent color (synced with [ColorScheme.primary] in [LiveTheme]).
+  /// Primary theme accent color (synced with [ColorScheme.primary] in `LiveTheme`).
   final Color accentColor;
 
   /// Scrim overlay behind HUD controls.
@@ -82,14 +82,9 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
 
   /// Clamps [foreground] brightness over [background] to strictly satisfy
   /// WCAG contrast ratio requirements (AA >= 4.5:1, AAA >= 7.0:1).
-  static Color clampContrast(
-    Color foreground,
-    Color background, {
-    double minRatio = 4.5,
-  }) {
+  static Color clampContrast(Color foreground, Color background, {double minRatio = 4.5}) {
     double luminance(Color c) {
-      double channel(double v) =>
-          v <= 0.03928 ? v / 12.92 : math.pow((v + 0.055) / 1.055, 2.4).toDouble();
+      double channel(double v) => v <= 0.03928 ? v / 12.92 : math.pow((v + 0.055) / 1.055, 2.4).toDouble();
       return 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
     }
 
@@ -161,4 +156,35 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
       animationMedium: animationMedium,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PureLiveTokens &&
+          other.cardRadius == cardRadius &&
+          other.cardSpacing == cardSpacing &&
+          other.cinemaSurface == cinemaSurface &&
+          other.surfaceElevated == surfaceElevated &&
+          other.cardBorderSubtle == cardBorderSubtle &&
+          other.coverScrimBottom == coverScrimBottom &&
+          other.accentColor == accentColor &&
+          other.hudScrim == hudScrim &&
+          other.hudBorderHighlight == hudBorderHighlight &&
+          other.animationFast == animationFast &&
+          other.animationMedium == animationMedium;
+
+  @override
+  int get hashCode => Object.hash(
+    cardRadius,
+    cardSpacing,
+    cinemaSurface,
+    surfaceElevated,
+    cardBorderSubtle,
+    coverScrimBottom,
+    accentColor,
+    hudScrim,
+    hudBorderHighlight,
+    animationFast,
+    animationMedium,
+  );
 }

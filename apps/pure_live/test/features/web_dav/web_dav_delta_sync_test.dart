@@ -1,6 +1,3 @@
-// XML samples are written as adjacent strings without spaces between tags.
-// ignore_for_file: missing_whitespace_between_adjacent_strings
-
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -63,7 +60,10 @@ final class _MemoryDav implements LiveHttp {
             );
           }
         }
-        return answer(207, utf8.encode('<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">$responses</D:multistatus>'));
+        return answer(
+          207,
+          utf8.encode('<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">$responses</D:multistatus>'),
+        );
       case 'MKCOL':
         if (dirs.contains(key)) return answer(405);
         final slash = key.lastIndexOf('/');
@@ -85,28 +85,29 @@ final class _MemoryDav implements LiveHttp {
         return answer(405);
     }
   }
+
+  @override
+  Future<LiveStreamedResponse> open(LiveRequest request) => throw UnimplementedError();
+
+  @override
+  void close() {}
 }
 
 void main() {
   test('two-device encrypted PLSYNC2 WebDAV delta sync merges public rooms and isolates private rooms', () async {
     final dav = _MemoryDav();
-    final storeA = await openTestStore();
-    final storeB = await openTestStore();
+    final storeA = await LiveStore.memory(cipher: FakeCipher());
+    final storeB = await LiveStore.memory(cipher: FakeCipher());
     addTearDown(() async {
       await storeA.close();
       await storeB.close();
     });
 
-    await storeA.webdav.save(_server);
-    await storeB.webdav.save(_server);
+    await storeA.webdav.replaceAll([_server], current: _server);
+    await storeB.webdav.replaceAll([_server], current: _server);
 
-    const publicRoom = LiveRoom(
-      roomId: '10086',
-      platform: 'bilibili',
-      title: 'Public Stream',
-      nick: 'HostA',
-    );
-    const privateRoom = LiveRoom(
+    final publicRoom = LiveRoom(roomId: '10086', platform: 'bilibili', title: 'Public Stream', nick: 'HostA');
+    final privateRoom = LiveRoom(
       roomId: '99999',
       platform: 'bilibili',
       title: 'Secret Room',
@@ -136,10 +137,7 @@ void main() {
     expect(dav.files.length, 1);
 
     // Wrong passphrase on Device B fails without advancing pull watermark
-    await expectLater(
-      () => syncB.pullDeltas(passphrase: 'WrongPassphrase'),
-      throwsA(isA<FormatException>()),
-    );
+    await expectLater(() => syncB.pullDeltas(passphrase: 'WrongPassphrase'), throwsA(isA<FormatException>()));
 
     // Correct passphrase on Device B pulls & merges only public room
     final pullB = await syncB.pullDeltas(passphrase: 'StrongSyncPass!2026');

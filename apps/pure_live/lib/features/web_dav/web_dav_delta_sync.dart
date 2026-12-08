@@ -99,11 +99,7 @@ final class WebDavDeltaSyncService {
     }
 
     final watermarkHlc = delta['watermarkHlc'] as int? ?? hybridLogicalClock(sinceHlc);
-    final packet = await SyncCipher.packEncryptedPayloadAsync(
-      delta,
-      passphrase,
-      kdfConfig: kdfConfig,
-    );
+    final packet = await SyncCipher.packEncryptedPayloadAsync(delta, passphrase, kdfConfig: kdfConfig);
 
     final fileName = 'delta_${watermarkHlc}_$localDeviceId.plsync';
     final client = WebDavClient(_http, config);
@@ -111,19 +107,13 @@ final class WebDavDeltaSyncService {
     await client.write([...folder, fileName], packet);
     await _store.meta.set(lastPushHlcKey, '$watermarkHlc');
 
-    return WebDavDeltaSyncResult(
-      pushedFileName: fileName,
-      watermarkHlc: watermarkHlc,
-    );
+    return WebDavDeltaSyncResult(pushedFileName: fileName, watermarkHlc: watermarkHlc);
   }
 
   /// Downloads encrypted remote delta packets newer than the last pull watermark,
   /// decrypts them off the UI thread (`PLSYNC2` or legacy `PLSYNC1`), and merges
   /// them via Last-Write-Wins (LWW).
-  Future<WebDavDeltaSyncResult> pullDeltas({
-    required String passphrase,
-    List<String> folder = defaultFolder,
-  }) async {
+  Future<WebDavDeltaSyncResult> pullDeltas({required String passphrase, List<String> folder = defaultFolder}) async {
     _requirePassphrase(passphrase);
     final config = await _requireWebDavConfig();
     final sinceHlc = await _readHlc(lastPullHlcKey);
@@ -169,11 +159,7 @@ final class WebDavDeltaSyncService {
       await _store.meta.set(lastPullHlcKey, '$latestHlc');
     }
 
-    return WebDavDeltaSyncResult(
-      pulledFiles: pulledFiles,
-      appliedChanges: appliedChanges,
-      watermarkHlc: latestHlc,
-    );
+    return WebDavDeltaSyncResult(pulledFiles: pulledFiles, appliedChanges: appliedChanges, watermarkHlc: latestHlc);
   }
 
   /// Runs a full two-way sync: pulls and merges remote deltas first, then

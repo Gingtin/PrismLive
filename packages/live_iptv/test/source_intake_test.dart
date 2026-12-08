@@ -24,10 +24,7 @@ void main() {
         'http://192.168.5.2:4022/rtp/239.76.253.151:9000',
       );
       expect(
-        SourceIntakeEngine.rewriteMulticastWithUdpxy(
-          'udp://@239.1.1.1:5140',
-          udpxyGateway: 'http://192.168.5.2:4022',
-        ),
+        SourceIntakeEngine.rewriteMulticastWithUdpxy('udp://@239.1.1.1:5140', udpxyGateway: 'http://192.168.5.2:4022'),
         'http://192.168.5.2:4022/udp/239.1.1.1:5140',
       );
       expect(
@@ -68,15 +65,12 @@ void main() {
     });
 
     test('normalizes noisy CCTV names, folds multi-line # sources, and reports multicast/IPv6 stats', () {
-      const messy = '''
-CCTV-1 综合 HD,http://v4.example.com/cctv1.m3u8\$主线#http://[2409:8087::1]/cctv1.m3u8\$IPv6
+      const messy = r'''
+CCTV-1 综合 HD,http://v4.example.com/cctv1.m3u8$主线#http://[2409:8087::1]/cctv1.m3u8$IPv6
 CCTV01高清,rtp://239.76.253.151:9000
-CCTV1 [超清],http://v4.example.com/cctv1.m3u8\$重复源
+CCTV1 [超清],http://v4.example.com/cctv1.m3u8$重复源
 ''';
-      final preview = SourceIntakeEngine.inspect(
-        messy,
-        udpxyGateway: 'http://192.168.5.2:4022',
-      );
+      final preview = SourceIntakeEngine.inspect(messy, udpxyGateway: 'http://192.168.5.2:4022');
       expect(preview.kind, SourceIntakeKind.mixedLines);
       expect(preview.rawEntryCount, 4);
       expect(preview.deduplicatedChannelCount, 1);
@@ -93,7 +87,8 @@ CCTV1 [超清],http://v4.example.com/cctv1.m3u8\$重复源
     });
 
     test('toM3u serializes deduplicated channels with UDPXY rewrite and VLC headers', () {
-      const raw = '''#EXTM3U
+      const raw = '''
+#EXTM3U
 #EXTINF:-1 tvg-id="cctv1" group-title="央视",CCTV-1 HD
 #EXTVLCOPT:http-user-agent=PureLiveTest/1.0
 #EXTVLCOPT:http-referrer=https://origin.example.com/

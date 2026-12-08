@@ -122,10 +122,7 @@ class _IptvSpeedTestDialogState extends State<IptvSpeedTestDialog> {
 
   Future<void> _loadChannels() async {
     try {
-      final results = await Future.wait<Object>([
-        widget.library.channels(widget.playlist.id),
-        widget.ipv6Detector(),
-      ]);
+      final results = await Future.wait<Object>([widget.library.channels(widget.playlist.id), widget.ipv6Detector()]);
       final list = results[0] as List<IptvChannel>;
       final ipv6Ok = results[1] as bool;
       if (mounted) {
@@ -343,9 +340,7 @@ class _IptvSpeedTestDialogState extends State<IptvSpeedTestDialog> {
                                 Switch.adaptive(
                                   key: const ValueKey('iptv-speed-test-ipv6-demote-toggle'),
                                   value: _demoteIpv6WhenUnavailable,
-                                  onChanged: _running
-                                      ? null
-                                      : (v) => setState(() => _demoteIpv6WhenUnavailable = v),
+                                  onChanged: _running ? null : (v) => setState(() => _demoteIpv6WhenUnavailable = v),
                                 ),
                             ],
                           ),

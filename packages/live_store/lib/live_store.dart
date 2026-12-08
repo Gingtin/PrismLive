@@ -7,8 +7,7 @@ library;
 export 'src/accounts.dart' show AccountRoster, SavedAccount;
 export 'src/backup/backup_service.dart' show BackupService;
 export 'src/block_lists.dart' show BlockKind, BlockListStore;
-export 'src/crypto/sync_cipher.dart'
-    show Argon2idKeyDeriver, SyncCipher, SyncKdfAlgorithm, SyncKdfConfig;
+export 'src/crypto/sync_cipher.dart' show Argon2idKeyDeriver, SyncCipher, SyncKdfAlgorithm, SyncKdfConfig;
 export 'src/database.dart' show StoreDatabase, StoreTables;
 export 'src/legacy/hive_reader.dart' show HiveBoxReader;
 export 'src/legacy/legacy_import.dart'

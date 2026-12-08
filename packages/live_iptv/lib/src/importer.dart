@@ -70,20 +70,6 @@ final class IptvImportResult {
 /// (3.x's "name exists" dialog); false keeps it.
 typedef IptvReplaceConfirm = FutureOr<bool> Function(String name);
 
-/// Imports, syncs and deletes playlists and programme guides (3.x's
-/// `IptvImportManager`, `IptvSyncEngine`, `EpgImportManager`,
-/// `EpgSyncEngine` and `AutoSyncScheduler`), over an [IptvLibrary].
-///
-/// - Imports run one at a time.
-/// - A playlist with the same name (case-insensitive) is replaced after
-///   [IptvReplaceConfirm] (or at once with `force`); its channels keep their
-///   ids through [reconcileChannels].
-/// - Local playlists are copied into [playlistDirectory]
-///   (`playlist_<uuid>.<ext>`), so a sync re-reads the copy; the previous
-///   copy is deleted after a successful replacement when nothing else uses
-///   it.
-/// - Network requests use platform key [site] (proxy rules) and time out
-///   after [downloadTimeout].
 /// Exception reported when a remote subscription payload looks poisoned
 /// (e.g. anti-bot HTML page or catastrophic >80% channel drop during sync).
 final class SubscriptionPoisoningException implements Exception {
@@ -128,17 +114,27 @@ final class IptvSyncProtectionPolicy {
 }
 
 final class _PlaylistRollbackSnapshot {
-  const new({
-    required this.playlist,
-    required this.channels,
-    required this.mappings,
-  });
+  const new({required this.playlist, required this.channels, required this.mappings});
 
   final IptvPlaylist playlist;
   final List<IptvChannel> channels;
   final List<EpgMapping> mappings;
 }
 
+/// Imports, syncs and deletes playlists and programme guides (3.x's
+/// `IptvImportManager`, `IptvSyncEngine`, `EpgImportManager`,
+/// `EpgSyncEngine` and `AutoSyncScheduler`), over an [IptvLibrary].
+///
+/// - Imports run one at a time.
+/// - A playlist with the same name (case-insensitive) is replaced after
+///   [IptvReplaceConfirm] (or at once with `force`); its channels keep their
+///   ids through [reconcileChannels].
+/// - Local playlists are copied into [playlistDirectory]
+///   (`playlist_<uuid>.<ext>`), so a sync re-reads the copy; the previous
+///   copy is deleted after a successful replacement when nothing else uses
+///   it.
+/// - Network requests use platform key [site] (proxy rules) and time out
+///   after [downloadTimeout].
 final class IptvImporter {
   /// Creates an importer.
   new({
@@ -278,11 +274,17 @@ final class IptvImporter {
     final snapshot = _rollbackSnapshots.remove(playlistId);
     if (snapshot == null) return false;
     final current = await library.playlist(playlistId);
+    final currentMappings = await library.mappings(playlistId);
+    final snapshotChannelIds = {for (final m in snapshot.mappings) m.channelId};
+    final deletes = [
+      for (final m in currentMappings)
+        if (!snapshotChannelIds.contains(m.channelId)) m,
+    ];
     await library.savePlaylist(
       snapshot.playlist,
       snapshot.channels,
       expected: current,
-      mappings: snapshot.mappings,
+      mappings: (upserts: snapshot.mappings, deletes: deletes),
     );
     return true;
   });

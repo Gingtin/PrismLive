@@ -3,7 +3,7 @@ import 'package:live_record/live_record.dart';
 import 'package:test/test.dart';
 
 final class _FakeStreamTeeBackend implements StreamTeeBackend {
-  _FakeStreamTeeBackend({this.available = true});
+  new({this.available = true});
 
   final bool available;
   final Set<String> registered = {};
@@ -72,14 +72,7 @@ void main() {
         site: SiteIds.bilibili,
       );
       expect(session, isNull);
-      expect(
-        coordinator.startZeroCopyRecording(
-          sessionId: 'bili-1',
-          outputDir: '/tmp',
-          filePrefix: 'bili',
-        ),
-        isFalse,
-      );
+      expect(coordinator.startZeroCopyRecording(sessionId: 'bili-1', outputDir: '/tmp', filePrefix: 'bili'), isFalse);
       expect(coordinator.isZeroCopyRecording('bili-1'), isFalse);
       coordinator.dispose();
     });
@@ -98,12 +91,7 @@ void main() {
       expect(coordinator.activeSessions.containsKey('douyu-42'), isTrue);
 
       expect(
-        coordinator.startZeroCopyRecording(
-          sessionId: 'douyu-42',
-          outputDir: '/tmp/records',
-          filePrefix: 'douyu_42',
-          maxDurationSecs: 3600,
-        ),
+        coordinator.startZeroCopyRecording(sessionId: 'douyu-42', outputDir: '/tmp/records', filePrefix: 'douyu_42'),
         isTrue,
       );
       expect(coordinator.isZeroCopyRecording('douyu-42'), isTrue);
@@ -130,11 +118,7 @@ void main() {
       );
       expect(session, isNotNull);
       expect(
-        coordinator.startZeroCopyRecording(
-          sessionId: 'twitch-hls',
-          outputDir: '/tmp/records',
-          filePrefix: 'twitch',
-        ),
+        coordinator.startZeroCopyRecording(sessionId: 'twitch-hls', outputDir: '/tmp/records', filePrefix: 'twitch'),
         isFalse,
       );
       coordinator.dispose();

@@ -37,12 +37,7 @@ enum SourceIntakeKind {
 @immutable
 final class XtreamCredentials {
   /// Creates Xtream Codes credentials.
-  const new({
-    required this.serverUrl,
-    required this.username,
-    required this.password,
-    this.output = 'ts',
-  });
+  const new({required this.serverUrl, required this.username, required this.password, this.output = 'ts'});
 
   /// Base server URL (e.g. `http://provider.example.com:8080`).
   final String serverUrl;
@@ -67,11 +62,7 @@ final class XtreamCredentials {
     final pass = uri.queryParameters['password']?.trim() ?? '';
     if (user.isEmpty || pass.isEmpty) return null;
     final out = uri.queryParameters['output']?.trim();
-    final base = Uri(
-      scheme: uri.scheme,
-      host: uri.host,
-      port: uri.hasPort ? uri.port : null,
-    ).toString();
+    final base = Uri(scheme: uri.scheme, host: uri.host, port: uri.hasPort ? uri.port : null).toString();
     return XtreamCredentials(
       serverUrl: base,
       username: user,
@@ -102,13 +93,7 @@ final class XtreamCredentials {
 @immutable
 final class AggregatedStreamLine {
   /// Creates a stream line.
-  const new({
-    required this.url,
-    this.label,
-    this.headers = const {},
-    this.isIpv6 = false,
-    this.isMulticast = false,
-  });
+  const new({required this.url, this.label, this.headers = const {}, this.isIpv6 = false, this.isMulticast = false});
 
   /// Playback URL (after optional UDPXY rewrite).
   final String url;
@@ -158,7 +143,7 @@ final class AggregatedChannel {
   final String? tvgId;
 }
 
-/// Dry-run preview produced before committing any imported source into [IptvLibrary].
+/// Dry-run preview produced before committing any imported source into `IptvLibrary`.
 @immutable
 final class SourceIntakePreview {
   /// Creates a preview summary.
@@ -210,11 +195,10 @@ final class SourceIntakePreview {
 
   /// Serializes deduplicated inline [channels] (with UDPXY rewrites and
   /// anti-hotlink headers preserved) into a standard `#EXTM3U` playlist string
-  /// ready for [IptvImporter.importPlaylistText].
+  /// ready for `IptvImporter.importPlaylistText`.
   String toM3u() {
     if (channels.isEmpty) return '';
-    final buffer = StringBuffer('#EXTM3U
-');
+    final buffer = StringBuffer('#EXTM3U\n');
     for (final channel in channels) {
       for (final line in channel.lines) {
         final attrs = <String>[];
@@ -254,18 +238,9 @@ final class SourceIntakePreview {
 /// Universal source intake, URL normalization, UDPXY multicast rewriting, and
 /// multi-line channel deduplication engine for PrismLive IPTV & custom sources.
 abstract final class SourceIntakeEngine {
-  static final RegExp _githubBlob = RegExp(
-    r'^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$',
-    caseSensitive: false,
-  );
-  static final RegExp _giteeBlob = RegExp(
-    r'^https?://gitee\.com/([^/]+)/([^/]+)/blob/(.+)$',
-    caseSensitive: false,
-  );
-  static final RegExp _gitlabBlob = RegExp(
-    r'^https?://gitlab\.com/([^/]+)/([^/]+)/-/blob/(.+)$',
-    caseSensitive: false,
-  );
+  static final RegExp _githubBlob = RegExp(r'^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$', caseSensitive: false);
+  static final RegExp _giteeBlob = RegExp(r'^https?://gitee\.com/([^/]+)/([^/]+)/blob/(.+)$', caseSensitive: false);
+  static final RegExp _gitlabBlob = RegExp(r'^https?://gitlab\.com/([^/]+)/([^/]+)/-/blob/(.+)$', caseSensitive: false);
   static final RegExp _cctvPattern = RegExp(r'^cctv[\s\-_]*0*(\d+\+?)', caseSensitive: false);
   static final RegExp _bracketTags = RegExp(r'[\[\(（【][^\]\)）】]{1,24}[\]\)）】]');
   static final RegExp _qualityNoise = RegExp(
@@ -289,8 +264,7 @@ abstract final class SourceIntakeEngine {
 
     final mirror = githubMirrorPrefix?.trim() ?? '';
     if (mirror.isNotEmpty &&
-        (normalized.startsWith('https://raw.githubusercontent.com/') ||
-            normalized.startsWith('https://github.com/'))) {
+        (normalized.startsWith('https://raw.githubusercontent.com/') || normalized.startsWith('https://github.com/'))) {
       final prefix = mirror.endsWith('/') ? mirror : '$mirror/';
       return '$prefix$normalized';
     }
@@ -391,17 +365,10 @@ abstract final class SourceIntakeEngine {
     if (!trimmed.contains('\n') && Uri.tryParse(trimmed)?.hasScheme == true) {
       final normalized = normalizeSubscriptionUrl(trimmed, githubMirrorPrefix: githubMirrorPrefix);
       if (_looksLikeSubscriptionUrl(normalized)) {
-        return SourceIntakePreview(
-          kind: SourceIntakeKind.subscriptionUrls,
-          subscriptionUrls: [normalized],
-        );
+        return SourceIntakePreview(kind: SourceIntakeKind.subscriptionUrls, subscriptionUrls: [normalized]);
       }
       final rewritten = rewriteMulticastWithUdpxy(normalized, udpxyGateway: udpxyGateway);
-      final single = IptvEntry(
-        name: _deriveNameFromUrl(rewritten),
-        streamUrl: rewritten,
-        groupTitle: '自定义直链',
-      );
+      final single = IptvEntry(name: _deriveNameFromUrl(rewritten), streamUrl: rewritten, groupTitle: '自定义直链');
       return _buildPreviewFromEntries(
         SourceIntakeKind.singleStream,
         [single],
@@ -480,7 +447,9 @@ abstract final class SourceIntakeEngine {
 
     final result = <AggregatedChannel>[];
     for (final bucket in buckets.values) {
-      bucket.lines.sort((a, b) => _linePriority(a, preferIpv6: preferIpv6).compareTo(_linePriority(b, preferIpv6: preferIpv6)));
+      bucket.lines.sort(
+        (a, b) => _linePriority(a, preferIpv6: preferIpv6).compareTo(_linePriority(b, preferIpv6: preferIpv6)),
+      );
       result.add(
         AggregatedChannel(
           normalizedKey: bucket.key,
@@ -526,11 +495,7 @@ abstract final class SourceIntakeEngine {
       if (entry.httpHeaders.isNotEmpty) headerCount++;
     }
 
-    final aggregated = aggregateChannelSources(
-      entries,
-      udpxyGateway: udpxyGateway,
-      preferIpv6: preferIpv6,
-    );
+    final aggregated = aggregateChannelSources(entries, udpxyGateway: udpxyGateway, preferIpv6: preferIpv6);
 
     return SourceIntakePreview(
       kind: kind,
@@ -646,13 +611,7 @@ abstract final class SourceIntakeEngine {
 }
 
 final class _ChannelBucket {
-  _ChannelBucket({
-    required this.key,
-    required this.displayName,
-    required this.group,
-    this.logo,
-    this.tvgId,
-  });
+  new({required this.key, required this.displayName, required this.group, this.logo, this.tvgId});
 
   final String key;
   final String displayName;
