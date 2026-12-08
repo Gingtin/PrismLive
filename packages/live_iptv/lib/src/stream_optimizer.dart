@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:live_iptv/src/model.dart';
 import 'package:live_iptv/src/source_intake.dart';
 import 'package:live_iptv/src/stream_probe.dart';
 import 'package:live_net/live_net.dart';
@@ -188,6 +189,38 @@ abstract final class ChannelLineOptimizer {
       rankedLines: List.unmodifiable(ordered),
       ipv6Available: ipv6Available,
     );
+  }
+
+  /// Counts how many [channels] point to literal IPv6 stream URLs.
+  static int countIpv6Channels(Iterable<IptvChannel> channels) =>
+      channels.where((c) => SourceIntakeEngine.isIpv6Url(c.entry.streamUrl)).length;
+
+  /// Sorts saved playlist [channels] using probe [results] by health tier,
+  /// first-frame latency, and IPv4/IPv6 reachability via [computeScore].
+  static List<IptvChannel> sortPlaylistChannels(
+    List<IptvChannel> channels,
+    Map<String, StreamProbeResult> results, {
+    required bool ipv6Available,
+  }) {
+    final scored = <(IptvChannel, int, int)>[];
+    for (var i = 0; i < channels.length; i++) {
+      final channel = channels[i];
+      final url = channel.entry.streamUrl.trim();
+      final probe = results[url] ?? const StreamProbeResult(health: StreamHealth.unknown);
+      final line = AggregatedStreamLine(
+        url: url,
+        headers: channel.entry.httpHeaders,
+        isIpv6: SourceIntakeEngine.isIpv6Url(url),
+        isMulticast: SourceIntakeEngine.isMulticastUrl(url),
+      );
+      final score = computeScore(line, probe, ipv6Available: ipv6Available);
+      scored.add((channel, score, i));
+    }
+    scored.sort((a, b) {
+      final cmp = a.$2.compareTo(b.$2);
+      return cmp != 0 ? cmp : a.$3.compareTo(b.$3);
+    });
+    return [for (final item in scored) item.$1];
   }
 
   /// Computes a deterministic priority score (lower is better).

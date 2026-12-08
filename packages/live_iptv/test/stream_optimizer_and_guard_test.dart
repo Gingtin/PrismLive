@@ -238,5 +238,53 @@ void main() {
       expect(result.channel.lines.first.isIpv6, isTrue);
       expect(result.bestPlayable?.probe.latency, const Duration(milliseconds: 60));
     });
+
+    test('sortPlaylistChannels ranks by first-frame latency and demotes IPv6 when unavailable', () {
+      const slowV4 = IptvChannel(
+        id: '1',
+        playlistId: 'p1',
+        entry: IptvEntry(name: 'CCTV-1 Slow', streamUrl: 'http://10.0.0.1/live.m3u8'),
+      );
+      const fastV6 = IptvChannel(
+        id: '2',
+        playlistId: 'p1',
+        entry: IptvEntry(name: 'CCTV-1 IPv6', streamUrl: 'http://[2409:8087::1]/live.m3u8'),
+      );
+      const fastV4 = IptvChannel(
+        id: '3',
+        playlistId: 'p1',
+        entry: IptvEntry(name: 'CCTV-1 Fast', streamUrl: 'http://10.0.0.2/live.m3u8'),
+      );
+      final probes = <String, StreamProbeResult>{
+        'http://10.0.0.1/live.m3u8': const StreamProbeResult(
+          health: StreamHealth.live,
+          latency: Duration(milliseconds: 280),
+        ),
+        'http://[2409:8087::1]/live.m3u8': const StreamProbeResult(
+          health: StreamHealth.live,
+          latency: Duration(milliseconds: 60),
+        ),
+        'http://10.0.0.2/live.m3u8': const StreamProbeResult(
+          health: StreamHealth.live,
+          latency: Duration(milliseconds: 110),
+        ),
+      };
+
+      expect(ChannelLineOptimizer.countIpv6Channels([slowV4, fastV6, fastV4]), 1);
+
+      final ipv4Only = ChannelLineOptimizer.sortPlaylistChannels(
+        [slowV4, fastV6, fastV4],
+        probes,
+        ipv6Available: false,
+      );
+      expect(ipv4Only.map((c) => c.id).toList(), ['3', '1', '2']);
+
+      final dualStack = ChannelLineOptimizer.sortPlaylistChannels(
+        [slowV4, fastV6, fastV4],
+        probes,
+        ipv6Available: true,
+      );
+      expect(dualStack.map((c) => c.id).toList(), ['2', '3', '1']);
+    });
   });
 }

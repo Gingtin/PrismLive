@@ -22,7 +22,13 @@ Future<void> showIptvSpeedTestDialog(
 /// Interactive speed test dialog for IPTV channels.
 class IptvSpeedTestDialog extends StatefulWidget {
   /// Creates the dialog.
-  const new({required this.playlist, required this.library, required this.http, super.key});
+  const new({
+    required this.playlist,
+    required this.library,
+    required this.http,
+    this.ipv6Detector = ChannelLineOptimizer.hasGlobalIpv6,
+    super.key,
+  });
 
   /// The playlist being tested.
   final IptvPlaylist playlist;
@@ -32,6 +38,9 @@ class IptvSpeedTestDialog extends StatefulWidget {
 
   /// HTTP client for stream probes.
   final LiveHttp http;
+
+  /// Detects global IPv6 connectivity for smart line ranking (injectable in tests).
+  final Future<bool> Function() ipv6Detector;
 
   @override
   State<IptvSpeedTestDialog> createState() => _IptvSpeedTestDialogState();
@@ -57,6 +66,9 @@ class _IptvSpeedTestDialogState extends State<IptvSpeedTestDialog> {
   String? _currentStatus;
 
   final Map<String, StreamProbeResult> _results = {};
+  bool _ipv6Available = true;
+  bool _demoteIpv6WhenUnavailable = true;
+  int _ipv6Count = 0;
 
   @override
   void initState() {
@@ -110,12 +122,19 @@ class _IptvSpeedTestDialogState extends State<IptvSpeedTestDialog> {
 
   Future<void> _loadChannels() async {
     try {
-      final list = await widget.library.channels(widget.playlist.id);
+      final results = await Future.wait<Object>([
+        widget.library.channels(widget.playlist.id),
+        widget.ipv6Detector(),
+      ]);
+      final list = results[0] as List<IptvChannel>;
+      final ipv6Ok = results[1] as bool;
       if (mounted) {
         setState(() {
           _allChannels = list;
           _channels = _visibleChannels();
           _total = _channels?.length ?? 0;
+          _ipv6Available = ipv6Ok;
+          _ipv6Count = ChannelLineOptimizer.countIpv6Channels(_channels ?? const []);
           _loadingChannels = false;
         });
       }
@@ -203,7 +222,10 @@ class _IptvSpeedTestDialogState extends State<IptvSpeedTestDialog> {
     final channels = _channels;
     if (channels == null || channels.isEmpty) return;
 
-    final sorted = _withHiddenChannels(StreamProbe.sortChannelsByHealth(channels, _results));
+    final effectiveIpv6 = _ipv6Available || !_demoteIpv6WhenUnavailable;
+    final sorted = _withHiddenChannels(
+      ChannelLineOptimizer.sortPlaylistChannels(channels, _results, ipv6Available: effectiveIpv6),
+    );
     try {
       await widget.library.savePlaylist(widget.playlist, sorted, expected: widget.playlist);
       AppNavigator.toast(i18n('iptv_speed_test_sorted_toast'));
@@ -289,6 +311,46 @@ class _IptvSpeedTestDialogState extends State<IptvSpeedTestDialog> {
                           ),
                         ],
                         const SizedBox(height: 14),
+                      ],
+                      if (_ipv6Count > 0) ...[
+                        Container(
+                          key: const ValueKey('iptv-speed-test-ipv6-pill'),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: scheme.outlineVariant),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                _ipv6Available ? AppIcons.selected : AppIcons.info,
+                                size: 16,
+                                color: _ipv6Available
+                                    ? LiveSemanticColors.success(scheme.brightness)
+                                    : LiveSemanticColors.warning(scheme.brightness),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  _ipv6Available
+                                      ? '检测到 IPv6 双栈 · 按首帧耗时公平排序（含 $_ipv6Count 条 IPv6 源）'
+                                      : '当前仅 IPv4 网络 · 排序时将自动降权 $_ipv6Count 条 IPv6 源',
+                                  style: styles.t12.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                              ),
+                              if (!_ipv6Available)
+                                Switch.adaptive(
+                                  key: const ValueKey('iptv-speed-test-ipv6-demote-toggle'),
+                                  value: _demoteIpv6WhenUnavailable,
+                                  onChanged: _running
+                                      ? null
+                                      : (v) => setState(() => _demoteIpv6WhenUnavailable = v),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
                       ],
                       Row(
                         children: [

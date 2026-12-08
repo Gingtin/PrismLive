@@ -71,7 +71,7 @@ abstract final class OnVideoColors {
   static const LinearGradient ambientFallback = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFF342B3A), Color(0xFF171B27), Color(0xFF2A202B)],
+    colors: [Color(0xFF141824), Color(0xFF0B0C10), Color(0xFF101520)],
   );
 
   /// The outline of a text field on the picture (the fullscreen local
