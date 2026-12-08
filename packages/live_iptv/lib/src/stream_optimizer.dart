@@ -1,0 +1,220 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:live_iptv/src/source_intake.dart';
+import 'package:live_iptv/src/stream_probe.dart';
+import 'package:live_net/live_net.dart';
+import 'package:meta/meta.dart';
+
+/// Injectable probe callback for testing or custom transport hooks.
+typedef StreamLineProber = Future<StreamProbeResult> Function(AggregatedStreamLine line);
+
+/// One candidate stream line paired with its health probe outcome and ranking score.
+@immutable
+final class RankedStreamLine {
+  /// Creates a ranked line entry.
+  const new({
+    required this.line,
+    required this.probe,
+    required this.score,
+  });
+
+  /// The underlying stream line metadata.
+  final AggregatedStreamLine line;
+
+  /// Health and latency probe result.
+  final StreamProbeResult probe;
+
+  /// Lower score means higher playback priority.
+  final int score;
+}
+
+/// Result of probing and ranking all backup lines of an [AggregatedChannel].
+@immutable
+final class RankedChannelResult {
+  /// Creates a ranked channel result.
+  const new({
+    required this.channel,
+    required this.rankedLines,
+    required this.ipv6Available,
+  });
+
+  /// Channel with its [AggregatedChannel.lines] reordered by best playback priority.
+  final AggregatedChannel channel;
+
+  /// Detailed probe outcomes aligned with [channel.lines].
+  final List<RankedStreamLine> rankedLines;
+
+  /// Whether global IPv6 connectivity was active during ranking.
+  final bool ipv6Available;
+
+  /// Fastest playable line, or null if none verified live.
+  RankedStreamLine? get bestPlayable =>
+      rankedLines.where((entry) => entry.probe.isPlayable).firstOrNull;
+}
+
+/// Probes and ranks multi-line channel backups by health, first-frame latency,
+/// and dual-stack IPv4/IPv6 reachability.
+abstract final class ChannelLineOptimizer {
+  /// Lightweight local check for global IPv6 connectivity (non-loopback, non-link-local).
+  ///
+  /// Uses local network interface inspection only (zero external traffic).
+  static Future<bool> hasGlobalIpv6() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv6,
+      );
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          if (!addr.isLoopback && !addr.isLinkLocal) {
+            final lower = addr.address.toLowerCase();
+            // Skip Unique Local Addresses (fc00::/7) when checking public IPv6 reachability
+            if (!lower.startsWith('fc') && !lower.startsWith('fd')) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// Probes all backup lines of [channel] with bounded concurrency and returns a
+  /// reordered [RankedChannelResult].
+  ///
+  /// - When [ipv6Available] is `false`, literal IPv6 lines are demoted without wasting
+  ///   probe sockets (unless [probeDemotedIpv6] is explicitly `true`).
+  /// - Playable (`live`) lines are sorted strictly ascending by probe latency.
+  /// - When [dropPermanentlyDead] is `true`, verified `dead` lines are pruned while
+  ///   always keeping at least one fallback entry if every line failed.
+  static Future<RankedChannelResult> rankChannelLines(
+    AggregatedChannel channel, {
+    required bool ipv6Available,
+    LiveHttp? http,
+    StreamLineProber? prober,
+    int maxConcurrency = 4,
+    bool dropPermanentlyDead = false,
+    bool probeDemotedIpv6 = false,
+  }) async {
+    if (channel.lines.isEmpty) {
+      return RankedChannelResult(
+        channel: channel,
+        rankedLines: const [],
+        ipv6Available: ipv6Available,
+      );
+    }
+
+    final effectiveProber = prober ??
+        (AggregatedStreamLine line) {
+          if (http == null) {
+            return Future.value(
+              const StreamProbeResult(
+                health: StreamHealth.unknown,
+                message: 'No HTTP client supplied for probing',
+              ),
+            );
+          }
+          final uri = Uri.tryParse(line.url);
+          if (uri == null) {
+            return Future.value(
+              const StreamProbeResult(
+                health: StreamHealth.dead,
+                message: 'Invalid stream URL',
+              ),
+            );
+          }
+          return StreamProbe.probe(
+            http,
+            uri,
+            headers: line.headers,
+          );
+        };
+
+    final concurrency = maxConcurrency < 1 ? 1 : maxConcurrency;
+    final ranked = List<RankedStreamLine?>.filled(channel.lines.length, null);
+    var nextIndex = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        final index = nextIndex;
+        if (index >= channel.lines.length) return;
+        nextIndex++;
+
+        final line = channel.lines[index];
+        final StreamProbeResult result;
+        if (!ipv6Available && line.isIpv6 && !probeDemotedIpv6) {
+          result = const StreamProbeResult(
+            health: StreamHealth.unknown,
+            message: 'Demoted: host has no global IPv6 connectivity',
+          );
+        } else {
+          result = await effectiveProber(line);
+        }
+
+        ranked[index] = RankedStreamLine(
+          line: line,
+          probe: result,
+          score: computeScore(line, result, ipv6Available: ipv6Available),
+        );
+      }
+    }
+
+    final workers = [
+      for (var i = 0; i < concurrency && i < channel.lines.length; i++) worker(),
+    ];
+    await Future.wait(workers);
+
+    var ordered = ranked.nonNulls.toList()..sort((a, b) => a.score.compareTo(b.score));
+    if (dropPermanentlyDead && ordered.length > 1) {
+      final surviving = ordered.where((r) => !r.probe.isPermanentlyDead).toList();
+      if (surviving.isNotEmpty) {
+        ordered = surviving;
+      }
+    }
+
+    final updatedChannel = AggregatedChannel(
+      normalizedKey: channel.normalizedKey,
+      displayName: channel.displayName,
+      group: channel.group,
+      lines: List.unmodifiable([for (final r in ordered) r.line]),
+      logo: channel.logo,
+      tvgId: channel.tvgId,
+    );
+
+    return RankedChannelResult(
+      channel: updatedChannel,
+      rankedLines: List.unmodifiable(ordered),
+      ipv6Available: ipv6Available,
+    );
+  }
+
+  /// Computes a deterministic priority score (lower is better).
+  static int computeScore(
+    AggregatedStreamLine line,
+    StreamProbeResult probe, {
+    required bool ipv6Available,
+  }) {
+    final healthTier = switch (probe.health) {
+      StreamHealth.live => 0,
+      StreamHealth.unknown => 100000,
+      StreamHealth.offline => 200000,
+      StreamHealth.dead => 300000,
+    };
+
+    // Demote IPv6 lines sharply when host lacks IPv6; slight bonus when IPv6 is healthy.
+    final ipv6Penalty = line.isIpv6 ? (ipv6Available ? 0 : 50000) : 0;
+
+    // Latency in milliseconds (clamped to 0..30000) drives ordering within the same tier.
+    final latencyMs = (probe.latency?.inMilliseconds ?? 15000).clamp(0, 30000);
+
+    final protocolBias = line.isMulticast
+        ? 500
+        : line.url.toLowerCase().startsWith('https://')
+            ? 0
+            : 10;
+
+    return healthTier + ipv6Penalty + latencyMs + protocolBias;
+  }
+}

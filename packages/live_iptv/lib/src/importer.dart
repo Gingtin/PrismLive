@@ -84,6 +84,61 @@ typedef IptvReplaceConfirm = FutureOr<bool> Function(String name);
 ///   it.
 /// - Network requests use platform key [site] (proxy rules) and time out
 ///   after [downloadTimeout].
+/// Exception reported when a remote subscription payload looks poisoned
+/// (e.g. anti-bot HTML page or catastrophic >80% channel drop during sync).
+final class SubscriptionPoisoningException implements Exception {
+  /// Creates the exception with a human-readable [message].
+  const new(this.message, {this.previousCount, this.incomingCount});
+
+  /// Diagnostic reason for rejecting the update.
+  final String message;
+
+  /// Previous saved channel count when applicable.
+  final int? previousCount;
+
+  /// Incoming parsed channel count when applicable.
+  final int? incomingCount;
+
+  @override
+  String toString() => 'SubscriptionPoisoningException: $message';
+}
+
+/// Guardrails preventing broken or poisoned remote updates from overwriting a working playlist.
+@immutable
+final class IptvSyncProtectionPolicy {
+  /// Creates a protection policy.
+  const new({
+    this.enabled = true,
+    this.rejectHtmlPayload = true,
+    this.minBaselineChannels = 5,
+    this.maxChannelDropRatio = 0.80,
+  });
+
+  /// Whether poisoning protection is active.
+  final bool enabled;
+
+  /// Rejects HTML error/captcha pages (e.g. `<!DOCTYPE html>`, `<html>`).
+  final bool rejectHtmlPayload;
+
+  /// Minimum existing channel count before catastrophic-drop checking applies.
+  final int minBaselineChannels;
+
+  /// Maximum allowed fractional drop (0.80 = reject when >80% channels vanish).
+  final double maxChannelDropRatio;
+}
+
+final class _PlaylistRollbackSnapshot {
+  const new({
+    required this.playlist,
+    required this.channels,
+    required this.mappings,
+  });
+
+  final IptvPlaylist playlist;
+  final List<IptvChannel> channels;
+  final List<EpgMapping> mappings;
+}
+
 final class IptvImporter {
   /// Creates an importer.
   new({
@@ -95,6 +150,7 @@ final class IptvImporter {
     this.legacyDecoder,
     this.now = DateTime.now,
     this.newId = randomUuid,
+    this.syncProtection = const IptvSyncProtectionPolicy(),
   });
 
   /// Platform key of IPTV downloads.
@@ -209,6 +265,38 @@ final class IptvImporter {
   /// New ids.
   final String Function() newId;
 
+  /// Guardrails protecting saved playlists against poisoned remote syncs.
+  final IptvSyncProtectionPolicy syncProtection;
+
+  final Map<String, _PlaylistRollbackSnapshot> _rollbackSnapshots = {};
+
+  /// Whether a pre-update rollback snapshot is available for [playlistId].
+  bool hasRollbackSnapshot(String playlistId) => _rollbackSnapshots.containsKey(playlistId);
+
+  /// Restores [playlistId] to the last pre-update snapshot saved before an overwrite.
+  Future<bool> rollbackPlaylist(String playlistId) => _serial(() async {
+    final snapshot = _rollbackSnapshots.remove(playlistId);
+    if (snapshot == null) return false;
+    final current = await library.playlist(playlistId);
+    await library.savePlaylist(
+      snapshot.playlist,
+      snapshot.channels,
+      expected: current,
+      mappings: snapshot.mappings,
+    );
+    return true;
+  });
+
+  static bool _looksLikeHtmlErrorPage(String text) {
+    final sample = text.trimLeft();
+    if (sample.isEmpty) return false;
+    final lower = (sample.length > 512 ? sample.substring(0, 512) : sample).toLowerCase();
+    return lower.startsWith('<!doctype html') ||
+        lower.startsWith('<html') ||
+        lower.contains('<head>') ||
+        lower.contains('cloudflare');
+  }
+
   Future<void> _tail = Future.value();
   Future<IptvImportResult>? _hotLoad;
   Future<EpgSource?>? _guideLoad;
@@ -270,6 +358,12 @@ final class IptvImporter {
     } on FormatException catch (e) {
       return IptvImportResult(IptvImportStatus.invalid, error: e);
     }
+    if (syncProtection.enabled && syncProtection.rejectHtmlPayload && _looksLikeHtmlErrorPage(text)) {
+      return IptvImportResult(
+        IptvImportStatus.invalid,
+        error: const SubscriptionPoisoningException('Rejected HTML error or anti-bot page payload'),
+      );
+    }
     final parsed = parsePlaylist(text, format);
     if (parsed.truncated) return IptvImportResult(IptvImportStatus.invalid, issues: parsed.issues);
     if (parsed.entries.isEmpty) return IptvImportResult(IptvImportStatus.unsupportedFormat, issues: parsed.issues);
@@ -322,9 +416,26 @@ final class IptvImporter {
         final incomingEntries = isPrivateEffective
             ? [for (final e in parsed.entries) e.copyWith(isPrivate: true)]
             : parsed.entries;
+        final previousChannels = await library.channels(id);
+        final previousMappings = await library.mappings(id);
+        if (syncProtection.enabled &&
+            existing != null &&
+            previousChannels.length >= syncProtection.minBaselineChannels) {
+          final dropRatio = (previousChannels.length - incomingEntries.length) / previousChannels.length;
+          if (dropRatio > syncProtection.maxChannelDropRatio) {
+            return IptvImportResult(
+              IptvImportStatus.invalid,
+              error: SubscriptionPoisoningException(
+                'Blocked poisoned sync: channel count dropped from ${previousChannels.length} to ${incomingEntries.length}',
+                previousCount: previousChannels.length,
+                incomingCount: incomingEntries.length,
+              ),
+            );
+          }
+        }
         final channels = reconcileChannels(
           playlistId: id,
-          previous: await library.channels(id),
+          previous: previousChannels,
           incoming: incomingEntries,
           newId: newId,
         );
@@ -352,9 +463,16 @@ final class IptvImporter {
           sourceId: sourceId,
           channels: channels,
           guideChannels: sourceId.isEmpty ? const [] : await library.guideChannels(sourceId),
-          previous: await library.mappings(id),
+          previous: previousMappings,
         );
         if (canCommit != null && !canCommit()) return IptvImportResult(IptvImportStatus.cancelled);
+        if (existing != null) {
+          _rollbackSnapshots[id] = _PlaylistRollbackSnapshot(
+            playlist: existing,
+            channels: List.unmodifiable(previousChannels),
+            mappings: List.unmodifiable(previousMappings),
+          );
+        }
         await library.savePlaylist(playlist, channels, expected: existing, mappings: mappings);
         committed = true;
         if (existing != null && existing.source != source) await _deleteOwnedCopy(existing);

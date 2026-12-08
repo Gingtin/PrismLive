@@ -18,5 +18,6 @@ export 'src/playlist/smart_extractor.dart';
 export 'src/playlist/txt_parser.dart';
 export 'src/reconcile.dart';
 export 'src/source_intake.dart';
+export 'src/stream_optimizer.dart';
 export 'src/stream_probe.dart';
 export 'src/text.dart';
