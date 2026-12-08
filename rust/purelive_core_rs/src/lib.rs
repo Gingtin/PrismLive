@@ -1,4 +1,5 @@
 pub mod api;
+pub mod hls_remuxer;
 pub mod relay;
 pub mod remuxer;
 pub mod simhash;
