@@ -54,10 +54,15 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/arch_lint/check_architecture.py
-          dart test packages/live_iptv
-          dart test packages/live_store
-          flutter test packages/live_ui
-          flutter test apps/pure_live/test/features/privacy/private_mode_test.dart
+          python3 tools/gate/check_deps.py
+          python3 tools/gate/check_rust_safety.py
+          python3 -m unittest discover -s tools/gate/tests
+          cargo test --manifest-path rust/purelive_core_rs/Cargo.toml
+          (cd packages/live_iptv && dart test)
+          (cd packages/live_store && dart test)
+          (cd packages/live_record && dart test)
+          (cd packages/live_ui && flutter test)
+          (cd apps/pure_live && flutter test test/features/privacy/private_mode_test.dart test/features/web_dav/web_dav_delta_sync_test.dart test/features/iptv/iptv_universal_intake_card_test.dart)
 
       - name: Build Android APK
         working-directory: apps/pure_live
