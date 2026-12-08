@@ -33,12 +33,12 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
 
   Future<void> _installFromFile() async {
     if (_busy) return;
-    final picked = await FilePicker.platform.pickFiles(
+    final picked = await FilePicker.pickFile(
       dialogTitle: '选择外部插件包 (.json / .prismplugin)',
       type: FileType.custom,
       allowedExtensions: const ['json', 'prismplugin'],
     );
-    final path = picked?.files.singleOrNull?.path;
+    final path = picked?.path;
     if (path == null || !mounted) return;
 
     setState(() => _busy = true);
@@ -70,10 +70,7 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: Text(i18n('cancel'))),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, urlController.text.trim()),
-            child: const Text('解析'),
-          ),
+          FilledButton(onPressed: () => Navigator.pop(ctx, urlController.text.trim()), child: const Text('解析')),
         ],
       ),
     );
@@ -191,10 +188,7 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
               ),
               if (bundle.manifest.loginUrl != null) ...[
                 const SizedBox(height: 6),
-                Text(
-                  '登录地址：${bundle.manifest.loginUrl}',
-                  style: ctx.textStyles.t12.copyWith(color: scheme.primary),
-                ),
+                Text('登录地址：${bundle.manifest.loginUrl}', style: ctx.textStyles.t12.copyWith(color: scheme.primary)),
               ],
               const SizedBox(height: 12),
               TextField(
@@ -202,19 +196,12 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                 controller: cookieController,
                 maxLines: 3,
                 style: ctx.textStyles.t13,
-                decoration: const InputDecoration(
-                  labelText: 'Cookie / Token',
-                  hintText: 'session_id=...; token=...',
-                ),
+                decoration: const InputDecoration(labelText: 'Cookie / Token', hintText: 'session_id=...; token=...'),
               ),
             ],
           ),
           actions: [
-            if (current.isNotEmpty)
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, ''),
-                child: const Text('清除凭证'),
-              ),
+            if (current.isNotEmpty) TextButton(onPressed: () => Navigator.pop(ctx, ''), child: const Text('清除凭证')),
             TextButton(onPressed: () => Navigator.pop(ctx), child: Text(i18n('cancel'))),
             FilledButton(
               key: const ValueKey('plugin-cookie-save'),

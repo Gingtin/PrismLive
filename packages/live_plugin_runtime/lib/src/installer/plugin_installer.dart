@@ -11,12 +11,7 @@ import 'package:meta/meta.dart';
 @immutable
 final class PluginBundle {
   /// Creates a bundle.
-  const new({
-    required this.manifest,
-    required this.script,
-    this.userMarkedPrivate,
-    this.allowUntrusted = false,
-  });
+  const new({required this.manifest, required this.script, this.userMarkedPrivate, this.allowUntrusted = false});
 
   /// Parses a bundle from a raw JSON string (`{"manifest": {...}, "rules": {...}}`
   /// or `{"manifest": {...}, "script": "..."}`).
@@ -67,10 +62,7 @@ final class PluginBundle {
   bool get effectivePrivate => (userMarkedPrivate ?? false) || manifest.isPrivate;
 
   /// Returns a copy with updated trust/privacy flags.
-  PluginBundle copyWith({
-    bool? userMarkedPrivate,
-    bool? allowUntrusted,
-  }) => PluginBundle(
+  PluginBundle copyWith({bool? userMarkedPrivate, bool? allowUntrusted}) => PluginBundle(
     manifest: manifest,
     script: script,
     userMarkedPrivate: userMarkedPrivate ?? this.userMarkedPrivate,
@@ -111,8 +103,7 @@ final class MemoryPluginStore implements PluginStore {
   Future<List<PluginBundle>> loadAllBundles() async => _bundles.values.toList();
 
   @override
-  Future<bool> deleteBundle(String pluginId) async =>
-      _bundles.remove(pluginId.trim().toLowerCase()) != null;
+  Future<bool> deleteBundle(String pluginId) async => _bundles.remove(pluginId.trim().toLowerCase()) != null;
 }
 
 /// Filesystem-backed [PluginStore] saving each plugin as `<id>.prismplugin.json`.
@@ -136,7 +127,7 @@ final class DirectoryPluginStore implements PluginStore {
 
   @override
   Future<List<PluginBundle>> loadAllBundles() async {
-    if (!await directory.exists()) return const [];
+    if (!directory.existsSync()) return const [];
     final out = <PluginBundle>[];
     await for (final entity in directory.list()) {
       if (entity is! File || !entity.path.endsWith('.prismplugin.json')) continue;
@@ -153,7 +144,7 @@ final class DirectoryPluginStore implements PluginStore {
   @override
   Future<bool> deleteBundle(String pluginId) async {
     final file = _fileFor(pluginId);
-    if (!await file.exists()) return false;
+    if (!file.existsSync()) return false;
     await file.delete();
     return true;
   }
@@ -166,11 +157,7 @@ abstract final class PluginInstaller {
 
   /// Parses a bundle from raw JSON text.
   static PluginBundle loadFromJson(String rawJson, {bool? userMarkedPrivate, bool allowUntrusted = false}) =>
-      PluginBundle.fromJsonString(
-        rawJson,
-        userMarkedPrivate: userMarkedPrivate,
-        allowUntrusted: allowUntrusted,
-      );
+      PluginBundle.fromJsonString(rawJson, userMarkedPrivate: userMarkedPrivate, allowUntrusted: allowUntrusted);
 
   /// Loads a bundle from a local `.json` / `.prismplugin` file.
   static Future<PluginBundle> loadFromFile(
@@ -200,25 +187,15 @@ abstract final class PluginInstaller {
     if (scheme != 'https' && !(allowHttp && scheme == 'http')) {
       throw PluginSecurityException('Plugin URL must use HTTPS: $url');
     }
-    final response = await http.send(
-      LiveRequest(
-        site: 'plugin_installer',
-        url: url,
-        timeout: const Duration(seconds: 20),
-      ),
-    );
+    final response = await http.send(LiveRequest(site: 'plugin_installer', url: url));
     if (!response.isSuccess) {
       throw HttpException('Failed to fetch plugin bundle (HTTP ${response.status})', uri: url);
     }
-    if (response.bodyBytes.length > maxBytes) {
+    if (response.bytes.length > maxBytes) {
       throw PluginSecurityException(
-        'Remote plugin bundle exceeds max size (${response.bodyBytes.length} > $maxBytes bytes)',
+        'Remote plugin bundle exceeds max size (${response.bytes.length} > $maxBytes bytes)',
       );
     }
-    return loadFromJson(
-      response.text,
-      userMarkedPrivate: userMarkedPrivate,
-      allowUntrusted: allowUntrusted,
-    );
+    return loadFromJson(response.text, userMarkedPrivate: userMarkedPrivate, allowUntrusted: allowUntrusted);
   }
 }

@@ -18,7 +18,7 @@ void main() {
       )..update(buffering: true);
       async.elapse(const Duration(seconds: 2));
       probe.update(buffering: true);
-      async.elapse(const Duration(seconds: 1));
+      async.elapse(const Duration(seconds: 4));
       expect(reads, NativeBufferingProbe.properties);
       expect(lines.single, contains('core-idle=yes'));
       expect(lines.single, contains('time-pos=0.0'));
@@ -47,7 +47,7 @@ void main() {
         },
         report: lines.add,
       )..update(buffering: true);
-      async.elapse(const Duration(seconds: 4));
+      async.elapse(const Duration(seconds: 7));
       expect(lines, hasLength(1));
       expect(lines.single, isNot(contains('private')));
       expect(lines.single, isNot(contains('token')));

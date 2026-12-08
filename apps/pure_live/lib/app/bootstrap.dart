@@ -318,7 +318,9 @@ abstract final class AppBootstrap {
         http ?? LoggingHttp(IoLiveHttp(proxy: proxy), onFailure: (summary) => AppLog.instance.warning('http', summary));
     final cookies = StoreCookieVault(store.secrets);
     final settings = store.settings;
-    unawaited(PrivateModeManager.instance.attachVaultFile(File('${dataRoot.path}${Platform.pathSeparator}.private_vault.json')));
+    unawaited(
+      PrivateModeManager.instance.attachVaultFile(File('${dataRoot.path}${Platform.pathSeparator}.private_vault.json')),
+    );
     final library = iptvLibrary ?? StoreIptvLibrary(store);
     // Android's system TLS: Twitch's GraphQL fallback.
     final native = AndroidNativeHttp.isAvailable ? AndroidNativeHttp(proxy: proxy) : null;

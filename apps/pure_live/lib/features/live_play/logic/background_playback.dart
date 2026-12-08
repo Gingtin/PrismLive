@@ -808,9 +808,8 @@ class RoomBackgroundPolicy with WidgetsBindingObserver {
     // from the app show as playing, so the foreground service stays.
     final playing = state.isActive || kept;
     final r = controller.room;
-    final privateRoom = r.isPrivate ||
-        SiteIds.descriptorOf(r.platform).isPrivate ||
-        r.effectiveRestriction == LiveRestriction.adult;
+    final privateRoom =
+        r.isPrivate || SiteIds.descriptorOf(r.platform).isPrivate || r.effectiveRestriction == LiveRestriction.adult;
     final wanted = !privateRoom && (playing || status == PlaybackStatus.paused) && continues;
     if (wanted && !_notified) {
       // Only first shown from the foreground: Android 12 and later refuse

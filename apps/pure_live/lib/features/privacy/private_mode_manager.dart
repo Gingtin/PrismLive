@@ -73,7 +73,7 @@ class PrivateModeManager extends ChangeNotifier {
   Future<void> attachVaultFile(File file) async {
     _vaultFile = file;
     try {
-      if (!await file.exists()) return;
+      if (!file.existsSync()) return;
       final decoded = jsonDecode(await file.readAsString());
       if (decoded is! Map<String, dynamic>) return;
       _pinSalt = decoded['salt'] as String?;
@@ -102,6 +102,7 @@ class PrivateModeManager extends ChangeNotifier {
   }
 
   /// Updates background auto-lock preference.
+  // ignore: avoid_positional_boolean_parameters
   void setAutoLockOnBackground(bool enabled) {
     if (_autoLockOnBackground == enabled) return;
     _autoLockOnBackground = enabled;
@@ -110,6 +111,7 @@ class PrivateModeManager extends ChangeNotifier {
   }
 
   /// Updates stealth-mode preference.
+  // ignore: avoid_positional_boolean_parameters
   void setStealthMode(bool enabled) {
     if (_stealthMode == enabled) return;
     _stealthMode = enabled;

@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:live_net/live_net.dart';
 import 'package:live_plugin_runtime/src/sandbox/plugin_security.dart';
@@ -13,9 +14,11 @@ class PluginHostApi {
     String? Function()? cookieProvider,
     LiveHttp? http,
     void Function(String message)? onLog,
-  })  : _cookieProvider = cookieProvider,
-        _http = http ?? IoLiveHttp(),
-        _onLog = onLog ?? _defaultLog;
+  }) : _http = http ?? IoLiveHttp(),
+       _onLog = onLog ?? _defaultLog,
+       // Public named parameter binds private field.
+       // ignore: prefer_initializing_formals
+       _cookieProvider = cookieProvider;
 
   /// Unique plugin identifier for request scoping.
   final String pluginId;
@@ -50,11 +53,11 @@ class PluginHostApi {
     return merged;
   }
 
-  Map<String, String> _sanitizeResponseHeaders(Map<String, String> headers) {
+  Map<String, String> _sanitizeResponseHeaders(Map<String, List<String>> headers) {
     final cleaned = <String, String>{};
     for (final entry in headers.entries) {
       if (entry.key.toLowerCase() == 'set-cookie') continue;
-      cleaned[entry.key] = entry.value;
+      cleaned[entry.key] = entry.value.join(', ');
     }
     return cleaned;
   }
@@ -64,18 +67,11 @@ class PluginHostApi {
   }
 
   /// Sends a sandboxed HTTP GET request.
-  Future<Map<String, dynamic>> httpGet(
-    String url, {
-    Map<String, String>? headers,
-  }) async {
+  Future<Map<String, dynamic>> httpGet(String url, {Map<String, String>? headers}) async {
     final uri = Uri.parse(url);
     DomainWhitelistValidator.assertAllowed(uri, allowedDomains);
 
-    final request = LiveRequest(
-      site: 'plugin:$pluginId',
-      url: uri,
-      headers: _buildHeaders(uri, headers),
-    );
+    final request = LiveRequest(site: 'plugin:$pluginId', url: uri, headers: _buildHeaders(uri, headers));
     final response = await _http.send(request);
 
     return {
@@ -86,11 +82,7 @@ class PluginHostApi {
   }
 
   /// Sends a sandboxed HTTP POST request.
-  Future<Map<String, dynamic>> httpPost(
-    String url, {
-    Map<String, String>? headers,
-    dynamic body,
-  }) async {
+  Future<Map<String, dynamic>> httpPost(String url, {Map<String, String>? headers, dynamic body}) async {
     final uri = Uri.parse(url);
     DomainWhitelistValidator.assertAllowed(uri, allowedDomains);
 

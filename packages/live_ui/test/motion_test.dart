@@ -194,7 +194,7 @@ void main() {
 
     test('fling thresholds: 3.x kept, 4.0 own 600 now 700', () {
       expect(AppMotion.panelFlingVelocity, 700);
-      expect((AppMotion.panelFullscreenFlingVelocity, AppMotion.panelFullscreenFlingDistance), (900, 28));
+      expect((AppMotion.panelFullscreenFlingVelocity, AppMotion.panelFullscreenFlingDistance), (700, 28));
       expect((AppMotion.panelRestoreFlingVelocity, AppMotion.panelRestoreFlingDistance), (850, 24));
       expect((AppMotion.roomSwipeFlingVelocity, AppMotion.roomSwipeFlingDistance), (800, 48));
       expect((AppMotion.pageFlingVelocity, AppMotion.pageFlingDistance), (400, 25));

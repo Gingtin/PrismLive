@@ -244,18 +244,15 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
     final velocity = details.primaryVelocity ?? 0;
     final top = _top.value;
     final height = top.clamp(stops.minimum, stops.maximum);
-    final dismissed = math.max(0.0, stops.minimum - top);
+    final dismissed = math.max(0, stops.minimum - top).toDouble();
     final totalPullDown = _dragStartTop - top;
-    final fastMultiStopFling = velocity >= AppMotion.panelFullscreenFlingVelocity &&
+    final fastMultiStopFling =
+        velocity >= AppMotion.panelFullscreenFlingVelocity &&
         totalPullDown >= AppMotion.panelFullscreenFlingDistance * 2 &&
         top <= stops.minimum + 64;
     if (widget.onPortraitFullscreen != null &&
         (fastMultiStopFling ||
-            panelDragEntersFullscreen(
-              dismissed: dismissed,
-              panelHeight: height,
-              velocity: velocity,
-            ))) {
+            panelDragEntersFullscreen(dismissed: dismissed, panelHeight: height, velocity: velocity))) {
       _enter(stops, velocity: velocity);
       return;
     }
@@ -383,10 +380,7 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
                   right: 0,
                   bottom: 0,
                   height: place.height,
-                  child: Transform.translate(
-                    offset: Offset(0, -place.bottom),
-                    child: sheet!,
-                  ),
+                  child: Transform.translate(offset: Offset(0, -place.bottom), child: sheet),
                 );
               }
               return Positioned(left: 0, right: 0, bottom: 0, height: place.height, child: sheet!);

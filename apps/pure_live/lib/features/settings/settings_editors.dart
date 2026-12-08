@@ -1112,11 +1112,7 @@ class PrivateModeTile extends StatelessWidget {
             obscureText: true,
             maxLength: 6,
             keyboardType: TextInputType.number,
-            decoration: InputDecoration(
-              hintText: '输入 6 位数字 PIN',
-              errorText: error,
-              counterText: '',
-            ),
+            decoration: InputDecoration(hintText: '输入 6 位数字 PIN', errorText: error, counterText: ''),
           ),
           actions: [
             if (manager.hasPin)

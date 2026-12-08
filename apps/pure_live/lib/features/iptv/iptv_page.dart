@@ -369,11 +369,8 @@ class _IptvPageState extends ConsumerState<IptvPage> {
     final importer = _importer;
     if (importer == null) return;
     final result = await _guarded(
-      () => importer.importGuideFromUrl(
-        chosen.url,
-        name: chosen.name,
-        confirmReplace: _confirmFor(IptvImportKind.guide),
-      ),
+      () =>
+          importer.importGuideFromUrl(chosen.url, name: chosen.name, confirmReplace: _confirmFor(IptvImportKind.guide)),
     );
     await _announce(IptvImportKind.guide, result);
   }
@@ -497,7 +494,13 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       final url = preview.subscriptionUrls[i];
       final itemName = preview.subscriptionUrls.length == 1 ? name : '$name #${i + 1}';
       final result = await _guarded(
-        () => importer.importPlaylistFromUrl(url, name: itemName, isPrivate: isPrivate, confirmReplace: _confirmFor(IptvImportKind.playlist), canCommit: canCommit),
+        () => importer.importPlaylistFromUrl(
+          url,
+          name: itemName,
+          isPrivate: isPrivate,
+          confirmReplace: _confirmFor(IptvImportKind.playlist),
+          canCommit: canCommit,
+        ),
       );
       if (!mounted) return;
       await _announce(IptvImportKind.playlist, result);
@@ -507,7 +510,13 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       final m3u = preview.toM3u();
       if (m3u.isNotEmpty) {
         final result = await _guarded(
-          () => importer.importPlaylistText(m3u, name, isPrivate: isPrivate, confirmReplace: _confirmFor(IptvImportKind.playlist), canCommit: canCommit),
+          () => importer.importPlaylistText(
+            m3u,
+            name,
+            isPrivate: isPrivate,
+            confirmReplace: _confirmFor(IptvImportKind.playlist),
+            canCommit: canCommit,
+          ),
         );
         if (!mounted) return;
         await _announce(IptvImportKind.playlist, result);

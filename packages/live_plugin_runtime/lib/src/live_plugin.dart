@@ -53,10 +53,7 @@ class LivePluginSite extends LiveSite {
   }
 
   @override
-  Future<List<String>> getPlayUrls({
-    required LiveRoom detail,
-    required LivePlayQuality quality,
-  }) async {
+  Future<List<String>> getPlayUrls({required LiveRoom detail, required LivePlayQuality quality}) async {
     if (quality.data is List<String>) {
       return quality.data! as List<String>;
     } else if (quality.data is List) {

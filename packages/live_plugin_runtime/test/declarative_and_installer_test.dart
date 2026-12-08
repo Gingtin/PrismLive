@@ -15,55 +15,14 @@ final class _PluginFakeHttp implements LiveHttp {
     sentRequests.add(request);
     final match = responses[request.url.toString()];
     if (match != null) return match;
-    return LiveResponse(
-      status: 404,
-      headers: const {},
-      bodyBytes: utf8.encode('not found'),
-    );
+    return LiveResponse(status: 404, url: request.url, bytes: utf8.encode('not found'));
   }
 
   @override
-  Future<LiveHttpResponse> get(
-    Uri url, {
-    Map<String, String>? headers,
-    Duration? timeout,
-    CancelToken? cancel,
-    String? site,
-  }) async {
-    final res = await send(LiveRequest(site: site ?? 'test', url: url, headers: headers ?? const {}));
-    return LiveHttpResponse(statusCode: res.status, headers: res.headers, bodyBytes: res.bodyBytes);
-  }
+  Future<LiveStreamedResponse> open(LiveRequest request) => throw UnimplementedError();
 
   @override
-  Future<LiveHttpResponse> getBytes(
-    Uri url, {
-    Map<String, String>? headers,
-    Duration? timeout,
-    CancelToken? cancel,
-    String? site,
-  }) => get(url, headers: headers, timeout: timeout, cancel: cancel, site: site);
-
-  @override
-  Future<LiveHttpResponse> post(
-    Uri url, {
-    Object? body,
-    Map<String, String>? headers,
-    Duration? timeout,
-    CancelToken? cancel,
-    String? site,
-  }) async {
-    final res = await send(LiveRequest(site: site ?? 'test', url: url, method: 'POST', headers: headers ?? const {}));
-    return LiveHttpResponse(statusCode: res.status, headers: res.headers, bodyBytes: res.bodyBytes);
-  }
-
-  @override
-  Future<LiveHttpResponse> head(
-    Uri url, {
-    Map<String, String>? headers,
-    Duration? timeout,
-    CancelToken? cancel,
-    String? site,
-  }) => throw UnimplementedError();
+  void close() {}
 }
 
 void main() {
@@ -72,8 +31,11 @@ void main() {
       final fakeHttp = _PluginFakeHttp()
         ..responses['https://api.example.com/room/1001'] = LiveResponse(
           status: 200,
-          headers: const {'set-cookie': 'secret=leak'},
-          bodyBytes: utf8.encode(
+          url: Uri.parse('https://api.example.com/room/1001'),
+          headers: const {
+            'set-cookie': ['secret=leak'],
+          },
+          bytes: utf8.encode(
             jsonEncode({
               'data': {
                 'title': 'Private Show',
@@ -88,8 +50,8 @@ void main() {
         )
         ..responses['https://cdn.example.com/check'] = LiveResponse(
           status: 200,
-          headers: const {},
-          bodyBytes: utf8.encode('{"ok":true}'),
+          url: Uri.parse('https://cdn.example.com/check'),
+          bytes: utf8.encode('{"ok":true}'),
         );
 
       final store = MemoryPluginStore();
@@ -139,7 +101,8 @@ void main() {
 
       final qualities = await site.getPlayQualities(detail: room);
       expect(qualities.single.quality, '1080P');
-      expect(qualities.single.urls.single, 'https://cdn.example.com/1001.m3u8');
+      final urls = await site.getPlayUrls(detail: room, quality: qualities.single);
+      expect(urls.single, 'https://cdn.example.com/1001.m3u8');
 
       // Cookie was sent to authDomains (api.example.com)
       expect(fakeHttp.sentRequests.first.headers['Cookie'], 'session=abc123');
@@ -148,11 +111,10 @@ void main() {
       final hostApi = site.sandbox.hostApi;
       final res = await hostApi.httpGet('https://cdn.example.com/check');
       expect(fakeHttp.sentRequests.last.headers.containsKey('Cookie'), isFalse);
-      expect(res['headers'], isA<Map>());
+      expect(res['headers'], isA<Map<String, Object?>>());
 
       // Dynamic SiteRegistry mount & unmount
-      final registry = SiteRegistry({});
-      registry.registerDynamic(site.id, () => site);
+      final registry = SiteRegistry({})..registerDynamic(site.id, () => site);
       expect(registry.ids, contains('custom_priv'));
       expect(registry.maybeOf('custom_priv'), same(site));
       expect(registry.unregisterDynamic('custom_priv'), isTrue);
@@ -208,7 +170,7 @@ void main() {
 
       // Fresh manager with includePrivate: false only loads pub_site
       final restored = LivePluginManager(store: DirectoryPluginStore(dir));
-      final loadedLocked = await restored.restoreInstalledPlugins(includePrivate: false);
+      final loadedLocked = await restored.restoreInstalledPlugins();
       expect(loadedLocked.map((s) => s.id).toList(), ['pub_site']);
 
       // When unlocked (includePrivate: true), both load

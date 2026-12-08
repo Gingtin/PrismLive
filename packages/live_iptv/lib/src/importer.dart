@@ -232,7 +232,11 @@ final class IptvImporter {
   /// High-availability curated public EPG programme guide presets.
   static const List<({String name, String url, String desc})> curatedEpgPresets = [
     (name: 'suzukua EPG (精选主源 gzip 压缩)', url: 'https://epg.zsdc.eu.org/t.xml.gz', desc: '覆盖央视、各大省市卫视及主要数字频道，体积小加载快'),
-    (name: '112114 EPG (521 频道 gzip 加速)', url: 'https://epg.112114.xyz/pp.xml.gz', desc: '覆盖 521 个频道，体积仅 ~217 KB，国内访问速度快'),
+    (
+      name: '112114 EPG (521 频道 gzip 加速)',
+      url: 'https://epg.112114.xyz/pp.xml.gz',
+      desc: '覆盖 521 个频道，体积仅 ~217 KB，国内访问速度快',
+    ),
     (name: 'fanmingming EPG (备用纯净源)', url: 'https://live.fanmingming.cn/e.xml', desc: '包含央视、卫视、数字电台等节目预告单'),
     (name: 'YanG-1989 EPG (赛事与轮播专用)', url: 'https://iptv.yang-1989.xyz/epg.xml.gz', desc: '适配咪咕体育、赛事与轮播源节目预告'),
   ];
@@ -1022,12 +1026,7 @@ final class IptvImporter {
   }) async {
     IptvImportResult? last;
     for (final url in urls) {
-      final result = await importGuideFromUrl(
-        url,
-        name: name,
-        force: force,
-        confirmReplace: confirmReplace,
-      );
+      final result = await importGuideFromUrl(url, name: name, force: force, confirmReplace: confirmReplace);
       last = result;
       if (result.isImported || result.status == IptvImportStatus.cancelled || result.status == IptvImportStatus.stale) {
         return result;

@@ -9,7 +9,7 @@ import 'package:live_plugin_runtime/src/sandbox/plugin_host_api.dart';
 /// domain whitelisting and isolated cookie injection.
 final class DeclarativeRuleEngine {
   /// Creates a rule engine from parsed [rulesJson].
-  DeclarativeRuleEngine.fromJson(Map<String, dynamic> rulesJson)
+  new fromJson(Map<String, dynamic> rulesJson)
     : defaultHeaders = _stringMap(rulesJson['headers']),
       vars = _stringMap(rulesJson['vars']),
       methods = _parseMethods(rulesJson);
@@ -61,11 +61,7 @@ final class DeclarativeRuleEngine {
   }
 
   /// Executes [funcName] with positional [args] against [hostApi].
-  Future<dynamic> execute(
-    String funcName,
-    List<dynamic> args, {
-    required PluginHostApi hostApi,
-  }) async {
+  Future<dynamic> execute(String funcName, List<dynamic> args, {required PluginHostApi hostApi}) async {
     final rule = methods[funcName];
     if (rule == null) {
       if (funcName == 'getDanmakuConfig') return <String, dynamic>{};
@@ -95,9 +91,7 @@ final class DeclarativeRuleEngine {
       final itemsPath = rule['items']?.toString() ?? r'$';
       final items = _extractByPath(lastPayload, itemsPath);
       if (items is! List) return <dynamic>[];
-      return [
-        for (final item in items) _mapFields(item, listMap, context),
-      ];
+      return [for (final item in items) _mapFields(item, listMap, context)];
     }
 
     final fieldMap = rule['map'];
@@ -120,8 +114,7 @@ final class DeclarativeRuleEngine {
     final url = _interpolate(req['url']?.toString() ?? '', context, hostApi);
     final headers = <String, String>{
       ...defaultHeaders,
-      for (final entry in _stringMap(req['headers']).entries)
-        entry.key: _interpolate(entry.value, context, hostApi),
+      for (final entry in _stringMap(req['headers']).entries) entry.key: _interpolate(entry.value, context, hostApi),
     };
 
     final Map<String, dynamic> response;
@@ -156,11 +149,7 @@ final class DeclarativeRuleEngine {
     return parsed;
   }
 
-  Map<String, dynamic> _mapFields(
-    Object? source,
-    Map<String, dynamic> spec,
-    Map<String, String> context,
-  ) {
+  Map<String, dynamic> _mapFields(Object? source, Map<String, dynamic> spec, Map<String, String> context) {
     final out = <String, dynamic>{};
     for (final entry in spec.entries) {
       out[entry.key] = _evaluateExtractor(source, entry.value, context, null);
@@ -168,12 +157,7 @@ final class DeclarativeRuleEngine {
     return out;
   }
 
-  Object? _evaluateExtractor(
-    Object? source,
-    Object? spec,
-    Map<String, String> context,
-    PluginHostApi? hostApi,
-  ) {
+  Object? _evaluateExtractor(Object? source, Object? spec, Map<String, String> context, PluginHostApi? hostApi) {
     if (spec == null) return null;
     if (spec is bool || spec is num) return spec;
     if (spec is String) {
@@ -184,9 +168,7 @@ final class DeclarativeRuleEngine {
       return hostApi != null ? _interpolate(spec, context, hostApi) : _interpolateSimple(spec, context);
     }
     if (spec is List) {
-      return [
-        for (final item in spec) _evaluateExtractor(source, item, context, hostApi),
-      ];
+      return [for (final item in spec) _evaluateExtractor(source, item, context, hostApi)];
     }
     if (spec is Map<String, dynamic>) {
       if (spec.containsKey('const')) return spec['const'];
@@ -252,7 +234,7 @@ final class DeclarativeRuleEngine {
   Object? _extractByPath(Object? root, String path) {
     if (root == null) return null;
     if (path == r'$') return root;
-    var expr = path.startsWith(r'$.') ? path.substring(2) : path;
+    final expr = path.startsWith(r'$.') ? path.substring(2) : path;
     if (expr.isEmpty) return root;
 
     Object? current = root;

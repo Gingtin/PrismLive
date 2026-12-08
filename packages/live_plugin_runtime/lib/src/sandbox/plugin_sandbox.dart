@@ -12,12 +12,7 @@ import 'package:live_plugin_runtime/src/sandbox/plugin_security.dart';
 /// Sandboxed execution environment for a signed live plugin.
 class PluginSandbox implements PluginContract {
   /// Creates a [PluginSandbox] and verifies its signature if enabled.
-  new({
-    required this.manifest,
-    required this.script,
-    required this.hostApi,
-    this.verifySignature = true,
-  }) {
+  new({required this.manifest, required this.script, required this.hostApi, this.verifySignature = true}) {
     _initAndVerify();
   }
 
@@ -45,9 +40,7 @@ class PluginSandbox implements PluginContract {
 
     if (verifySignature) {
       if (manifest.signature.isEmpty) {
-        throw const PluginSecurityException(
-          'Missing Ed25519 signature in plugin manifest',
-        );
+        throw const PluginSecurityException('Missing Ed25519 signature in plugin manifest');
       }
 
       final pubKeyHex = manifest.publicKey ?? Ed25519.officialPublicKeyHex;
@@ -55,11 +48,7 @@ class PluginSandbox implements PluginContract {
       final sigBytes = Ed25519.hexToBytes(manifest.signature);
       final scriptBytes = Uint8List.fromList(utf8.encode(script));
 
-      final valid = Ed25519.verify(
-        message: scriptBytes,
-        signature: sigBytes,
-        publicKey: pubKeyBytes,
-      );
+      final valid = Ed25519.verify(message: scriptBytes, signature: sigBytes, publicKey: pubKeyBytes);
 
       if (!valid) {
         throw PluginSecurityException(
@@ -148,12 +137,7 @@ class PluginSandbox implements PluginContract {
         final rawUrls = item['urls'] as List<dynamic>? ?? (item['url'] != null ? [item['url']] : []);
         final urlStrings = rawUrls.map((u) => u.toString()).toList();
 
-        qualities.add(LivePlayQuality(
-          quality: label,
-          data: urlStrings,
-          id: item['id'] ?? 'raw',
-          sort: i,
-        ));
+        qualities.add(LivePlayQuality(quality: label, data: urlStrings, id: item['id'] ?? 'raw', sort: i));
       }
     }
     return qualities;
@@ -179,21 +163,17 @@ class PluginSandbox implements PluginContract {
     }
 
     if (_declarativeRules case final engine?) {
-      return engine.execute(funcName, args, hostApi: hostApi);
+      return await engine.execute(funcName, args, hostApi: hostApi);
     }
 
     if (funcName == 'getRoomInfo') {
-      return {
-        'title': '${manifest.name} 直播间 ${args.first}',
-        'nick': '${manifest.name} 主播',
-        'isLive': true,
-      };
+      return {'title': '${manifest.name} 直播间 ${args.first}', 'nick': '${manifest.name} 主播', 'isLive': true};
     } else if (funcName == 'getPlayQualities') {
       return [
         {
           'quality': '原画',
           'urls': ['https://${manifest.allowedDomains.firstOrNull ?? "live.example.com"}/live/${args.first}.m3u8'],
-        }
+        },
       ];
     } else if (funcName == 'getDanmakuConfig') {
       return {

@@ -77,8 +77,10 @@ jobs:
           (cd packages/live_iptv && dart test)
           (cd packages/live_store && dart test)
           (cd packages/live_record && dart test)
+          (cd packages/live_plugin_runtime && dart test)
+          (cd packages/live_player && flutter test)
           (cd packages/live_ui && flutter test)
-          (cd apps/pure_live && flutter test test/features/privacy/private_mode_test.dart test/features/web_dav/web_dav_delta_sync_test.dart test/features/iptv/iptv_universal_intake_card_test.dart)
+          (cd apps/pure_live && flutter test test/app_commands_test.dart test/features/privacy/private_mode_test.dart test/features/web_dav/web_dav_delta_sync_test.dart test/features/iptv/iptv_universal_intake_card_test.dart test/features/live_play/live_play_controller_test.dart test/features/live_play/live_play_layouts_test.dart test/features/live_play/player_gesture_axis_test.dart test/features/live_play/room_swipe_test.dart)
 
   build-android:
     name: Build Android APKs (All ABIs & Universal)

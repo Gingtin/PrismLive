@@ -262,9 +262,7 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
       _trace('horizontal');
       return;
     }
-    if (widget.onSwipeUp != null &&
-        details.localPosition.dy >= size.height - portraitRestoreZone &&
-        movement.dy <= 0) {
+    if (widget.onSwipeUp != null && details.localPosition.dy >= size.height - portraitRestoreZone && movement.dy <= 0) {
       _restoring = 0;
       _trace('restore-panel');
       return;

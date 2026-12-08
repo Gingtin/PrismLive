@@ -1,7 +1,6 @@
 import 'dart:convert';
-import 'dart:typed_data';
-
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:live_net/live_net.dart';
 import 'package:live_plugin_runtime/src/crypto/ed25519.dart';
@@ -18,15 +17,15 @@ typedef PluginCookieProvider = String? Function(String pluginId);
 /// Central manager for loading, verifying, installing, and maintaining live plugins.
 class LivePluginManager {
   /// Creates a [LivePluginManager].
-  new({
-    LiveHttp? http,
-    PluginStore? store,
-    PluginCookieProvider? cookieProvider,
-    void Function(String message)? onLog,
-  })  : _http = http ?? IoLiveHttp(),
-        _store = store,
-        _cookieProvider = cookieProvider,
-        _onLog = onLog ?? ((_) {});
+  new({LiveHttp? http, PluginStore? store, PluginCookieProvider? cookieProvider, void Function(String message)? onLog})
+    : _http = http ?? IoLiveHttp(),
+      // Public named parameter binds private field.
+      // ignore: prefer_initializing_formals
+      _store = store,
+      // Public named parameter binds private field.
+      // ignore: prefer_initializing_formals
+      _cookieProvider = cookieProvider,
+      _onLog = onLog ?? ((_) {});
 
   final LiveHttp _http;
   final PluginStore? _store;
@@ -50,11 +49,7 @@ class LivePluginManager {
   ///
   /// If verification fails and an older verified version exists in cache,
   /// this method logs a security warning and safely retains the cached version.
-  LivePluginSite loadPlugin({
-    required PluginManifest manifest,
-    required String script,
-    bool verifySignature = true,
-  }) {
+  LivePluginSite loadPlugin({required PluginManifest manifest, required String script, bool verifySignature = true}) {
     final pluginId = manifest.id.trim().toLowerCase();
     final hostApi = PluginHostApi(
       pluginId: pluginId,
@@ -93,11 +88,7 @@ class LivePluginManager {
   /// Installs and persists a [bundle].
   Future<LivePluginSite> installBundle(PluginBundle bundle, {bool verifySignature = true}) async {
     final effectiveVerify = verifySignature && !bundle.allowUntrusted;
-    final site = loadPlugin(
-      manifest: bundle.manifest,
-      script: bundle.script,
-      verifySignature: effectiveVerify,
-    );
+    final site = loadPlugin(manifest: bundle.manifest, script: bundle.script, verifySignature: effectiveVerify);
     _bundles[bundle.manifest.id.trim().toLowerCase()] = bundle;
     await _store?.saveBundle(bundle);
     return site;
@@ -130,7 +121,7 @@ class LivePluginManager {
       userMarkedPrivate: userMarkedPrivate,
       allowUntrusted: allowUntrusted,
     );
-    return installBundle(bundle, verifySignature: verifySignature);
+    return await installBundle(bundle, verifySignature: verifySignature);
   }
 
   /// Downloads and installs a plugin from an HTTPS [url].
@@ -148,7 +139,7 @@ class LivePluginManager {
       userMarkedPrivate: userMarkedPrivate,
       allowUntrusted: allowUntrusted,
     );
-    return installBundle(bundle, verifySignature: verifySignature);
+    return await installBundle(bundle, verifySignature: verifySignature);
   }
 
   /// Unloads an active plugin from memory without deleting persisted bundle.

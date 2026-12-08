@@ -20,14 +20,14 @@ import 'package:pure_live/features/privacy/room_visibility.dart';
 ///   never touching the public account database or disk secrets.
 final class PluginHostController extends ChangeNotifier {
   /// Creates the controller.
-  new({
-    required LiveHttp http,
-    required SiteRegistry sites,
-    required SecretStore secrets,
-    required Directory dataRoot,
-  })  : _sites = sites,
-        _secrets = secrets,
-        _store = DirectoryPluginStore(Directory('${dataRoot.path}${Platform.pathSeparator}plugins')) {
+  new({required LiveHttp http, required SiteRegistry sites, required SecretStore secrets, required Directory dataRoot})
+    : _store = DirectoryPluginStore(Directory('${dataRoot.path}${Platform.pathSeparator}plugins')),
+      // Public named parameter binds private field.
+      // ignore: prefer_initializing_formals
+      _sites = sites,
+      // Public named parameter binds private field.
+      // ignore: prefer_initializing_formals
+      _secrets = secrets {
     _manager = LivePluginManager(
       http: http,
       store: _store,
@@ -83,9 +83,7 @@ final class PluginHostController extends ChangeNotifier {
     final id = pluginId.trim().toLowerCase();
     final key = _cookieKey(id);
     final clean = cookie.trim();
-    final bundle = _manager.installedBundles
-        .where((b) => b.manifest.id.trim().toLowerCase() == id)
-        .firstOrNull;
+    final bundle = _manager.installedBundles.where((b) => b.manifest.id.trim().toLowerCase() == id).firstOrNull;
     if (bundle?.effectivePrivate ?? false) {
       if (clean.isEmpty) {
         PrivateModeManager.instance.storeSandboxedToken(key, '');
@@ -95,7 +93,7 @@ final class PluginHostController extends ChangeNotifier {
     } else {
       if (clean.isEmpty) {
         _publicCookies.remove(key);
-        await _secrets.delete(key);
+        await _secrets.write(key, null);
       } else {
         _publicCookies[key] = clean;
         await _secrets.write(key, clean);
@@ -121,7 +119,7 @@ final class PluginHostController extends ChangeNotifier {
       if (bundle != null && bundle.effectivePrivate) {
         DynamicPrivateRegistry.register(site.id);
       } else {
-        final saved = await _secrets.read(_cookieKey(site.id));
+        final saved = _secrets.read(_cookieKey(site.id));
         if (saved != null && saved.isNotEmpty) {
           _publicCookies[_cookieKey(site.id)] = saved;
         }
@@ -176,7 +174,7 @@ final class PluginHostController extends ChangeNotifier {
     final id = pluginId.trim().toLowerCase();
     _sites.unregisterDynamic(id);
     _publicCookies.remove(_cookieKey(id));
-    await _secrets.delete(_cookieKey(id));
+    await _secrets.write(_cookieKey(id), null);
     await _manager.uninstallPlugin(id);
     notifyListeners();
   }

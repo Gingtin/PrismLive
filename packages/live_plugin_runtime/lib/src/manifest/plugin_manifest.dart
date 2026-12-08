@@ -53,10 +53,7 @@ class PluginManifest {
     final rawAliases = json['aliases'] as List<dynamic>? ?? [];
     final aliases = rawAliases.map((a) => a.toString()).toList();
     final rawAuthDomains = json['authDomains'] as List<dynamic>? ?? [];
-    final authDomains = rawAuthDomains
-        .map((d) => d.toString().toLowerCase())
-        .where((d) => d.isNotEmpty)
-        .toList();
+    final authDomains = rawAuthDomains.map((d) => d.toString().toLowerCase()).where((d) => d.isNotEmpty).toList();
 
     return PluginManifest(
       id: json['id'] as String? ?? '',

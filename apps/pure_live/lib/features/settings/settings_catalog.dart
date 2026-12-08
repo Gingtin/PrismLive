@@ -1146,9 +1146,17 @@ List<SettingsEntry> _build() {
       Settings.liveBufferProfile,
       Icons.tune_rounded,
       () => [
-        (value: 'ultra_low', label: i18n('buffer_profile_ultra_low'), description: i18n('buffer_profile_ultra_low_desc')),
+        (
+          value: 'ultra_low',
+          label: i18n('buffer_profile_ultra_low'),
+          description: i18n('buffer_profile_ultra_low_desc'),
+        ),
         (value: 'balanced', label: i18n('buffer_profile_balanced'), description: i18n('buffer_profile_balanced_desc')),
-        (value: 'anti_stall', label: i18n('buffer_profile_anti_stall'), description: i18n('buffer_profile_anti_stall_desc')),
+        (
+          value: 'anti_stall',
+          label: i18n('buffer_profile_anti_stall'),
+          description: i18n('buffer_profile_anti_stall_desc'),
+        ),
       ],
       desc: 'live_buffer_profile_desc',
       keywords: ['缓冲', '延迟', '卡顿', 'buffer', 'profile'],

@@ -498,7 +498,9 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     final controller = _controller = runtime.controller;
     _autoRoomSwitch?.setRoom(controller.room, automatic: automatic);
     controller.addListener(_syncAutoRoomSwitch);
-    _autoRoomStates = runtime.session.states.distinct((a, b) => a.status == b.status && a.error == b.error).listen((_) => _syncAutoRoomSwitch());
+    _autoRoomStates = runtime.session.states
+        .distinct((a, b) => a.status == b.status && a.error == b.error)
+        .listen((_) => _syncAutoRoomSwitch());
     _syncAutoRoomSwitch();
     _orientation = runtime.orientation;
     _reconnect = runtime.reconnect;
@@ -851,10 +853,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     });
     _restorePortrait = false;
     _sidewaysBefore = mounted && MediaQuery.orientationOf(context) == Orientation.landscape;
-    await Future.wait([
-      SystemUiVisibility.fullscreen(),
-      ScreenOrientation.portrait(),
-    ]);
+    await Future.wait([SystemUiVisibility.fullscreen(), ScreenOrientation.portrait()]);
   }
 
   /// The window went into or out of the screen's full screen by itself

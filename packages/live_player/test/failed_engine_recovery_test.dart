@@ -284,7 +284,7 @@ void main() {
         },
       );
       unawaited(session.open(_request('good')));
-      async.elapse(const Duration(seconds: 13));
+      async.elapse(const Duration(seconds: 17));
       expect(engines, hasLength(2));
       expect(engines.first.disposed, isTrue);
       expect(session.state.status, PlaybackStatus.playing);

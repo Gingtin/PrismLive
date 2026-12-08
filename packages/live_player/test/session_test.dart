@@ -449,7 +449,7 @@ void main() {
       async.elapse(const Duration(seconds: 8));
       // Repeated notifications keep the first deadline.
       engine.emit(const EngineBuffering(buffering: true));
-      async.elapse(const Duration(seconds: 5));
+      async.elapse(const Duration(seconds: 9));
       expect(engine.opens.last.uri.host, 'b.example');
     });
   });
@@ -463,8 +463,8 @@ void main() {
       async.elapse(const Duration(seconds: 6));
       // Still on first line (_a), has not aborted/failed over to _b
       expect(engine.opens.last.uri.host, 'a.example');
-      // After reaching 12s total (6 + 7 = 13s), it recovers
-      async.elapse(const Duration(seconds: 7));
+      // After reaching 16s total (6 + 11 = 17s), it recovers
+      async.elapse(const Duration(seconds: 11));
       expect(engine.opens.last.uri.host, 'b.example');
     });
   });
@@ -874,9 +874,9 @@ void main() {
         engine.playing();
         expect((session.state.status, session.state.recovery), (PlaybackStatus.buffering, 1));
         expect(refreshes, 0);
-        // Twelve seconds without progress: the recovery acts, still the
+        // Sixteen seconds without progress: the recovery acts, still the
         // first attempt.
-        async.elapse(const Duration(seconds: 5));
+        async.elapse(const Duration(seconds: 9));
         expect(refreshes, 1);
         expect(engine.opens, hasLength(2));
         // The reopened source says it plays at once (mpv: not paused); that
@@ -1059,7 +1059,7 @@ void main() {
         stuck();
         final ticker = Timer.periodic(const Duration(seconds: 1), (_) => engine.emit(EnginePosition(engine.position)));
         addTearDown(ticker.cancel);
-        async.elapse(const Duration(seconds: 11));
+        async.elapse(const Duration(seconds: 15));
         expect((session.state.status, engine.opens.length), (PlaybackStatus.buffering, 1));
         async.elapse(const Duration(seconds: 2));
         expect(engine.opens, hasLength(2));

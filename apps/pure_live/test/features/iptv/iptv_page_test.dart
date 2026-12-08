@@ -273,7 +273,11 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(root);
     await _settle(tester);
-    expect(h.http.requests, hasLength(2), reason: 'reopening settings keeps the saved default');
+    expect(h.http.requests, [
+      IptvImporter.hotPlaylistUrl,
+      ...IptvImporter.hotPlaylistFallbacks,
+      IptvImporter.hotPlaylistUrl,
+    ], reason: 'reopening settings keeps the saved default');
     expect(find.byKey(const ValueKey('iptv-default-playlist-failed')), findsNothing);
   });
 

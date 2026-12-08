@@ -94,100 +94,92 @@ class IptvDialogTitle extends StatelessWidget {
 /// Asks where an import of [kind] reads from (3.x's "本地导入 / 网络导入"
 /// dialog without buttons, plus pasted text for playlists and the default
 /// guide for guides; each option says what it takes).
-Future<IptvImportOrigin?> chooseImportOrigin(BuildContext context, IptvImportKind kind) =>
-    showAppDialog<IptvImportOrigin>(
-      context: context,
-      builder: (dialogContext) {
-        final scheme = Theme.of(dialogContext).colorScheme;
-        final playlist = kind == IptvImportKind.playlist;
-        Widget option(IptvImportOrigin origin, IconData icon, String title, String subtitle) => InkWell(
-          key: ValueKey('iptv-origin-${origin.name}'),
-          onTap: () => Navigator.pop(dialogContext, origin),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 64),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-              child: Row(
-                children: [
-                  Icon(icon, size: 24, color: scheme.primary),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(title, style: dialogContext.textStyles.t15.emphasis),
-                        const SizedBox(height: 2),
-                        Text(subtitle, style: dialogContext.textStyles.t13.copyWith(color: scheme.onSurfaceVariant)),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-        // The one dialog (U.1d): options with what each takes; a tap picks one
-        // (3.x had no buttons).
-        return AppDialog(
-          title: i18n(playlist ? 'dialog_import_playlist_title' : 'dialog_import_epg_title'),
-          icon: playlist ? AppIcons.playlistAdd : AppIcons.importGuide,
-          contentPadding: EdgeInsets.zero,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
+Future<IptvImportOrigin?> chooseImportOrigin(
+  BuildContext context,
+  IptvImportKind kind,
+) => showAppDialog<IptvImportOrigin>(
+  context: context,
+  builder: (dialogContext) {
+    final scheme = Theme.of(dialogContext).colorScheme;
+    final playlist = kind == IptvImportKind.playlist;
+    Widget option(IptvImportOrigin origin, IconData icon, String title, String subtitle) => InkWell(
+      key: ValueKey('iptv-origin-${origin.name}'),
+      onTap: () => Navigator.pop(dialogContext, origin),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 64),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+          child: Row(
             children: [
-              option(
-                IptvImportOrigin.file,
-                playlist ? AppIcons.localPlaylistFile : AppIcons.localGuideFile,
-                i18n('local_import'),
-                i18n(playlist ? 'iptv_origin_file_playlist' : 'iptv_origin_file_guide'),
+              Icon(icon, size: 24, color: scheme.primary),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(title, style: dialogContext.textStyles.t15.emphasis),
+                    const SizedBox(height: 2),
+                    Text(subtitle, style: dialogContext.textStyles.t13.copyWith(color: scheme.onSurfaceVariant)),
+                  ],
+                ),
               ),
-              option(
-                IptvImportOrigin.network,
-                playlist ? AppIcons.networkSource : AppIcons.networkGuide,
-                i18n('network_import'),
-                i18n(playlist ? 'iptv_origin_network_playlist' : 'iptv_origin_network_guide'),
-              ),
-              if (playlist) ...[
-                option(IptvImportOrigin.presets, AppIcons.settingsPreferPlatform, '精选预设源', '央视与各大卫视（每日测速）、赛事与精选源'),
-                option(
-                  IptvImportOrigin.batch,
-                  AppIcons.batchSources,
-                  i18n('iptv_origin_batch'),
-                  i18n('iptv_origin_batch_desc'),
-                ),
-                option(
-                  IptvImportOrigin.text,
-                  AppIcons.pasteText,
-                  i18n('iptv_origin_text'),
-                  i18n('iptv_origin_text_desc'),
-                ),
-                if (PrivateModeManager.instance.isUnlocked)
-                  option(
-                    IptvImportOrigin.privateSubscription,
-                    Icons.shield_outlined,
-                    i18n('iptv_origin_private_subscription'),
-                    i18n('iptv_origin_private_subscription_desc'),
-                  ),
-              ] else ...[
-                option(
-                  IptvImportOrigin.defaultGuide,
-                  AppIcons.guide,
-                  i18n('iptv_default_guide'),
-                  i18n('iptv_default_guide_desc'),
-                ),
-                option(
-                  IptvImportOrigin.epgPresets,
-                  AppIcons.settingsPreferPlatform,
-                  '精选 EPG 节目单',
-                  '多源容灾、gzip 压缩高速节目预告单',
-                ),
-              ],
             ],
           ),
-        );
-      },
+        ),
+      ),
     );
+    // The one dialog (U.1d): options with what each takes; a tap picks one
+    // (3.x had no buttons).
+    return AppDialog(
+      title: i18n(playlist ? 'dialog_import_playlist_title' : 'dialog_import_epg_title'),
+      icon: playlist ? AppIcons.playlistAdd : AppIcons.importGuide,
+      contentPadding: EdgeInsets.zero,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          option(
+            IptvImportOrigin.file,
+            playlist ? AppIcons.localPlaylistFile : AppIcons.localGuideFile,
+            i18n('local_import'),
+            i18n(playlist ? 'iptv_origin_file_playlist' : 'iptv_origin_file_guide'),
+          ),
+          option(
+            IptvImportOrigin.network,
+            playlist ? AppIcons.networkSource : AppIcons.networkGuide,
+            i18n('network_import'),
+            i18n(playlist ? 'iptv_origin_network_playlist' : 'iptv_origin_network_guide'),
+          ),
+          if (playlist) ...[
+            option(IptvImportOrigin.presets, AppIcons.settingsPreferPlatform, '精选预设源', '央视与各大卫视（每日测速）、赛事与精选源'),
+            option(
+              IptvImportOrigin.batch,
+              AppIcons.batchSources,
+              i18n('iptv_origin_batch'),
+              i18n('iptv_origin_batch_desc'),
+            ),
+            option(IptvImportOrigin.text, AppIcons.pasteText, i18n('iptv_origin_text'), i18n('iptv_origin_text_desc')),
+            if (PrivateModeManager.instance.isUnlocked)
+              option(
+                IptvImportOrigin.privateSubscription,
+                Icons.shield_outlined,
+                i18n('iptv_origin_private_subscription'),
+                i18n('iptv_origin_private_subscription_desc'),
+              ),
+          ] else ...[
+            option(
+              IptvImportOrigin.defaultGuide,
+              AppIcons.guide,
+              i18n('iptv_default_guide'),
+              i18n('iptv_default_guide_desc'),
+            ),
+            option(IptvImportOrigin.epgPresets, AppIcons.settingsPreferPlatform, '精选 EPG 节目单', '多源容灾、gzip 压缩高速节目预告单'),
+          ],
+        ],
+      ),
+    );
+  },
+);
 
 /// The default [IptvFilePicker]: the path of the file, checked to exist.
 Future<File?> askForFilePath(BuildContext context, IptvImportKind kind) => showAppDialog<File>(
