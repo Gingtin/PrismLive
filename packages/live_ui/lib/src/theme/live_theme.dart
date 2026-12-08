@@ -251,14 +251,23 @@ final class LiveTheme {
     var scheme = colorScheme;
     if (isDark && scheme != null) scheme = scheme.copyWith(error: darkDynamicError);
     final seed = primaryColor;
-    if (scheme == null && seed != null && (schemeVariant != null || (isDark && pureBlack))) {
+    if (scheme == null && seed != null && (schemeVariant != null || isDark)) {
       scheme = ColorScheme.fromSeed(
         seedColor: seed,
         brightness: brightness,
         dynamicSchemeVariant: schemeVariant ?? DynamicSchemeVariant.tonalSpot,
       );
     }
-    if (isDark && pureBlack && scheme != null) scheme = LivePureBlack.apply(scheme);
+    if (isDark && scheme != null) {
+      if (pureBlack) {
+        scheme = LivePureBlack.apply(scheme);
+      } else if (colorScheme == null) {
+        scheme = scheme.copyWith(
+          surface: PureLiveTokens.darkCinema.cinemaSurface,
+          surfaceContainer: PureLiveTokens.darkCinema.surfaceElevated,
+        );
+      }
+    }
     final textTheme = _textTheme(isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme);
     final base = ThemeData(
       brightness: brightness,
@@ -269,9 +278,10 @@ final class LiveTheme {
       primaryTextTheme: textTheme,
     );
     final colors = base.colorScheme;
-    final tokens = isDark
+    final baseTokens = isDark
         ? (pureBlack ? PureLiveTokens.oledBlack : PureLiveTokens.darkCinema)
         : PureLiveTokens.cleanLight;
+    final tokens = baseTokens.copyWith(accentColor: colors.primary);
     return base.copyWith(
       extensions: <ThemeExtension<dynamic>>[tokens],
       splashFactory: NoSplash.splashFactory,

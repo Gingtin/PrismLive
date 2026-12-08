@@ -9,32 +9,40 @@ import 'package:flutter/material.dart';
 final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
   /// Creates a tokens instance.
   const new({
-    this.cardRadius = 12,
-    this.cardSpacing = 8,
-    this.cinemaSurface = const Color(0xFF0F0F14),
-    this.accentColor = const Color(0xFF6750A4),
+    this.cardRadius = 14,
+    this.cardSpacing = 12,
+    this.cinemaSurface = const Color(0xFF0B0C10),
+    this.surfaceElevated = const Color(0xFF14161D),
+    this.cardBorderSubtle = const Color(0x14FFFFFF),
+    this.coverScrimBottom = const Color(0x99000000),
+    this.accentColor = const Color(0xFF38BDF8),
     this.hudScrim = const Color(0x99000000),
     this.hudBorderHighlight = const Color(0x26FFFFFF),
     this.animationFast = const Duration(milliseconds: 150),
     this.animationMedium = const Duration(milliseconds: 300),
   });
 
-  /// Dark Cinema Mode (Default).
-  static const darkCinema = PureLiveTokens(
-    accentColor: Color(0xFFD0BCFF),
-  );
+  /// Dark Cinema Mode (Default obsidian cinema palette).
+  static const darkCinema = PureLiveTokens();
 
   /// OLED True Black Mode (Maximum power saving and contrast).
   static const oledBlack = PureLiveTokens(
     cinemaSurface: Color(0xFF000000),
-    accentColor: Color(0xFFD0BCFF),
+    surfaceElevated: Color(0xFF0E0E10),
+    cardBorderSubtle: Color(0x24FFFFFF),
+    coverScrimBottom: Color(0xB3000000),
+    accentColor: Color(0xFF38BDF8),
     hudScrim: Color(0xCC000000),
     hudBorderHighlight: Color(0x33FFFFFF),
   );
 
   /// Clean Light Mode.
   static const cleanLight = PureLiveTokens(
-    cinemaSurface: Color(0xFFF7F8FA),
+    cinemaSurface: Color(0xFFF5F6F8),
+    surfaceElevated: Color(0xFFFFFFFF),
+    cardBorderSubtle: Color(0x14000000),
+    coverScrimBottom: Color(0x80000000),
+    accentColor: Color(0xFF0284C7),
     hudScrim: Color(0x66000000),
     hudBorderHighlight: Color(0x1F000000),
   );
@@ -45,10 +53,19 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
   /// Spacing between grid cards.
   final double cardSpacing;
 
-  /// Ground surface color (cinema dark or pure OLED black).
+  /// Ground surface color (cinema obsidian dark, pure OLED black, or clean light).
   final Color cinemaSurface;
 
-  /// Primary theme accent color.
+  /// Elevated surface color for containers, sheets, and hover states.
+  final Color surfaceElevated;
+
+  /// Subtle 1px hairline border around frameless poster covers.
+  final Color cardBorderSubtle;
+
+  /// Bottom gradient scrim over poster covers for crisp corner badge contrast.
+  final Color coverScrimBottom;
+
+  /// Primary theme accent color (synced with [ColorScheme.primary] in [LiveTheme]).
   final Color accentColor;
 
   /// Scrim overlay behind HUD controls.
@@ -105,6 +122,9 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
     double? cardRadius,
     double? cardSpacing,
     Color? cinemaSurface,
+    Color? surfaceElevated,
+    Color? cardBorderSubtle,
+    Color? coverScrimBottom,
     Color? accentColor,
     Color? hudScrim,
     Color? hudBorderHighlight,
@@ -114,6 +134,9 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
     cardRadius: cardRadius ?? this.cardRadius,
     cardSpacing: cardSpacing ?? this.cardSpacing,
     cinemaSurface: cinemaSurface ?? this.cinemaSurface,
+    surfaceElevated: surfaceElevated ?? this.surfaceElevated,
+    cardBorderSubtle: cardBorderSubtle ?? this.cardBorderSubtle,
+    coverScrimBottom: coverScrimBottom ?? this.coverScrimBottom,
     accentColor: accentColor ?? this.accentColor,
     hudScrim: hudScrim ?? this.hudScrim,
     hudBorderHighlight: hudBorderHighlight ?? this.hudBorderHighlight,
@@ -128,6 +151,9 @@ final class PureLiveTokens extends ThemeExtension<PureLiveTokens> {
       cardRadius: cardRadius + (other.cardRadius - cardRadius) * t,
       cardSpacing: cardSpacing + (other.cardSpacing - cardSpacing) * t,
       cinemaSurface: Color.lerp(cinemaSurface, other.cinemaSurface, t)!,
+      surfaceElevated: Color.lerp(surfaceElevated, other.surfaceElevated, t)!,
+      cardBorderSubtle: Color.lerp(cardBorderSubtle, other.cardBorderSubtle, t)!,
+      coverScrimBottom: Color.lerp(coverScrimBottom, other.coverScrimBottom, t)!,
       accentColor: Color.lerp(accentColor, other.accentColor, t)!,
       hudScrim: Color.lerp(hudScrim, other.hudScrim, t)!,
       hudBorderHighlight: Color.lerp(hudBorderHighlight, other.hudBorderHighlight, t)!,

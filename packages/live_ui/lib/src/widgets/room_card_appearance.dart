@@ -151,7 +151,7 @@ final class RoomCardAppearance {
   }
 
   /// Default corner radius.
-  static const double defaultCornerRadius = 20;
+  static const double defaultCornerRadius = 14;
 
   /// Smallest corner radius.
   static const double minCornerRadius = 0;

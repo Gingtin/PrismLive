@@ -6,6 +6,7 @@ import 'package:live_ui/src/icons/platform_logo.dart';
 import 'package:live_ui/src/scope.dart';
 import 'package:live_ui/src/theme/live_colors.dart';
 import 'package:live_ui/src/theme/live_theme.dart';
+import 'package:live_ui/src/theme/pure_live_tokens.dart';
 import 'package:live_ui/src/theme/text_styles.dart';
 import 'package:live_ui/src/theme/tv_colors.dart';
 import 'package:live_ui/src/widgets/avatar.dart';
@@ -127,9 +128,10 @@ class _LiveRoomCardState extends State<LiveRoomCard> {
     final keyboard = FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
     final parts = _Parts(card: widget, theme: theme, words: LiveUiScope.of(context).strings);
     final cover = appearance.layout == RoomCardLayout.cover;
+    final restingColor = cover ? Colors.transparent : LiveRoomCardColors.surface(scheme, theme.brightness);
     final card = Material(
       key: const ValueKey('room-card-surface'),
-      color: _hovered ? scheme.surfaceContainerHigh : LiveRoomCardColors.surface(scheme, theme.brightness),
+      color: _hovered ? scheme.surfaceContainerHigh : restingColor,
       shape: RoundedRectangleBorder(borderRadius: radius),
       child: InkWell(
         borderRadius: radius,
@@ -417,38 +419,66 @@ final class _Parts {
       textScaler: MediaQuery.textScalerOf(context),
       fontSizes: LiveFontSizes.of(theme.textTheme),
     );
+    final tokens = theme.extension<PureLiveTokens>() ??
+        (theme.brightness == Brightness.dark ? PureLiveTokens.darkCinema : PureLiveTokens.cleanLight);
+    final showProxy = data.proxyMode != null && data.proxyMode != ProxyBadgeMode.direct;
+    final hasTopLeft = showPlatform || card.followed || showProxy || data.isPrivate;
     return Column(
       key: const ValueKey('room-card-cover-layout'),
       mainAxisSize: MainAxisSize.min,
       children: [
         AspectRatio(
           aspectRatio: 16 / 9,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // The only clip of the card (U.4a, performance).
-              ClipRRect(borderRadius: radius, child: coverImage()),
-              if (data.isOffline && !card.statusPending)
-                DecoratedBox(
-                  key: const ValueKey('room-card-offline-dim'),
-                  decoration: BoxDecoration(color: LiveRoomCardColors.offlineDim, borderRadius: radius),
-                ),
-              if (showPlatform || card.followed)
+          child: DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              border: Border.all(color: tokens.cardBorderSubtle),
+            ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // The only clip of the card (U.4a, performance).
+                ClipRRect(borderRadius: radius, child: coverImage()),
                 Positioned(
-                  left: 8,
-                  top: 8,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: 4,
-                    children: [
-                      if (showPlatform) platformChip(),
-                      if (card.followed) followedMark(),
-                      if (data.proxyMode != null && data.proxyMode != ProxyBadgeMode.direct)
-                        ProxyBadge(mode: data.proxyMode!, compact: true),
-                      if (data.isPrivate) PrivateBadge(label: words.privateContent, compact: true),
-                    ],
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 48,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      key: const ValueKey('room-card-cover-scrim'),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.vertical(bottom: Radius.circular(appearance.cornerRadius)),
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Colors.transparent, tokens.coverScrimBottom],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
+                if (data.isOffline && !card.statusPending)
+                  DecoratedBox(
+                    key: const ValueKey('room-card-offline-dim'),
+                    decoration: BoxDecoration(color: LiveRoomCardColors.offlineDim, borderRadius: radius),
+                  ),
+                if (hasTopLeft)
+                  Positioned(
+                    left: 8,
+                    top: 8,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 4,
+                      children: [
+                        if (showPlatform) platformChip(),
+                        if (card.followed) followedMark(),
+                        if (showProxy) ProxyBadge(mode: data.proxyMode!, compact: true),
+                        if (data.isPrivate) PrivateBadge(label: words.privateContent, compact: true),
+                      ],
+                    ),
+                  ),
               if (showReplay)
                 Positioned(
                   right: card.showDelete ? 48 : 8,
@@ -472,14 +502,15 @@ final class _Parts {
                   ),
                 ),
               if (statusChip != null) Positioned(right: 8, bottom: 8, child: statusChip),
-              if (card.showDelete) Positioned(right: 0, top: 0, child: deleteButton(onCover: true)),
-            ],
+                if (card.showDelete) Positioned(right: 0, top: 0, child: deleteButton(onCover: true)),
+              ],
+            ),
           ),
         ),
         SizedBox(
           height: captionHeight,
           child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: dense ? 10 : 12),
+            padding: EdgeInsets.symmetric(horizontal: dense ? 4 : 6),
             child: Row(
               children: [
                 if (appearance.showAvatar) ...[avatar(), SizedBox(width: dense ? 8 : 12)],

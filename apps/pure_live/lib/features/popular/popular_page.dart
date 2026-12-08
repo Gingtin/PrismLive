@@ -12,7 +12,6 @@ import 'package:pure_live/features/home/home_menu.dart';
 import 'package:pure_live/features/home/menu_button.dart';
 import 'package:pure_live/features/popular/popular_catalog.dart';
 import 'package:pure_live/features/popular/popular_grid.dart';
-import 'package:pure_live/features/popular/widgets/pinned_dock.dart';
 import 'package:pure_live/features/popular/widgets/source_picker_sheet.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
@@ -202,23 +201,6 @@ class _PopularPageState extends ConsumerState<PopularPage> with TickerProviderSt
     final phoneTab = showsHomeBarButtons(context, inHome: widget.route.inHome);
     final tabs = _tabs;
 
-    const defaultPinned = [
-      SiteIds.bilibili,
-      SiteIds.douyu,
-      SiteIds.huya,
-      SiteIds.douyin,
-      SiteIds.twitch,
-      SiteIds.youtube,
-      SiteIds.iptv,
-    ];
-    final pinnedIds = <String>[
-      for (final p in defaultPinned) if (ids.contains(p)) p,
-    ];
-    for (final id in ids) {
-      if (pinnedIds.length >= 7) break;
-      if (!pinnedIds.contains(id)) pinnedIds.add(id);
-    }
-
     return Scaffold(
       appBar: hidesHomeBar(context, inHome: widget.route.inHome)
           ? null
@@ -282,25 +264,10 @@ class _PopularPageState extends ConsumerState<PopularPage> with TickerProviderSt
               buttonIcon: AppIcons.platformSettings,
               onButtonPressed: () => unawaited(AppNavigator.toNamed<void>(RoutePath.kSettingsHotAreas)),
             )
-          : Column(
-              children: [
-                PinnedDock(
-                  pinnedIds: pinnedIds,
-                  selectedId: _current ?? (ids.isNotEmpty ? ids.first : ''),
-                  onSelect: (id) {
-                    final index = ids.indexOf(id);
-                    if (index >= 0) tabs.animateTo(index);
-                  },
-                  onOpenPicker: _pickPlatform,
-                ),
-                Expanded(
-                  child: TabBarView(
-                    controller: tabs,
-                    physics: const PureLivePageScrollPhysics(),
-                    children: [for (final id in ids) PopularPlatformView(key: ValueKey('popular-$id'), platform: id)],
-                  ),
-                ),
-              ],
+          : TabBarView(
+              controller: tabs,
+              physics: const PureLivePageScrollPhysics(),
+              children: [for (final id in ids) PopularPlatformView(key: ValueKey('popular-$id'), platform: id)],
             ),
     );
   }

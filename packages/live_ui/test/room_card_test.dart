@@ -32,6 +32,9 @@ void main() {
         expect(RoomCardAppearance.presetOf(appearance), preset);
       }
       expect(RoomCardAppearance.presetOf(RoomCardAppearance.standard.copyWith(cornerRadius: 3)), RoomCardPreset.custom);
+      expect(RoomCardAppearance.defaultCornerRadius, 14);
+      expect(RoomCardAppearance.standard.cornerRadius, 14);
+      expect(RoomCardAppearance.fromJson(const {'cornerRadius': 20}).cornerRadius, 20);
       expect(RoomCardAppearance.standard.copyWith(cornerRadius: 99).cornerRadius, 32);
       expect(
         RoomCardAppearance.standard.withPlatformBadgeMode(RoomCardPlatformBadgeMode.always).platformBadgeMode,

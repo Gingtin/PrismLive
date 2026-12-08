@@ -117,20 +117,30 @@ void main() {
       expect(find.text('新闻联播'), findsOneWidget);
     });
 
-    testWidgets('c3: colour roles in both themes (white light, container dark); history keeps its delete button', (
+    testWidgets('c3: frameless cover poster and compact surface colour roles; history keeps its delete button', (
       tester,
     ) async {
       var deleted = 0;
       await tester.pumpWidget(_host(LiveRoomCard(data: _live, showDelete: true, onDelete: () => deleted++)));
-      final light = Theme.of(tester.element(find.byType(LiveRoomCard))).colorScheme;
       Material surface() => tester.widget<Material>(find.byKey(const ValueKey('room-card-surface')));
-      expect(surface().color, light.surfaceContainerLowest);
+      expect(surface().color, Colors.transparent);
+      expect(find.byKey(const ValueKey('room-card-cover-scrim')), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('room-card-delete')));
       expect(deleted, 1);
 
       await tester.pumpWidget(
         _host(
-          const LiveRoomCard(data: _live),
+          const LiveRoomCard(data: _live, appearance: RoomCardAppearance.compact),
+          theme: const LiveTheme(primaryColor: Colors.blue).light,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final light = Theme.of(tester.element(find.byType(LiveRoomCard))).colorScheme;
+      expect(surface().color, light.surfaceContainerLowest);
+
+      await tester.pumpWidget(
+        _host(
+          const LiveRoomCard(data: _live, appearance: RoomCardAppearance.compact),
           theme: const LiveTheme(primaryColor: Colors.blue).dark,
         ),
       );
@@ -139,6 +149,30 @@ void main() {
       expect(surface().color, dark.surfaceContainer);
       final title = tester.widget<Text>(find.byKey(const ValueKey('room-card-title')));
       expect(title.style?.color, dark.onSurface);
+    });
+
+    testWidgets('proxy and private badges stay visible when platform badge is hidden and room is unfollowed', (
+      tester,
+    ) async {
+      const proxyPrivate = LiveRoomCardData(
+        platform: 'twitch',
+        platformName: 'Twitch',
+        title: 'Private Proxy Stream',
+        anchor: 'Host',
+        proxyMode: ProxyBadgeMode.proxyRequired,
+        isPrivate: true,
+      );
+      await tester.pumpWidget(
+        _host(
+          const LiveRoomCard(
+            data: proxyPrivate,
+            followed: false,
+            mixedPlatforms: false,
+          ),
+        ),
+      );
+      expect(find.byType(ProxyBadge), findsOneWidget);
+      expect(find.byType(PrivateBadge), findsOneWidget);
     });
 
     testWidgets('A04.1: the cover chips grow at most 1.3× with the text size and stay inside their capsule', (

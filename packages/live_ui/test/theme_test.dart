@@ -68,6 +68,26 @@ void main() {
       expect(converted.surfaceContainerHigh, source.surfaceContainerHigh);
       expect(converted.brightness, Brightness.light);
     });
+
+    test('PureLiveTokens uses cinema surfaces and syncs accentColor with colorScheme.primary', () {
+      final dark = const LiveTheme(primaryColor: Colors.teal).dark;
+      final darkTokens = dark.extension<PureLiveTokens>()!;
+      expect(darkTokens.cardRadius, 14);
+      expect(darkTokens.cinemaSurface, const Color(0xFF0B0C10));
+      expect(darkTokens.accentColor, dark.colorScheme.primary);
+      expect(dark.colorScheme.surface, const Color(0xFF0B0C10));
+
+      final oled = const LiveTheme(primaryColor: Colors.teal, pureBlack: true).dark;
+      final oledTokens = oled.extension<PureLiveTokens>()!;
+      expect(oledTokens.cinemaSurface, const Color(0xFF000000));
+      expect(oledTokens.accentColor, oled.colorScheme.primary);
+      expect(oled.colorScheme.surface, const Color(0xFF000000));
+
+      final light = const LiveTheme(primaryColor: Colors.teal).light;
+      final lightTokens = light.extension<PureLiveTokens>()!;
+      expect(lightTokens.cinemaSurface, const Color(0xFFF5F6F8));
+      expect(lightTokens.accentColor, light.colorScheme.primary);
+    });
   });
 
   group('AppTextStyles', () {
