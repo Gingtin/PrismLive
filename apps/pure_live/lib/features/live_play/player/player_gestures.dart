@@ -83,6 +83,7 @@ class PlayerGestureLayer extends StatefulWidget {
 class PlayerGestureLayerState extends State<PlayerGestureLayer> {
   GestureLevel? _showing;
   double _level = 0;
+  final ValueNotifier<({GestureLevel kind, double level})?> _hud = ValueNotifier(null);
   int _lastHapticStep = -1;
   Timer? _hide;
   Timer? _save;
@@ -142,6 +143,7 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
     if (_sending case final id?) SchedulerBinding.instance.cancelFrameCallbackWithId(id);
     if (_unsent case final kind?) unawaited(_send(kind, _level));
     _hide?.cancel();
+    _hud.dispose();
     if (_save?.isActive ?? false) {
       _save!.cancel();
       unawaited(widget.controller.saveVolume());
@@ -169,12 +171,14 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
         }
       }
     }
-    setState(() {
-      _showing = kind;
-      _level = clamped;
-    });
+    _showing = kind;
+    _level = clamped;
+    _hud.value = (kind: kind, level: clamped);
     _hide = Timer(const Duration(seconds: 1), () {
-      if (mounted) setState(() => _showing = null);
+      if (mounted) {
+        _showing = null;
+        _hud.value = null;
+      }
     });
   }
 
@@ -258,7 +262,9 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
       _trace('horizontal');
       return;
     }
-    if (widget.onSwipeUp != null && details.localPosition.dy >= size.height - portraitRestoreZone) {
+    if (widget.onSwipeUp != null &&
+        details.localPosition.dy >= size.height - portraitRestoreZone &&
+        movement.dy <= 0) {
       _restoring = 0;
       _trace('restore-panel');
       return;
@@ -402,66 +408,72 @@ class PlayerGestureLayerState extends State<PlayerGestureLayer> {
         child: content,
       );
     }
-    final showing = _showing;
     return Stack(
       fit: StackFit.expand,
       children: [
         content,
-        if (showing != null)
-          IgnorePointer(
-            child: Center(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(28),
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                  child: Container(
-                    key: ValueKey('gesture-level-${showing.name}'),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.65),
-                      borderRadius: BorderRadius.circular(28),
-                      border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 0.8),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.3),
-                          blurRadius: 16,
-                          offset: const Offset(0, 4),
+        ValueListenableBuilder<({GestureLevel kind, double level})?>(
+          valueListenable: _hud,
+          builder: (context, hud, _) {
+            if (hud == null) return const SizedBox.shrink();
+            return RepaintBoundary(
+              child: IgnorePointer(
+                child: Center(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(28),
+                    child: BackdropFilter(
+                      filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                      child: Container(
+                        key: ValueKey('gesture-level-${hud.kind.name}'),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.65),
+                          borderRadius: BorderRadius.circular(28),
+                          border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 0.8),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.3),
+                              blurRadius: 16,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(gestureLevelIcon(showing, _level), color: Colors.white, size: 22),
-                        const SizedBox(width: 12),
-                        SizedBox(
-                          width: 110,
-                          height: 6,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(3),
-                            child: LinearProgressIndicator(
-                              value: _level,
-                              minHeight: 6,
-                              backgroundColor: Colors.white.withValues(alpha: 0.22),
-                              valueColor: AlwaysStoppedAnimation<Color>(
-                                Theme.of(context).colorScheme.primary.withValues(alpha: 0.95),
+                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(gestureLevelIcon(hud.kind, hud.level), color: Colors.white, size: 22),
+                            const SizedBox(width: 12),
+                            SizedBox(
+                              width: 110,
+                              height: 6,
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(3),
+                                child: LinearProgressIndicator(
+                                  value: hud.level,
+                                  minHeight: 6,
+                                  backgroundColor: Colors.white.withValues(alpha: 0.22),
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    Theme.of(context).colorScheme.primary.withValues(alpha: 0.95),
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
+                            const SizedBox(width: 12),
+                            Text(
+                              '${(hud.level * 100).round()}%',
+                              style: Theme.of(context).textTheme.titleSmall?.emphasis.tabular
+                                  .copyWith(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 0.5),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 12),
-                        Text(
-                          '${(_level * 100).round()}%',
-                          style: Theme.of(context).textTheme.titleSmall?.emphasis.tabular
-                              .copyWith(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 0.5),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
+        ),
       ],
     );
   }

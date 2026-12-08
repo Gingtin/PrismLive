@@ -1072,10 +1072,24 @@ class MainActivity : AudioServiceActivity() {
             compatibleModes.minByOrNull { kotlin.math.abs(it.refreshRate - rate) }
         }
         val playing = playbackFrameRate > 0f
+        val isSamsung = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
         var surfaceRate = 0f
         var compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
         var windowRate = 0f
         when {
+            // While user is touching/scrolling or in performance mode, never lock Flutter's UI
+            // surface to a lower video frame rate (e.g. 25/30/50fps) on LTPO displays (Samsung One UI).
+            playing && highRefreshRateEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                val targetHigh = maxOf(topMode.refreshRate, playbackMode?.refreshRate ?: 0f)
+                surfaceRate = targetHigh
+                compatibility = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                    Surface.FRAME_RATE_COMPATIBILITY_AT_LEAST
+                } else {
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                }
+                windowRate = targetHigh
+            }
+
             playing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
                 surfaceRate = playbackFrameRate
                 compatibility = Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
@@ -1085,6 +1099,13 @@ class MainActivity : AudioServiceActivity() {
             highRefreshRateEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA -> {
                 surfaceRate = topMode.refreshRate
                 compatibility = Surface.FRAME_RATE_COMPATIBILITY_AT_LEAST
+                windowRate = topMode.refreshRate
+            }
+
+            highRefreshRateEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                surfaceRate = topMode.refreshRate
+                compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                windowRate = topMode.refreshRate
             }
 
             highRefreshRateEnabled -> windowRate = topMode.refreshRate
@@ -1092,9 +1113,13 @@ class MainActivity : AudioServiceActivity() {
         applySurfaceFrameRate(surfaceRate, compatibility)
 
         val attributes = window.attributes
-        // Only the rate hint changes; pinning a display mode id can force a
-        // heavy vendor mode switch (3.x).
-        val targetModeId = 0
+        // On Samsung One UI LTPO panels, pinning the highest same-resolution modeId during active
+        // high-refresh interaction prevents adaptive downclocking lag while keeping resolution identical.
+        val targetModeId = if (isSamsung && highRefreshRateEnabled && (!playing || surfaceRate >= topMode.refreshRate - 0.5f)) {
+            topMode.modeId
+        } else {
+            0
+        }
         if (
             attributes.preferredDisplayModeId != targetModeId ||
             kotlin.math.abs(attributes.preferredRefreshRate - windowRate) > 0.01f

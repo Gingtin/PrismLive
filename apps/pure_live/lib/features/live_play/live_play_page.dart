@@ -851,8 +851,10 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     });
     _restorePortrait = false;
     _sidewaysBefore = mounted && MediaQuery.orientationOf(context) == Orientation.landscape;
-    await SystemUiVisibility.fullscreen();
-    await ScreenOrientation.portrait();
+    await Future.wait([
+      SystemUiVisibility.fullscreen(),
+      ScreenOrientation.portrait(),
+    ]);
   }
 
   /// The window went into or out of the screen's full screen by itself

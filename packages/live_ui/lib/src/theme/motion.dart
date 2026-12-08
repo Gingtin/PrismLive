@@ -47,7 +47,7 @@ abstract final class AppMotion {
 
   /// The portrait panel pulled down into the portrait fullscreen: a fling
   /// this fast (3.x `resolvePortraitPanelDragEnd`)...
-  static const double panelFullscreenFlingVelocity = 900;
+  static const double panelFullscreenFlingVelocity = 700;
 
   /// ...after at least this far.
   static const double panelFullscreenFlingDistance = 28;

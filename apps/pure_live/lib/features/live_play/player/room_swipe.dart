@@ -243,12 +243,11 @@ class RoomSwipeStage extends StatelessWidget {
                 children: [
                   Transform.translate(offset: Offset(0, offset), child: player),
                   if (room != null)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      top: offset < 0 ? height + offset : offset - height,
-                      height: height,
-                      child: RoomSwipePreview(room: room, releases: controller.pendingStep != 0),
+                    Positioned.fill(
+                      child: Transform.translate(
+                        offset: Offset(0, offset < 0 ? height + offset : offset - height),
+                        child: RepaintBoundary(child: RoomSwipePreview(room: room, releases: controller.pendingStep != 0)),
+                      ),
                     ),
                 ],
               );

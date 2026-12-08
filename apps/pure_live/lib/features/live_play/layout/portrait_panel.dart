@@ -106,6 +106,7 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
 
   /// Where the finger has taken the top, before the rubber band.
   double _drag = 0;
+  double _dragStartTop = 0;
   bool _dragging = false;
 
   /// The height the panel keeps while it slides down out of the way (the
@@ -226,6 +227,7 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
     if (_entering) return;
     _hold(stops);
     _dragging = true;
+    _dragStartTop = _top.value;
     _drag = _unbanded(_top.value, stops);
   }
 
@@ -242,12 +244,18 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
     final velocity = details.primaryVelocity ?? 0;
     final top = _top.value;
     final height = top.clamp(stops.minimum, stops.maximum);
+    final dismissed = math.max(0.0, stops.minimum - top);
+    final totalPullDown = _dragStartTop - top;
+    final fastMultiStopFling = velocity >= AppMotion.panelFullscreenFlingVelocity &&
+        totalPullDown >= AppMotion.panelFullscreenFlingDistance * 2 &&
+        top <= stops.minimum + 64;
     if (widget.onPortraitFullscreen != null &&
-        panelDragEntersFullscreen(
-          dismissed: math.max(0, stops.minimum - top),
-          panelHeight: height,
-          velocity: velocity,
-        )) {
+        (fastMultiStopFling ||
+            panelDragEntersFullscreen(
+              dismissed: dismissed,
+              panelHeight: height,
+              velocity: velocity,
+            ))) {
       _enter(stops, velocity: velocity);
       return;
     }
@@ -309,8 +317,8 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
     final floor = _top.value.clamp(stops.minimum, stops.maximum);
     _entering = true;
     _floor = floor;
-    // Out of sight is the end: no slow tail at the edge.
-    _run(-36, velocity: -velocity, beyond: (floor + 36) * 0.01, then: _slid);
+    // Stop cleanly at 0 (already off-screen) with overshoot clipping to halve tail latency.
+    _run(0, velocity: -velocity, beyond: floor * 0.08, then: _slid);
   }
 
   /// The panel's slide has ended: a pending entry happens now (3.x: the
@@ -344,12 +352,19 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
         color: Theme.of(context).colorScheme.surface,
         elevation: 3,
         shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _handle(context, stops, covered),
-            Expanded(child: widget.content),
-          ],
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onVerticalDragStart: (details) => _started(details, stops),
+          onVerticalDragUpdate: (details) => _dragged(details, stops),
+          onVerticalDragEnd: (details) => _released(details, stops),
+          onVerticalDragCancel: () => _cancelled(stops),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _handle(context, stops, covered),
+              Expanded(child: widget.content),
+            ],
+          ),
         ),
       );
       return Stack(
@@ -362,9 +377,21 @@ class _PortraitPanelLayoutState extends State<PortraitPanelLayout> with SingleTi
             animation: _top,
             builder: (context, sheet) {
               final place = _place(stops);
-              return Positioned(left: 0, right: 0, bottom: place.bottom, height: place.height, child: sheet!);
+              if (place.bottom < 0) {
+                return Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: place.height,
+                  child: Transform.translate(
+                    offset: Offset(0, -place.bottom),
+                    child: sheet!,
+                  ),
+                );
+              }
+              return Positioned(left: 0, right: 0, bottom: 0, height: place.height, child: sheet!);
             },
-            child: sheet,
+            child: RepaintBoundary(child: sheet),
           ),
           AnimatedBuilder(
             key: const ValueKey('live-play-portrait-panels'),
