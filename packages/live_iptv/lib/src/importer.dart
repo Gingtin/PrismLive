@@ -158,22 +158,28 @@ final class IptvImporter {
   /// The built-in hot playlist (3.x `AutoSyncScheduler`).
   static const String hotPlaylistUrl = 'https://iptv-org.github.io/iptv/countries/cn.m3u';
 
-  /// High-availability curated public IPTV playlist presets.
+  /// Automatic fallback mirrors if [hotPlaylistUrl] fails or is poisoned.
+  static const List<String> hotPlaylistFallbacks = [
+    'https://fastly.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_all.m3u8',
+    'https://fastly.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u',
+  ];
+
+  /// High-availability curated public IPTV playlist presets (live-probed).
   static const List<({String name, String url, String desc})> curatedPresets = [
     (
-      name: 'vbskycn/iptv (IPv4/IPv6 双栈精选)',
-      url: 'https://raw.githubusercontent.com/vbskycn/iptv/master/tv/api.m3u',
-      desc: '双栈网络自适应，全套央视高清、主流卫视与精选地方台',
-    ),
-    (
-      name: 'fanmingming/live (含台标与纯净流)',
-      url: 'https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u',
-      desc: '含高清台标、EPG 频道映射及 CCTV/各大卫视纯净源',
-    ),
-    (
-      name: '央视与各省卫视（每日测速）',
+      name: '央视与各省卫视（每日测速 · IPv4 优选）',
       url: 'https://fastly.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_all.m3u8',
-      desc: '每日自动化测试高可用直播源，包含 CCTV 全套及各大主流省市卫视',
+      desc: '每日自动化测速 386 频道，jsDelivr CDN 加速，CCTV 全套与各省卫视',
+    ),
+    (
+      name: 'vbskycn/iptv (IPv4 精选源)',
+      url: 'https://fastly.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u',
+      desc: 'jsDelivr CDN 加速，稳定 IPv4 央视高清、主流卫视与精选地方台',
+    ),
+    (
+      name: 'fanmingming/live (IPv6 专线 · 含台标)',
+      url: 'https://fastly.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u',
+      desc: '需设备具备 IPv6 网络；含高清台标、EPG 映射与央视卫视纯净源',
     ),
     (
       name: '央视频道高清精选',
@@ -187,15 +193,14 @@ final class IptvImporter {
     ),
     (
       name: 'Free-TV/IPTV (全球综合公益源)',
-      url: 'https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8',
-      desc: '全球开源公益直播源，涵盖世界多国新闻、电台与综合频道',
+      url: 'https://fastly.jsdelivr.net/gh/Free-TV/IPTV@master/playlist.m3u8',
+      desc: '全球 2,100+ 开源公益频道，涵盖世界多国新闻、体育与电台',
     ),
     (
-      name: 'Romaxa55/world_ip_tv (多国国际源)',
-      url: 'https://raw.githubusercontent.com/Romaxa55/world_ip_tv/master/channels.m3u',
-      desc: '多国国际频道聚合，适合国际新闻与外语电台爱好者',
+      name: '热门赛事与游戏专线',
+      url: 'https://fastly.jsdelivr.net/gh/YanG-1989/m3u@main/Gather.m3u',
+      desc: '电竞赛事轮播、体育专线与影视轮播聚合',
     ),
-    (name: '热门赛事与游戏专线', url: 'https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u', desc: '电竞赛事轮播与体育专线聚合'),
     (
       name: 'iptv-org 综合列表（国际社区源）',
       url: 'https://iptv-org.github.io/iptv/countries/cn.m3u',
@@ -203,15 +208,44 @@ final class IptvImporter {
     ),
   ];
 
+  /// Ordered fallback mirror URLs for curated playlist presets.
+  static const Map<String, List<String>> curatedPresetMirrors = {
+    'https://fastly.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u': [
+      'https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u',
+    ],
+    'https://fastly.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u': [
+      'https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u',
+    ],
+    'https://fastly.jsdelivr.net/gh/Free-TV/IPTV@master/playlist.m3u8': [
+      'https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8',
+    ],
+    'https://fastly.jsdelivr.net/gh/YanG-1989/m3u@main/Gather.m3u': [
+      'https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u',
+    ],
+  };
+
+  /// Presets that primarily carry IPv6-only streams.
+  static const Set<String> ipv6OnlyPresetUrls = {
+    'https://fastly.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u',
+  };
+
   /// High-availability curated public EPG programme guide presets.
   static const List<({String name, String url, String desc})> curatedEpgPresets = [
     (name: 'suzukua EPG (精选主源 gzip 压缩)', url: 'https://epg.zsdc.eu.org/t.xml.gz', desc: '覆盖央视、各大省市卫视及主要数字频道，体积小加载快'),
-    (name: 'fanmingming EPG (备用纯净源)', url: 'https://live.fanmingming.com/e.xml', desc: '包含央视、卫视、数字电台等节目预告单'),
-    (name: '112114 EPG (经典国内镜像)', url: 'https://epg.112114.xyz/pp.xml', desc: '经典高可用 EPG 节目预告数据源'),
+    (name: '112114 EPG (521 频道 gzip 加速)', url: 'https://epg.112114.xyz/pp.xml.gz', desc: '覆盖 521 个频道，体积仅 ~217 KB，国内访问速度快'),
+    (name: 'fanmingming EPG (备用纯净源)', url: 'https://live.fanmingming.cn/e.xml', desc: '包含央视、卫视、数字电台等节目预告单'),
+    (name: 'YanG-1989 EPG (赛事与轮播专用)', url: 'https://iptv.yang-1989.xyz/epg.xml.gz', desc: '适配咪咕体育、赛事与轮播源节目预告'),
   ];
 
   /// The default programme guide (3.x `AutoSyncScheduler`).
   static const String defaultGuideUrl = 'https://epg.zsdc.eu.org/t.xml.gz';
+
+  /// Automatic fallback mirrors for [defaultGuideUrl].
+  static const List<String> defaultGuideFallbacks = [
+    'https://epg.112114.xyz/pp.xml.gz',
+    'https://live.fanmingming.cn/e.xml',
+    'https://live.fanmingming.com/e.xml',
+  ];
 
   /// Name of the built-in playlist and guide (3.x `iptvHotFile` without its
   /// extension).
@@ -777,8 +811,8 @@ final class IptvImporter {
       final snapshot = (value: await library.playlist(IptvPlaylist.hotId));
       if (!canCommit()) return IptvImportResult(IptvImportStatus.cancelled);
       if (onlyIfMissing && snapshot.value != null) return IptvImportResult(IptvImportStatus.stale);
-      return await _importPlaylistFromUrl(
-        hotPlaylistUrl,
+      return await importPlaylistWithFallback(
+        [hotPlaylistUrl, ...hotPlaylistFallbacks],
         name: hotName,
         isHot: true,
         force: true,
@@ -945,8 +979,68 @@ final class IptvImporter {
   /// Imports the default guide, then returns the first guide source, which
   /// the caller selects when none is selected (3.x
   /// `loadDefaultEpgResources`). Calls while one runs share it.
+  /// Imports a playlist trying [urls] in order until one succeeds or is cancelled.
+  Future<IptvImportResult> importPlaylistWithFallback(
+    List<String> urls, {
+    required String name,
+    bool isHot = false,
+    bool isPrivate = false,
+    bool force = false,
+    ({IptvPlaylist? value})? hotSnapshot,
+    IptvReplaceConfirm? confirmReplace,
+    bool Function()? canCommit,
+  }) async {
+    IptvImportResult? last;
+    for (final url in urls) {
+      if (canCommit != null && !canCommit()) {
+        return IptvImportResult(IptvImportStatus.cancelled);
+      }
+      final result = await _importPlaylistFromUrl(
+        url,
+        name: name,
+        isHot: isHot,
+        isPrivate: isPrivate,
+        force: force,
+        hotSnapshot: hotSnapshot,
+        confirmReplace: confirmReplace,
+        canCommit: canCommit,
+      );
+      last = result;
+      if (result.isImported || result.status == IptvImportStatus.cancelled || result.status == IptvImportStatus.stale) {
+        return result;
+      }
+    }
+    return last ?? IptvImportResult(IptvImportStatus.networkFailed);
+  }
+
+  /// Imports a guide trying [urls] in order until one succeeds or is cancelled.
+  Future<IptvImportResult> importGuideWithFallback(
+    List<String> urls, {
+    required String name,
+    bool force = false,
+    IptvReplaceConfirm? confirmReplace,
+  }) async {
+    IptvImportResult? last;
+    for (final url in urls) {
+      final result = await importGuideFromUrl(
+        url,
+        name: name,
+        force: force,
+        confirmReplace: confirmReplace,
+      );
+      last = result;
+      if (result.isImported || result.status == IptvImportStatus.cancelled || result.status == IptvImportStatus.stale) {
+        return result;
+      }
+    }
+    return last ?? IptvImportResult(IptvImportStatus.networkFailed);
+  }
+
+  /// Imports the default guide, then returns the first guide source, which
+  /// the caller selects when none is selected (3.x
+  /// `loadDefaultEpgResources`). Calls while one runs share it.
   Future<EpgSource?> loadDefaultGuide() => _guideLoad ??= () async {
-    await importGuideFromUrl(defaultGuideUrl, name: hotName, force: true);
+    await importGuideWithFallback([defaultGuideUrl, ...defaultGuideFallbacks], name: hotName, force: true);
     return (await library.guideSources()).firstOrNull;
   }().whenComplete(() => _guideLoad = null);
 

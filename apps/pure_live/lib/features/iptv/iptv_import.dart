@@ -40,6 +40,9 @@ enum IptvImportOrigin {
 
   /// The built-in default guide (guides only).
   defaultGuide,
+
+  /// Curated public EPG presets (guides only).
+  epgPresets,
 }
 
 /// Picks a local file for [kind]; null when the user gave up.
@@ -166,13 +169,20 @@ Future<IptvImportOrigin?> chooseImportOrigin(BuildContext context, IptvImportKin
                     i18n('iptv_origin_private_subscription'),
                     i18n('iptv_origin_private_subscription_desc'),
                   ),
-              ] else
+              ] else ...[
                 option(
                   IptvImportOrigin.defaultGuide,
                   AppIcons.guide,
                   i18n('iptv_default_guide'),
                   i18n('iptv_default_guide_desc'),
                 ),
+                option(
+                  IptvImportOrigin.epgPresets,
+                  AppIcons.settingsPreferPlatform,
+                  '精选 EPG 节目单',
+                  '多源容灾、gzip 压缩高速节目预告单',
+                ),
+              ],
             ],
           ),
         );

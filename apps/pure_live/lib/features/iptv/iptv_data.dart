@@ -111,7 +111,10 @@ String guideName(EpgSource source) => guideDisplayName(source.name, source: sour
 
 /// The display name of a guide called [name] at [source].
 String guideDisplayName(String name, {String? source}) =>
-    name == IptvImporter.hotName && (source == null || source == IptvImporter.defaultGuideUrl)
+    name == IptvImporter.hotName &&
+        (source == null ||
+            source == IptvImporter.defaultGuideUrl ||
+            IptvImporter.defaultGuideFallbacks.contains(source))
     ? i18n('iptv_default_guide')
     : name;
 

@@ -308,14 +308,74 @@ class _IptvPageState extends ConsumerState<IptvPage> {
     if (chosen == null || !mounted) return;
     final importer = _importer;
     if (importer == null) return;
+    final urls = [chosen.url, ...?IptvImporter.curatedPresetMirrors[chosen.url]];
     final result = await _guarded(
-      () => importer.importPlaylistFromUrl(
-        chosen.url,
+      () => importer.importPlaylistWithFallback(
+        urls,
         name: chosen.name,
         confirmReplace: _confirmFor(IptvImportKind.playlist),
       ),
     );
     await _announce(IptvImportKind.playlist, result);
+  }
+
+  Future<void> _chooseAndImportEpgPreset() async {
+    final chosen = await showAppDialog<({String name, String url, String desc})>(
+      context: context,
+      builder: (dialogContext) {
+        final scheme = Theme.of(dialogContext).colorScheme;
+        return AppDialog(
+          title: '精选 EPG 节目单',
+          icon: AppIcons.guide,
+          contentPadding: EdgeInsets.zero,
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final preset in IptvImporter.curatedEpgPresets)
+                  InkWell(
+                    onTap: () => Navigator.pop(dialogContext, preset),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                      child: Row(
+                        children: [
+                          Icon(AppIcons.guide, size: 22, color: scheme.primary),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(preset.name, style: dialogContext.textStyles.t15.emphasis),
+                                const SizedBox(height: 2),
+                                Text(
+                                  preset.desc,
+                                  style: dialogContext.textStyles.t12.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (chosen == null || !mounted) return;
+    final importer = _importer;
+    if (importer == null) return;
+    final result = await _guarded(
+      () => importer.importGuideFromUrl(
+        chosen.url,
+        name: chosen.name,
+        confirmReplace: _confirmFor(IptvImportKind.guide),
+      ),
+    );
+    await _announce(IptvImportKind.guide, result);
   }
 
   // Imports -------------------------------------------------------------------
@@ -369,7 +429,6 @@ class _IptvPageState extends ConsumerState<IptvPage> {
         );
         open = false;
         if (result != null && PrivateModeManager.instance.isUnlocked) await _announce(kind, result);
-        await _loadDefaultGuide();
       case IptvImportOrigin.presets:
         await _chooseAndImportPreset();
       case IptvImportOrigin.batch:
@@ -385,6 +444,8 @@ class _IptvPageState extends ConsumerState<IptvPage> {
         await _announce(kind, result);
       case IptvImportOrigin.defaultGuide:
         await _loadDefaultGuide();
+      case IptvImportOrigin.epgPresets:
+        await _chooseAndImportEpgPreset();
       case IptvImportOrigin.network:
       case IptvImportOrigin.text:
         // The dialog shows failures itself; once it is closed (the import
