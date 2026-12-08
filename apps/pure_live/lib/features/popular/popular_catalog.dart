@@ -6,8 +6,8 @@ import 'package:live_store/live_store.dart';
 import 'package:pure_live/app/network.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/shared/rooms/room_cards.dart';
-import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/room_feed.dart';
+import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 
 /// The popular page's catalogues, one feed per platform, kept while the app
 /// runs (3.x kept a GetX controller per platform), so switching tabs or

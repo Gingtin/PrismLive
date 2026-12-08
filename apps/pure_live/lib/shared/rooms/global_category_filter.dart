@@ -63,7 +63,7 @@ class GlobalCategoryFilterStrip extends ConsumerWidget {
                   key: ValueKey('global-category-${category.code}'),
                   label: category.label,
                   selected: active == category,
-                  onSelected: (_) => ref.read(globalCategoryProvider.notifier).select(category),
+                  onSelected: () => ref.read(globalCategoryProvider.notifier).select(category),
                 ),
             ],
           ),

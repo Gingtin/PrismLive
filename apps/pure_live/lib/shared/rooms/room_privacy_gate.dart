@@ -4,7 +4,7 @@ import 'package:live_core/live_core.dart';
 /// Shared privacy visibility gate decoupled from `features/privacy/` so every
 /// feature can check room visibility without violating cross-feature import rules.
 ///
-/// Wired in `lib/app/app.dart` to [PrivateModeManager] and [DynamicPrivateRegistry].
+/// Wired in `lib/app/app.dart` to `PrivateModeManager` and `DynamicPrivateRegistry`.
 abstract final class RoomPrivacyGate {
   /// Incremented whenever the privacy lock state changes.
   static final ValueNotifier<int> revision = ValueNotifier<int>(0);
@@ -12,7 +12,7 @@ abstract final class RoomPrivacyGate {
   /// Returns whether Privacy Mode is currently unlocked.
   static bool Function() isUnlocked = () => false;
 
-  /// Returns whether [platformId] was dynamically registered as a private plugin.
+  /// Returns whether `platformId` was dynamically registered as a private plugin.
   static bool Function(String platformId) isDynamicPrivatePlatform = (_) => false;
 
   /// Whether [room] is private or age-restricted (`LiveRestriction.adult`).

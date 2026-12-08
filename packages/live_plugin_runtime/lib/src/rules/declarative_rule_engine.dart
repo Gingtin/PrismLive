@@ -88,10 +88,7 @@ final class DeclarativeRuleEngine {
 
     final listMap = rule['listMap'];
     if (listMap is List) {
-      return [
-        for (final entry in listMap.whereType<Map<String, dynamic>>())
-          _mapFields(lastPayload, entry, context),
-      ];
+      return [for (final entry in listMap.whereType<Map<String, dynamic>>()) _mapFields(lastPayload, entry, context)];
     }
     if (listMap is Map<String, dynamic>) {
       final itemsPath = rule['items']?.toString() ?? r'$';

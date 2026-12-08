@@ -182,8 +182,8 @@ void main() {
       final fakeHttp = _PluginFakeHttp()
         ..responses['https://api.example.com/cam/alice'] = LiveResponse(
           status: 200,
-          headers: const {},
-          bodyBytes: utf8.encode(
+          url: Uri.parse('https://api.example.com/cam/alice'),
+          bytes: utf8.encode(
             jsonEncode({
               'isLive': true,
               'cam': {'streamName': 's_9988', 'server': 'node01'},
@@ -248,8 +248,14 @@ void main() {
       final qualities = await site.getPlayQualities(detail: room);
       expect(qualities, hasLength(2));
       expect(qualities[0].quality, 'Auto HLS');
-      expect(qualities[0].urls.single, 'https://cdn.example.com/hls/s_9988/master/s_9988_auto.m3u8');
-      expect(qualities[1].urls.single, 'https://node01.cdn.example.com/s_9988.m3u8');
+      expect(
+        (await site.getPlayUrls(detail: room, quality: qualities[0])).single,
+        'https://cdn.example.com/hls/s_9988/master/s_9988_auto.m3u8',
+      );
+      expect(
+        (await site.getPlayUrls(detail: room, quality: qualities[1])).single,
+        'https://node01.cdn.example.com/s_9988.m3u8',
+      );
     });
   });
 }

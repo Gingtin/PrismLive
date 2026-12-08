@@ -564,11 +564,7 @@ abstract final class Settings {
   static const portraitRoomOverrides = JsonSetting('portraitRoomOverrides', section: 'player', defaultValue: {});
 
   /// Enable ambient lighting / cinema glow around the player.
-  static const enableAmbientLighting = BoolSetting(
-    'enableAmbientLighting',
-    section: 'player',
-    defaultValue: true,
-  );
+  static const enableAmbientLighting = BoolSetting('enableAmbientLighting', section: 'player', defaultValue: true);
 
   /// Intensity of ambient lighting glow (0.1 to 1.0).
   static const ambientLightingIntensity = DoubleSetting(
@@ -589,11 +585,7 @@ abstract final class Settings {
   );
 
   /// Whether to automatically fail over to an alternate stream line when buffering stalls.
-  static const autoLineFailover = BoolSetting(
-    'autoLineFailover',
-    section: 'player',
-    defaultValue: true,
-  );
+  static const autoLineFailover = BoolSetting('autoLineFailover', section: 'player', defaultValue: true);
 
   /// Buffering stall duration in seconds before automatic line failover triggers (2 to 10s).
   static const autoLineFailoverDelay = IntSetting(
@@ -605,18 +597,10 @@ abstract final class Settings {
   );
 
   /// Whether to automatically degrade resolution to a lower quality if all lines stall.
-  static const autoQualityFallback = BoolSetting(
-    'autoQualityFallback',
-    section: 'player',
-    defaultValue: false,
-  );
+  static const autoQualityFallback = BoolSetting('autoQualityFallback', section: 'player', defaultValue: false);
 
   /// Whether to enable dynamic loudness normalization (loudnorm / night hearing protection).
-  static const audioLoudnorm = BoolSetting(
-    'audioLoudnorm',
-    section: 'player',
-    defaultValue: false,
-  );
+  static const audioLoudnorm = BoolSetting('audioLoudnorm', section: 'player', defaultValue: false);
 
   /// Target integrated loudness in LUFS (-24 to -12, default -16).
   static const audioLoudnormTarget = IntSetting(
@@ -628,27 +612,13 @@ abstract final class Settings {
   );
 
   /// Whether player gestures (volume, brightness, seek) trigger haptic feedback.
-  static const playerHapticFeedback = BoolSetting(
-    'playerHapticFeedback',
-    section: 'player',
-    defaultValue: true,
-  );
+  static const playerHapticFeedback = BoolSetting('playerHapticFeedback', section: 'player', defaultValue: true);
 
   /// Video contrast-adaptive sharpening strength (0.0 = off, 0.1 to 1.0).
-  static const videoSharpen = DoubleSetting(
-    'videoSharpen',
-    section: 'player',
-    defaultValue: 0,
-    min: 0,
-    max: 1,
-  );
+  static const videoSharpen = DoubleSetting('videoSharpen', section: 'player', defaultValue: 0, min: 0, max: 1);
 
   /// Whether to enable display-resampled smooth motion interpolation.
-  static const smoothMotion = BoolSetting(
-    'smoothMotion',
-    section: 'player',
-    defaultValue: false,
-  );
+  static const smoothMotion = BoolSetting('smoothMotion', section: 'player', defaultValue: false);
 
   /// Audio equalizer preset ('off', 'vocal', 'bass_boost', 'treble_boost', 'cinema', 'custom').
   static const audioEqualizerPreset = StringSetting(
@@ -659,61 +629,25 @@ abstract final class Settings {
   );
 
   /// 10-band audio equalizer gains in dB (-12dB to +12dB).
-  static const audioEqualizerBands = JsonSetting(
-    'audioEqualizerBands',
-    section: 'player',
-    defaultValue: {},
-  );
+  static const audioEqualizerBands = JsonSetting('audioEqualizerBands', section: 'player', defaultValue: {});
 
   /// Whether to automatically catch up to the live edge when latency accumulates.
-  static const liveLowLatencyChase = BoolSetting(
-    'liveLowLatencyChase',
-    section: 'player',
-    defaultValue: false,
-  );
+  static const liveLowLatencyChase = BoolSetting('liveLowLatencyChase', section: 'player', defaultValue: false);
 
   /// Whether long-pressing the video view triggers 2.0x playback speed.
-  static const longPressSpeedup = BoolSetting(
-    'longPressSpeedup',
-    section: 'player',
-    defaultValue: true,
-  );
+  static const longPressSpeedup = BoolSetting('longPressSpeedup', section: 'player', defaultValue: true);
 
   /// Video picture brightness adjustment (-50 to +50).
-  static const videoBrightness = IntSetting(
-    'videoBrightness',
-    section: 'player',
-    defaultValue: 0,
-    min: -50,
-    max: 50,
-  );
+  static const videoBrightness = IntSetting('videoBrightness', section: 'player', defaultValue: 0, min: -50, max: 50);
 
   /// Video picture contrast adjustment (-50 to +50).
-  static const videoContrast = IntSetting(
-    'videoContrast',
-    section: 'player',
-    defaultValue: 0,
-    min: -50,
-    max: 50,
-  );
+  static const videoContrast = IntSetting('videoContrast', section: 'player', defaultValue: 0, min: -50, max: 50);
 
   /// Video picture saturation adjustment (-50 to +50).
-  static const videoSaturation = IntSetting(
-    'videoSaturation',
-    section: 'player',
-    defaultValue: 0,
-    min: -50,
-    max: 50,
-  );
+  static const videoSaturation = IntSetting('videoSaturation', section: 'player', defaultValue: 0, min: -50, max: 50);
 
   /// Video picture gamma adjustment (-50 to +50).
-  static const videoGamma = IntSetting(
-    'videoGamma',
-    section: 'player',
-    defaultValue: 0,
-    min: -50,
-    max: 50,
-  );
+  static const videoGamma = IntSetting('videoGamma', section: 'player', defaultValue: 0, min: -50, max: 50);
 
   /// Audio channel balance / mono repair mode ('stereo', 'left_to_both', 'right_to_both', 'mono').
   static const audioChannelMode = StringSetting(
@@ -839,11 +773,7 @@ abstract final class Settings {
   );
 
   /// Whether to display high-energy danmaku burst alert pill badge when message frequency surges.
-  static const danmakuBurstAlert = BoolSetting(
-    'danmakuBurstAlert',
-    section: 'danmaku',
-    defaultValue: true,
-  );
+  static const danmakuBurstAlert = BoolSetting('danmakuBurstAlert', section: 'danmaku', defaultValue: true);
 
   /// The chat list's look in the room (U.2a): `compact` lines ("用户名：" in
   /// a secondary colour, then the message) or 3.x's `card` per message.
@@ -1705,11 +1635,7 @@ abstract final class Settings {
   static const recordDanmakuGifts = BoolSetting('recordDanmakuGifts', section: 'recorder', defaultValue: false);
 
   /// Automatically start recording followed streamers when they go live.
-  static const autoRecordFollows = BoolSetting(
-    'autoRecordFollows',
-    section: 'recorder',
-    defaultValue: false,
-  );
+  static const autoRecordFollows = BoolSetting('autoRecordFollows', section: 'recorder', defaultValue: false);
 
   /// Maximum number of concurrent auto-record streams (1 to 5).
   static const autoRecordMaxStreams = IntSetting(

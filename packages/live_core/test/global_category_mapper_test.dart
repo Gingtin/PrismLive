@@ -43,16 +43,22 @@ void main() {
       );
       expect(
         GlobalCategoryMapper.classifyArea(
-          const LiveArea(platform: SiteIds.fc2Live, areaType: 'public', typeName: 'FC2 Live', areaId: '2', areaName: '游戏/作业'),
+          const LiveArea(
+            platform: SiteIds.fc2Live,
+            areaType: 'public',
+            typeName: 'FC2 Live',
+            areaId: '2',
+            areaName: '游戏/作业',
+          ),
         ),
         GlobalCategory.games,
       );
     });
 
     test('classifies rooms by area/title keywords and leaves IPTV unfiltered', () {
-      const musicRoom = LiveRoom(roomId: '1', platform: SiteIds.douyu, title: '弹唱点歌', area: '音乐');
-      const sportsRoom = LiveRoom(roomId: '2', platform: SiteIds.bilibili, title: 'NBA 常规赛', area: '篮球');
-      const iptvRoom = LiveRoom(roomId: '3', platform: SiteIds.iptv, title: 'CCTV-1', area: '央视');
+      final musicRoom = LiveRoom(roomId: '1', platform: SiteIds.douyu, title: '弹唱点歌', area: '音乐');
+      final sportsRoom = LiveRoom(roomId: '2', platform: SiteIds.bilibili, title: 'NBA 常规赛', area: '篮球');
+      final iptvRoom = LiveRoom(roomId: '3', platform: SiteIds.iptv, title: 'CCTV-1', area: '央视');
 
       expect(GlobalCategoryMapper.classifyRoom(musicRoom), GlobalCategory.music);
       expect(GlobalCategoryMapper.classifyRoom(sportsRoom), GlobalCategory.sports);

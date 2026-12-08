@@ -46,7 +46,7 @@ jobs:
       - name: Install Linux host dev libraries for Flutter tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libx11-dev libxi-dev
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libx11-dev libxi-dev libmpv-dev libva-drm2 libva2
 
       - name: Read toolchain.env
         run: |
@@ -74,6 +74,7 @@ jobs:
           python3 tools/gate/check_rust_safety.py
           python3 -m unittest discover -s tools/gate/tests
           cargo test --manifest-path rust/purelive_core_rs/Cargo.toml
+          (cd packages/live_core && dart test)
           (cd packages/live_iptv && dart test)
           (cd packages/live_store && dart test)
           (cd packages/live_record && dart test)

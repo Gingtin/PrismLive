@@ -23,12 +23,12 @@ import 'package:pure_live/shared/danmaku/gift_flights.dart';
 import 'package:pure_live/shared/rooms/archive/archive_recording.dart';
 import 'package:pure_live/shared/rooms/archive/bilibili_archive_controller.dart';
 import 'package:pure_live/shared/rooms/archive_playback.dart';
-import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/platform_texts.dart';
 import 'package:pure_live/shared/rooms/play_quality.dart';
 import 'package:pure_live/shared/rooms/playback_diagnostics.dart';
 import 'package:pure_live/shared/rooms/playback_telemetry.dart';
 import 'package:pure_live/shared/rooms/room_gain.dart';
+import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
 /// The real-time high-energy danmaku burst state.

@@ -400,6 +400,7 @@ const Map<String, Object> newInV4 = {
   'webdavAutoBackupFolder': 'purelive', // J04.2
   'webdavAutoBackupKeep': 7, // J04.2
   'webdavAutoBackupIncludeAccounts': false, // J04.2: as manual uploads
+  'defaultLandingCategory': 'games', // Wave 4: default global category opened on daily launch
 };
 
 /// The range of every number setting: 3.x's clamps on start and on a backup

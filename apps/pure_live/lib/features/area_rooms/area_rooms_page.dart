@@ -13,9 +13,9 @@ import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/shared/rooms/platform_texts.dart';
 import 'package:pure_live/shared/rooms/room_cards.dart';
-import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/room_feed.dart';
 import 'package:pure_live/shared/rooms/room_grid.dart';
+import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
 /// The rooms of an area (3.x `lib/modules/area_rooms`).
@@ -101,11 +101,7 @@ class _AreaRoomsViewState extends ConsumerState<AreaRoomsView> {
           return true;
         }
         return _showUnplayable ||
-            !cannotPlayHere(
-              room,
-              signedIn: signedInOn(services.cookies, room.platform),
-              hideOffline: _hideOffline,
-            );
+            !cannotPlayHere(room, signedIn: signedInOn(services.cookies, room.platform), hideOffline: _hideOffline);
       },
       // 3.x kept up to 20000 rooms of a directory.
       maxRooms: 5000,

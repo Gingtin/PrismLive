@@ -6,11 +6,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/desktop/desktop_window.dart';
 import 'package:pure_live/app/services.dart';
-import 'package:pure_live/shared/rooms/global_category_filter.dart';
 import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/settings/settings_dialogs.dart';
 import 'package:pure_live/features/settings/settings_model.dart';
@@ -19,6 +19,7 @@ import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/display_mode.dart';
 import 'package:pure_live/platform/overlay_window.dart';
 import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/shared/rooms/global_category_filter.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
 /// The three expert mpv options.
@@ -109,17 +110,42 @@ List<String> mpvOptionsFor(MpvOptionKind kind, TargetPlatform platform) => switc
     'auto', 'pulse', 'pipewire', 'alsa', 'oss', 'jack', 'sdl', 'openal', 'libao', 'pcm', 'null', //
   ],
   (MpvOptionKind.decoder, TargetPlatform.windows) => [
-    'auto', 'auto-safe', 'auto-copy', 'yes', 'no', 'd3d11va', 'd3d11va-copy', 'dxva2', 'dxva2-copy', //
+    'auto',
+    'auto-safe',
+    'auto-copy',
+    'yes',
+    'no',
+    'd3d11va',
+    'd3d11va-copy',
+    'dxva2',
+    'dxva2-copy', //
     'nvdec', 'nvdec-copy', 'cuda', 'cuda-copy', 'vulkan', 'vulkan-copy',
   ],
   (MpvOptionKind.decoder, TargetPlatform.android) => [
-    'no', 'auto', 'auto-safe', 'yes', 'auto-copy', 'vulkan', 'vulkan-copy', 'mediacodec', 'mediacodec-copy', //
+    'no',
+    'auto',
+    'auto-safe',
+    'yes',
+    'auto-copy',
+    'vulkan',
+    'vulkan-copy',
+    'mediacodec',
+    'mediacodec-copy', //
   ],
   (MpvOptionKind.decoder, TargetPlatform.iOS || TargetPlatform.macOS) => [
     'auto', 'auto-safe', 'auto-copy', 'no', 'videotoolbox', 'videotoolbox-copy', //
   ],
   (MpvOptionKind.decoder, _) => [
-    'auto', 'auto-safe', 'auto-copy', 'yes', 'no', 'vaapi', 'vaapi-copy', 'vdpau', 'vdpau-copy', 'nvdec', //
+    'auto',
+    'auto-safe',
+    'auto-copy',
+    'yes',
+    'no',
+    'vaapi',
+    'vaapi-copy',
+    'vdpau',
+    'vdpau-copy',
+    'nvdec', //
     'nvdec-copy', 'cuda', 'cuda-copy', 'drm', 'drm-copy', 'vulkan', 'vulkan-copy', 'rkmpp',
   ],
 };
@@ -1194,7 +1220,6 @@ class PrivateModeTile extends StatelessWidget {
   }
 }
 
-
 /// Settings tile for choosing the default global landing category (default: Games).
 class DefaultLandingCategoryTile extends ConsumerWidget {
   /// Creates the tile.
@@ -1215,11 +1240,7 @@ class DefaultLandingCategoryTile extends ConsumerWidget {
           context: context,
           title: '默认首页分类',
           options: [
-            for (final category in GlobalCategory.values)
-              AppDialogOption(
-                value: category,
-                label: category.label,
-              ),
+            for (final category in GlobalCategory.values) AppDialogOption(value: category, label: category.label),
           ],
           selected: current,
         );
