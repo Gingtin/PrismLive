@@ -662,6 +662,14 @@ List<SettingsEntry> _build() {
       settings: [Settings.preferPlatform],
       keywords: ['平台', 'platform'],
     )
+    ..add(
+      'default_landing_category',
+      '默认首页分类',
+      (context, entry) => const DefaultLandingCategoryTile(),
+      desc: '日常启动与退出隐私模式时默认进入的直播内容类型（默认：游戏）',
+      keywords: ['分类', '游戏', '唱歌', '舞蹈', '户外', 'category'],
+      settings: [Settings.defaultLandingCategory],
+    )
     ..group = 'settings_group_accounts_tags'
     ..link(
       'accounts',

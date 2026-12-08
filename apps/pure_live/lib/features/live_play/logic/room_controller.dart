@@ -23,6 +23,7 @@ import 'package:pure_live/shared/danmaku/gift_flights.dart';
 import 'package:pure_live/shared/rooms/archive/archive_recording.dart';
 import 'package:pure_live/shared/rooms/archive/bilibili_archive_controller.dart';
 import 'package:pure_live/shared/rooms/archive_playback.dart';
+import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/platform_texts.dart';
 import 'package:pure_live/shared/rooms/play_quality.dart';
 import 'package:pure_live/shared/rooms/playback_diagnostics.dart';
@@ -999,8 +1000,17 @@ class LiveRoomController extends ChangeNotifier {
     if (!_current(epoch)) return;
     _startup?.markDetail();
     _room = fetched.withAudienceFallbackFrom(requested).fillFromDetail(requested);
+    if (!RoomPrivacyGate.isVisible(_room)) {
+      _stage = RoomStage.offline;
+      _startup = null;
+      await _stopStream();
+      _notify();
+      return;
+    }
     _notify();
-    unawaited(_saveFollowSnapshot());
+    if (!RoomPrivacyGate.isPrivate(_room)) {
+      unawaited(_saveFollowSnapshot());
+    }
     if (!_room.isPlayableNow) {
       _stage = RoomStage.offline;
       _startup = null;

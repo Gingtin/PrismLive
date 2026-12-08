@@ -6,6 +6,7 @@ import 'package:live_store/live_store.dart';
 import 'package:pure_live/app/network.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/shared/rooms/room_cards.dart';
+import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/room_feed.dart';
 
 /// The popular page's catalogues, one feed per platform, kept while the app
@@ -16,6 +17,7 @@ final class PopularCatalog {
   /// before each refresh (offline check, mobile-data notice).
   new(this.services, {this._probe = readNetworkKind}) {
     _settings = services.store.settings.changes.listen(_settingChanged);
+    RoomPrivacyGate.revision.addListener(_refreshVisibility);
   }
 
   /// The services.
@@ -47,9 +49,31 @@ final class PopularCatalog {
   /// Whether offline rooms are hidden.
   bool get hideOffline => _store.get(Settings.hideOfflineRooms);
 
+  GlobalCategory _activeCategory = GlobalCategory.dailyDefault;
+
+  /// Updates the active global category filter and refreshes all loaded feeds.
+  void setCategory(GlobalCategory category) {
+    if (_activeCategory == category) return;
+    _activeCategory = category;
+    _refreshVisibility();
+  }
+
+  void _refreshVisibility() {
+    for (final feed in _feeds.values) {
+      feed.visibilityChanged();
+    }
+  }
+
   /// Whether [room] is shown.
-  bool visible(LiveRoom room) =>
-      showUnplayable || !cannotPlayHere(room, signedIn: signedInOn(services.cookies, room.platform), hideOffline: hideOffline);
+  bool visible(LiveRoom room) {
+    if (!RoomPrivacyGate.isVisible(room)) return false;
+    if (!GlobalCategoryMapper.matchesRoom(room, _activeCategory)) return false;
+    if (RoomPrivacyGate.isUnlocked() && room.effectiveRestriction == LiveRestriction.adult) {
+      return true;
+    }
+    return showUnplayable ||
+        !cannotPlayHere(room, signedIn: signedInOn(services.cookies, room.platform), hideOffline: hideOffline);
+  }
 
   /// The feed of [platform].
   RoomFeed feedOf(String platform) => _feeds[platform] ??= RoomFeed(
@@ -91,6 +115,7 @@ final class PopularCatalog {
 
   /// Releases the feeds.
   void dispose() {
+    RoomPrivacyGate.revision.removeListener(_refreshVisibility);
     _rankTimer?.cancel();
     unawaited(_settings.cancel());
     for (final feed in _feeds.values) {

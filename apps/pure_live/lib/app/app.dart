@@ -38,6 +38,8 @@ import 'package:pure_live/routes/route_path.dart';
 import 'package:pure_live/routes/tv_router.dart';
 import 'package:pure_live/shared/background/custom_background.dart';
 import 'package:pure_live/shared/images.dart';
+import 'package:pure_live/shared/rooms/global_category_filter.dart';
+import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/tv/tv_app.dart';
 
 /// The app (3.x `MyApp`): theme, language, text size and the shared
@@ -85,6 +87,7 @@ class _PureLiveAppState extends ConsumerState<PureLiveApp> with WidgetsBindingOb
   VoidCallback? _stopPageToasts;
   late final FontLibrary _fonts;
   VoidCallback? _stopHomeWatch;
+  bool _wasPrivacyUnlocked = PrivateModeManager.instance.isUnlocked;
 
   @override
   void initState() {
@@ -97,6 +100,9 @@ class _PureLiveAppState extends ConsumerState<PureLiveApp> with WidgetsBindingOb
     imageCacheEpoch.addListener(_imagesCleared);
     _fonts = ref.read(fontLibraryProvider)..addListener(_imagesCleared);
     WidgetsBinding.instance.addObserver(this);
+    RoomPrivacyGate.isUnlocked = () => PrivateModeManager.instance.isUnlocked;
+    RoomPrivacyGate.isDynamicPrivatePlatform = DynamicPrivateRegistry.contains;
+    PrivateModeManager.instance.addListener(_onPrivacyGateChanged);
     // F.1c: the room switcher's refresh is the follows' silent full refresh
     // (3.x `refresh_favorite_rooms`).
     // B05: its last refresh time and failures show on the button.
@@ -167,6 +173,7 @@ class _PureLiveAppState extends ConsumerState<PureLiveApp> with WidgetsBindingOb
 
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_onPrivacyGateChanged);
     WidgetsBinding.instance.removeObserver(this);
     _stopPageToasts?.call();
     _stopHomeWatch?.call();
@@ -175,6 +182,16 @@ class _PureLiveAppState extends ConsumerState<PureLiveApp> with WidgetsBindingOb
     _fonts.removeListener(_imagesCleared);
     AppNavigator.router = null;
     super.dispose();
+  }
+
+  void _onPrivacyGateChanged() {
+    final nowUnlocked = PrivateModeManager.instance.isUnlocked;
+    final justLocked = _wasPrivacyUnlocked && !nowUnlocked;
+    _wasPrivacyUnlocked = nowUnlocked;
+    RoomPrivacyGate.notifyChanged();
+    if (justLocked && mounted) {
+      ref.read(globalCategoryProvider.notifier).resetToSafeDefault();
+    }
   }
 
   void _imagesCleared() {

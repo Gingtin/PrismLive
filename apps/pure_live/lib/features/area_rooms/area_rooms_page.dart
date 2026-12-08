@@ -13,6 +13,7 @@ import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/shared/rooms/platform_texts.dart';
 import 'package:pure_live/shared/rooms/room_cards.dart';
+import 'package:pure_live/shared/rooms/room_privacy_gate.dart';
 import 'package:pure_live/shared/rooms/room_feed.dart';
 import 'package:pure_live/shared/rooms/room_grid.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
@@ -94,18 +95,24 @@ class _AreaRoomsViewState extends ConsumerState<AreaRoomsView> {
       platform: widget.site.id,
       source: AreaRoomSource(widget.loader ?? areaRoomLoader(widget.site, widget.area), areaName: widget.area.areaName),
       // Rooms that cannot play here are hidden unless shown (UPGRADES 统一原则).
-      visible: (room) =>
-          _showUnplayable ||
-          !cannotPlayHere(
-            room,
-            signedIn: signedInOn(services.cookies, room.platform),
-            hideOffline: _hideOffline,
-          ),
+      visible: (room) {
+        if (!RoomPrivacyGate.isVisible(room)) return false;
+        if (RoomPrivacyGate.isUnlocked() && room.effectiveRestriction == LiveRestriction.adult) {
+          return true;
+        }
+        return _showUnplayable ||
+            !cannotPlayHere(
+              room,
+              signedIn: signedInOn(services.cookies, room.platform),
+              hideOffline: _hideOffline,
+            );
+      },
       // 3.x kept up to 20000 rooms of a directory.
       maxRooms: 5000,
       // I03.2 c1: offline and mobile data, as on the popular page.
       precheck: () => MobileDataNotice.precheck(probe),
     );
+    RoomPrivacyGate.revision.addListener(_onPrivacyChanged);
   }
 
   void _showHidden() {
@@ -113,8 +120,13 @@ class _AreaRoomsViewState extends ConsumerState<AreaRoomsView> {
     _feed.visibilityChanged();
   }
 
+  void _onPrivacyChanged() {
+    if (mounted) _feed.visibilityChanged();
+  }
+
   @override
   void dispose() {
+    RoomPrivacyGate.revision.removeListener(_onPrivacyChanged);
     unawaited(_settings.cancel());
     _feed.dispose();
     super.dispose();

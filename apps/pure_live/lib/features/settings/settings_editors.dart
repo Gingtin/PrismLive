@@ -10,6 +10,7 @@ import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/desktop/desktop_window.dart';
 import 'package:pure_live/app/services.dart';
+import 'package:pure_live/shared/rooms/global_category_filter.dart';
 import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/settings/settings_dialogs.dart';
 import 'package:pure_live/features/settings/settings_model.dart';
@@ -1188,6 +1189,43 @@ class PrivateModeTile extends StatelessWidget {
             ],
           ],
         );
+      },
+    );
+  }
+}
+
+
+/// Settings tile for choosing the default global landing category (default: Games).
+class DefaultLandingCategoryTile extends ConsumerWidget {
+  /// Creates the tile.
+  const new({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final currentCode = watchSetting(ref, Settings.defaultLandingCategory);
+    final current = GlobalCategory.fromCode(currentCode);
+    return SettingsLinkRow(
+      key: const ValueKey('settings-default-landing-category'),
+      icon: AppIcons.areas,
+      title: '默认首页分类',
+      subtitle: current.label,
+      choice: true,
+      onTap: () async {
+        final picked = await showAppOptionDialog<GlobalCategory>(
+          context: context,
+          title: '默认首页分类',
+          options: [
+            for (final category in GlobalCategory.values)
+              AppDialogOption(
+                value: category,
+                label: category.label,
+              ),
+          ],
+          selected: current,
+        );
+        if (picked == null) return;
+        await ref.read(storeProvider).settings.set(Settings.defaultLandingCategory, picked.code);
+        ref.read(globalCategoryProvider.notifier).select(picked);
       },
     );
   }

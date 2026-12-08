@@ -18,6 +18,7 @@ import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
 import 'package:pure_live/shared/rooms/paging.dart';
+import 'package:pure_live/shared/rooms/global_category_filter.dart';
 import 'package:pure_live/shared/rooms/room_feed.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
@@ -74,6 +75,7 @@ class _PopularPageState extends ConsumerState<PopularPage> with TickerProviderSt
 
   String? get _current {
     final tabs = _tabs;
+    _catalog.setCategory(ref.watch(globalCategoryProvider));
     if (tabs == null || _ids.isEmpty) return null;
     return _ids[tabs.index.clamp(0, _ids.length - 1)];
   }
@@ -264,10 +266,17 @@ class _PopularPageState extends ConsumerState<PopularPage> with TickerProviderSt
               buttonIcon: AppIcons.platformSettings,
               onButtonPressed: () => unawaited(AppNavigator.toNamed<void>(RoutePath.kSettingsHotAreas)),
             )
-          : TabBarView(
-              controller: tabs,
-              physics: const PureLivePageScrollPhysics(),
-              children: [for (final id in ids) PopularPlatformView(key: ValueKey('popular-$id'), platform: id)],
+          : Column(
+              children: [
+                const GlobalCategoryFilterStrip(),
+                Expanded(
+                  child: TabBarView(
+                    controller: tabs,
+                    physics: const PureLivePageScrollPhysics(),
+                    children: [for (final id in ids) PopularPlatformView(key: ValueKey('popular-$id'), platform: id)],
+                  ),
+                ),
+              ],
             ),
     );
   }

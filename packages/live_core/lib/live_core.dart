@@ -14,6 +14,7 @@ export 'src/input_recipe.dart';
 export 'src/json.dart';
 export 'src/legacy_placeholders.dart';
 export 'src/links.dart';
+export 'src/global_category.dart';
 export 'src/live_area.dart';
 export 'src/live_gift.dart';
 export 'src/live_gift_combo.dart';

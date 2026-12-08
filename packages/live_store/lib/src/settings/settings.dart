@@ -176,6 +176,14 @@ abstract final class Settings {
   /// The platform opened first.
   static const preferPlatform = StringSetting('preferPlatform', section: 'favorite', defaultValue: SiteIds.bilibili);
 
+  /// Default global content category opened on daily launch (`games` by default).
+  static const defaultLandingCategory = StringSetting(
+    'defaultLandingCategory',
+    section: 'favorite',
+    defaultValue: 'games',
+    allowed: {'games', 'music', 'dance', 'outdoor', 'chat_radio', 'sports', 'all'},
+  );
+
   // ---- history (history_controller.dart:8-15) ----
 
   /// History entries kept; 0 keeps everything; a negative count reads 50
@@ -2327,6 +2335,7 @@ abstract final class Settings {
     twitchLanguages,
     hotAreasList,
     preferPlatform,
+    defaultLandingCategory,
     historyLimit,
     themeMode,
     enableDynamicTheme,
