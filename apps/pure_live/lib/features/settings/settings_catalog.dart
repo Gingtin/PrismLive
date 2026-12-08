@@ -722,6 +722,14 @@ List<SettingsEntry> _build() {
       keywords: ['斗鱼', 'douyu', 'Cookie'],
     )
     ..group = '内容与隐私'
+    ..link(
+      'external_plugins',
+      '外部插件扩展',
+      AppIcons.releaseFile,
+      route: RoutePath.kSettingsPlugins,
+      desc: '安装本地或远程声明式规则插件，支持私有隔离开关与独立 Cookie 登录',
+      keywords: ['插件', '扩展', 'plugin', 'cookie', '私有'],
+    )
     ..add(
       'private_mode',
       'private_mode_title',

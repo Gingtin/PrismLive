@@ -775,16 +775,38 @@ abstract final class SiteIds {
 /// caches (Kuaishou's session cookie, for example) on each lookup.
 final class SiteRegistry {
   /// A registry that builds adapters with [factories], keyed by platform id.
-  /// Only supported ids are listed; the order is [SiteIds.supported].
-  new(Map<String, LiveSite Function()> factories) : _factories = Map.unmodifiable(factories);
+  /// Built-in ids follow [SiteIds.supported], followed by dynamically registered plugins.
+  new(Map<String, LiveSite Function()> factories) : _factories = Map<String, LiveSite Function()>.from(factories);
 
   final Map<String, LiveSite Function()> _factories;
   final Map<String, LiveSite> _sites = {};
+  final List<String> _dynamicIds = <String>[];
+
+  /// Registers or replaces a dynamic plugin site [factory] for [id].
+  void registerDynamic(String id, LiveSite Function() factory) {
+    final key = id.trim().toLowerCase();
+    if (key.isEmpty) return;
+    _factories[key] = factory;
+    _sites.remove(key);
+    if (!SiteIds.supported.contains(key) && !_dynamicIds.contains(key)) {
+      _dynamicIds.add(key);
+    }
+  }
+
+  /// Unregisters a dynamic plugin site by [id] and drops its cached instance.
+  bool unregisterDynamic(String id) {
+    final key = id.trim().toLowerCase();
+    if (SiteIds.supported.contains(key)) return false;
+    _sites.remove(key);
+    _dynamicIds.remove(key);
+    return _factories.remove(key) != null;
+  }
 
   /// Platform ids with an adapter, in display order.
   List<String> get ids => [
     for (final id in SiteIds.supported)
       if (_factories.containsKey(id)) id,
+    ..._dynamicIds,
   ];
 
   /// Every adapter, in display order.

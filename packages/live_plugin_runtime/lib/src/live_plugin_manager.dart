@@ -1,28 +1,44 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'dart:io';
+
 import 'package:live_net/live_net.dart';
 import 'package:live_plugin_runtime/src/crypto/ed25519.dart';
+import 'package:live_plugin_runtime/src/installer/plugin_installer.dart';
 import 'package:live_plugin_runtime/src/live_plugin.dart';
 import 'package:live_plugin_runtime/src/manifest/plugin_manifest.dart';
 import 'package:live_plugin_runtime/src/sandbox/plugin_host_api.dart';
 import 'package:live_plugin_runtime/src/sandbox/plugin_sandbox.dart';
 import 'package:live_plugin_runtime/src/sandbox/plugin_security.dart';
 
-/// Central manager for loading, verifying, and maintaining live plugins.
+/// Callback returning an isolated auth cookie/token for [pluginId].
+typedef PluginCookieProvider = String? Function(String pluginId);
+
+/// Central manager for loading, verifying, installing, and maintaining live plugins.
 class LivePluginManager {
   /// Creates a [LivePluginManager].
   new({
     LiveHttp? http,
+    PluginStore? store,
+    PluginCookieProvider? cookieProvider,
     void Function(String message)? onLog,
   })  : _http = http ?? IoLiveHttp(),
+        _store = store,
+        _cookieProvider = cookieProvider,
         _onLog = onLog ?? ((_) {});
 
   final LiveHttp _http;
+  final PluginStore? _store;
+  final PluginCookieProvider? _cookieProvider;
   final void Function(String message) _onLog;
 
   final Map<String, LivePluginSite> _installedPlugins = {};
   final Map<String, LivePluginSite> _fallbackCache = {};
+  final Map<String, PluginBundle> _bundles = {};
+
+  /// Installed bundles metadata keyed by lowercase plugin ID.
+  List<PluginBundle> get installedBundles => _bundles.values.toList();
 
   /// All currently active and verified plugin platform adapters.
   List<LivePluginSite> get installedSites => _installedPlugins.values.toList();
@@ -39,8 +55,12 @@ class LivePluginManager {
     required String script,
     bool verifySignature = true,
   }) {
+    final pluginId = manifest.id.trim().toLowerCase();
     final hostApi = PluginHostApi(
+      pluginId: pluginId,
       allowedDomains: manifest.allowedDomains,
+      authDomains: manifest.authDomains,
+      cookieProvider: _cookieProvider == null ? null : () => _cookieProvider(pluginId),
       http: _http,
       onLog: _onLog,
     );
@@ -68,6 +88,105 @@ class LivePluginManager {
       }
       rethrow;
     }
+  }
+
+  /// Installs and persists a [bundle].
+  Future<LivePluginSite> installBundle(PluginBundle bundle, {bool verifySignature = true}) async {
+    final effectiveVerify = verifySignature && !bundle.allowUntrusted;
+    final site = loadPlugin(
+      manifest: bundle.manifest,
+      script: bundle.script,
+      verifySignature: effectiveVerify,
+    );
+    _bundles[bundle.manifest.id.trim().toLowerCase()] = bundle;
+    await _store?.saveBundle(bundle);
+    return site;
+  }
+
+  /// Installs a plugin from raw JSON bundle text.
+  Future<LivePluginSite> installFromJson(
+    String rawJson, {
+    bool verifySignature = true,
+    bool? userMarkedPrivate,
+    bool allowUntrusted = false,
+  }) {
+    final bundle = PluginInstaller.loadFromJson(
+      rawJson,
+      userMarkedPrivate: userMarkedPrivate,
+      allowUntrusted: allowUntrusted,
+    );
+    return installBundle(bundle, verifySignature: verifySignature);
+  }
+
+  /// Installs a plugin from a local file path.
+  Future<LivePluginSite> installFromFile(
+    String filePath, {
+    bool verifySignature = true,
+    bool? userMarkedPrivate,
+    bool allowUntrusted = false,
+  }) async {
+    final bundle = await PluginInstaller.loadFromFile(
+      File(filePath),
+      userMarkedPrivate: userMarkedPrivate,
+      allowUntrusted: allowUntrusted,
+    );
+    return installBundle(bundle, verifySignature: verifySignature);
+  }
+
+  /// Downloads and installs a plugin from an HTTPS [url].
+  Future<LivePluginSite> installFromUrl(
+    Uri url, {
+    bool verifySignature = true,
+    bool allowHttp = false,
+    bool? userMarkedPrivate,
+    bool allowUntrusted = false,
+  }) async {
+    final bundle = await PluginInstaller.fetchFromUrl(
+      url,
+      http: _http,
+      allowHttp: allowHttp,
+      userMarkedPrivate: userMarkedPrivate,
+      allowUntrusted: allowUntrusted,
+    );
+    return installBundle(bundle, verifySignature: verifySignature);
+  }
+
+  /// Unloads an active plugin from memory without deleting persisted bundle.
+  bool unloadPlugin(String id) {
+    final key = id.trim().toLowerCase();
+    _fallbackCache.remove(key);
+    return _installedPlugins.remove(key) != null;
+  }
+
+  /// Uninstalls a plugin from memory and deletes its persisted bundle.
+  Future<bool> uninstallPlugin(String id) async {
+    final key = id.trim().toLowerCase();
+    unloadPlugin(key);
+    _bundles.remove(key);
+    return await _store?.deleteBundle(key) ?? false;
+  }
+
+  /// Restores persisted bundles on startup; skips private bundles when [includePrivate] is false.
+  Future<List<LivePluginSite>> restoreInstalledPlugins({bool includePrivate = false}) async {
+    final store = _store;
+    if (store == null) return const [];
+    final bundles = await store.loadAllBundles();
+    final loaded = <LivePluginSite>[];
+    for (final bundle in bundles) {
+      _bundles[bundle.manifest.id.trim().toLowerCase()] = bundle;
+      if (bundle.effectivePrivate && !includePrivate) continue;
+      try {
+        final site = loadPlugin(
+          manifest: bundle.manifest,
+          script: bundle.script,
+          verifySignature: !bundle.allowUntrusted,
+        );
+        loaded.add(site);
+      } on Object catch (e) {
+        _onLog('Failed to restore plugin "${bundle.manifest.id}": $e');
+      }
+    }
+    return loaded;
   }
 
   /// Utility to sign a plugin script with a 64-byte secret key.

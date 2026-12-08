@@ -55,6 +55,7 @@ final Map<String, PageBuilder> pageRoutes = {
   RoutePath.kSearch: (route) => SearchPage(route: route),
   RoutePath.kBackup: (route) => buildSettingsRoutePage(route)!,
   RoutePath.kIptv: (route) => buildSettingsRoutePage(route)!,
+  RoutePath.kSettingsPlugins: (route) => buildSettingsRoutePage(route)!,
   RoutePath.kAbout: (route) => AboutPage(route: route),
   RoutePath.kAreaRooms: (route) => AreaRoomsPage(route: route),
   RoutePath.kLivePlay: (route) => LivePlayPage(route: route),

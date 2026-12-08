@@ -22,6 +22,11 @@ class PluginManifest {
     this.entryPoint = 'index.js',
     this.websiteUrl,
     this.aliases = const [],
+    this.schemaVersion = '1.0',
+    this.authDomains = const [],
+    this.requiresAuth = false,
+    this.loginUrl,
+    this.sha256,
   });
 
   /// Deserializes a manifest from JSON map.
@@ -47,6 +52,11 @@ class PluginManifest {
 
     final rawAliases = json['aliases'] as List<dynamic>? ?? [];
     final aliases = rawAliases.map((a) => a.toString()).toList();
+    final rawAuthDomains = json['authDomains'] as List<dynamic>? ?? [];
+    final authDomains = rawAuthDomains
+        .map((d) => d.toString().toLowerCase())
+        .where((d) => d.isNotEmpty)
+        .toList();
 
     return PluginManifest(
       id: json['id'] as String? ?? '',
@@ -66,6 +76,11 @@ class PluginManifest {
       entryPoint: json['entryPoint'] as String? ?? 'index.js',
       websiteUrl: json['websiteUrl'] as String?,
       aliases: aliases,
+      schemaVersion: json['schemaVersion'] as String? ?? '1.0',
+      authDomains: authDomains,
+      requiresAuth: json['requiresAuth'] as bool? ?? false,
+      loginUrl: json['loginUrl'] as String?,
+      sha256: json['sha256'] as String?,
     );
   }
 
@@ -114,6 +129,21 @@ class PluginManifest {
   /// Keyword aliases for search.
   final List<String> aliases;
 
+  /// Declarative rule schema version.
+  final String schemaVersion;
+
+  /// Subset of [allowedDomains] permitted to receive isolated auth cookies.
+  final List<String> authDomains;
+
+  /// Whether this plugin supports or requires user cookie login.
+  final bool requiresAuth;
+
+  /// Optional WebView login URL for interactive cookie capture.
+  final String? loginUrl;
+
+  /// Optional SHA-256 digest of the plugin payload.
+  final String? sha256;
+
   /// Converts this manifest into a strongly-typed [SourceDescriptor].
   SourceDescriptor toSourceDescriptor({SourceSupportStatus supportStatus = SourceSupportStatus.ready}) {
     return SourceDescriptor(
@@ -148,6 +178,11 @@ class PluginManifest {
       'entryPoint': entryPoint,
       if (websiteUrl != null) 'websiteUrl': websiteUrl,
       'aliases': aliases,
+      if (schemaVersion != '1.0') 'schemaVersion': schemaVersion,
+      if (authDomains.isNotEmpty) 'authDomains': authDomains,
+      if (requiresAuth) 'requiresAuth': requiresAuth,
+      if (loginUrl != null) 'loginUrl': loginUrl,
+      if (sha256 != null) 'sha256': sha256,
     };
   }
 }

@@ -8,15 +8,56 @@ class PluginHostApi {
   /// Creates a [PluginHostApi].
   new({
     required this.allowedDomains,
+    this.pluginId = 'plugin',
+    this.authDomains = const [],
+    String? Function()? cookieProvider,
     LiveHttp? http,
     void Function(String message)? onLog,
-  })  : _http = http ?? IoLiveHttp(),
+  })  : _cookieProvider = cookieProvider,
+        _http = http ?? IoLiveHttp(),
         _onLog = onLog ?? _defaultLog;
+
+  /// Unique plugin identifier for request scoping.
+  final String pluginId;
 
   /// Whitelist of allowed domain names for network requests.
   final List<String> allowedDomains;
+
+  /// Subset of [allowedDomains] allowed to receive the plugin's isolated Cookie.
+  final List<String> authDomains;
+
+  final String? Function()? _cookieProvider;
   final LiveHttp _http;
   final void Function(String message) _onLog;
+
+  Map<String, String> _buildHeaders(Uri uri, Map<String, String>? callerHeaders) {
+    final merged = <String, String>{};
+    if (callerHeaders != null) {
+      for (final entry in callerHeaders.entries) {
+        if (entry.key.toLowerCase() == 'cookie' && authDomains.isNotEmpty) {
+          continue;
+        }
+        merged[entry.key] = entry.value;
+      }
+    }
+    final cookie = _cookieProvider?.call()?.trim();
+    if (cookie != null &&
+        cookie.isNotEmpty &&
+        authDomains.isNotEmpty &&
+        DomainWhitelistValidator.isAllowed(uri, authDomains)) {
+      merged['Cookie'] = cookie;
+    }
+    return merged;
+  }
+
+  Map<String, String> _sanitizeResponseHeaders(Map<String, String> headers) {
+    final cleaned = <String, String>{};
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == 'set-cookie') continue;
+      cleaned[entry.key] = entry.value;
+    }
+    return cleaned;
+  }
 
   static void _defaultLog(String message) {
     // In production or tests, plugins can log debug info safely.
@@ -31,15 +72,15 @@ class PluginHostApi {
     DomainWhitelistValidator.assertAllowed(uri, allowedDomains);
 
     final request = LiveRequest(
-      site: 'plugin',
+      site: 'plugin:$pluginId',
       url: uri,
-      headers: headers ?? const {},
+      headers: _buildHeaders(uri, headers),
     );
     final response = await _http.send(request);
 
     return {
       'statusCode': response.status,
-      'headers': response.headers,
+      'headers': _sanitizeResponseHeaders(response.headers),
       'body': response.text,
     };
   }
@@ -63,17 +104,17 @@ class PluginHostApi {
     }
 
     final request = LiveRequest(
-      site: 'plugin',
+      site: 'plugin:$pluginId',
       url: uri,
       method: 'POST',
-      headers: headers ?? const {},
+      headers: _buildHeaders(uri, headers),
       body: bodyBytes,
     );
     final response = await _http.send(request);
 
     return {
       'statusCode': response.status,
-      'headers': response.headers,
+      'headers': _sanitizeResponseHeaders(response.headers),
       'body': response.text,
     };
   }

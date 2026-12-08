@@ -158,4 +158,7 @@ abstract final class RoutePath {
   /// 设置 → 日志管理 (3.x's log group of the backup page, U.11a Q1; the page
   /// lives with the backup feature, the settings row opens it by path).
   static const kLogs = '/logs';
+
+  /// 设置 → 外部插件扩展。
+  static const kSettingsPlugins = '/settings_plugins';
 }

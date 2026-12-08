@@ -13,6 +13,7 @@ import 'package:live_record/live_record.dart';
 import 'package:live_store/live_store.dart';
 import 'package:pure_live/app/app_log.dart';
 import 'package:pure_live/app/launch_args.dart';
+import 'package:pure_live/app/plugins.dart';
 import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/shared/remote/playback_remote.dart';
 import 'package:pure_live/shared/remote/screen_capture.dart';
@@ -144,6 +145,20 @@ final Provider<PlaybackSession Function({MpvEngineConfig? config})> playbackSess
 /// The recorder; null where this build has no FFmpeg (see
 /// [AppServices.recorder]).
 final Provider<Recorder?> recorderProvider = Provider((ref) => ref.watch(appServicesProvider).recorder);
+
+/// External plugin coordinator (install, declarative runtime, dynamic sites, isolated auth).
+final Provider<PluginHostController> pluginHostProvider = Provider<PluginHostController>((ref) {
+  final services = ref.watch(appServicesProvider);
+  final controller = PluginHostController(
+    http: services.http,
+    sites: services.sites,
+    secrets: services.store.secrets,
+    dataRoot: services.dataRoot,
+  );
+  unawaited(controller.initialize());
+  ref.onDispose(controller.dispose);
+  return controller;
+});
 
 /// Recording: settings, directory, recorder and the user actions of the
 /// live room's record button (see [AppRecording]).

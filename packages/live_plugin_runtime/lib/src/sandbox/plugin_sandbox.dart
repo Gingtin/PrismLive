@@ -5,6 +5,7 @@ import 'package:live_core/live_core.dart';
 import 'package:live_plugin_runtime/src/contract/plugin_contract.dart';
 import 'package:live_plugin_runtime/src/crypto/ed25519.dart';
 import 'package:live_plugin_runtime/src/manifest/plugin_manifest.dart';
+import 'package:live_plugin_runtime/src/rules/declarative_rule_engine.dart';
 import 'package:live_plugin_runtime/src/sandbox/plugin_host_api.dart';
 import 'package:live_plugin_runtime/src/sandbox/plugin_security.dart';
 
@@ -33,12 +34,14 @@ class PluginSandbox implements PluginContract {
   final bool verifySignature;
 
   bool _isVerified = false;
+  DeclarativeRuleEngine? _declarativeRules;
 
   /// Whether this plugin has passed Ed25519 signature verification.
   bool get isVerified => _isVerified;
 
   void _initAndVerify() {
     _inspectSecurityViolations(script);
+    _declarativeRules = DeclarativeRuleEngine.tryParse(script);
 
     if (verifySignature) {
       if (manifest.signature.isEmpty) {
@@ -173,6 +176,10 @@ class PluginSandbox implements PluginContract {
       if (match != null) {
         return jsonDecode(match.group(1)!);
       }
+    }
+
+    if (_declarativeRules case final engine?) {
+      return engine.execute(funcName, args, hostApi: hostApi);
     }
 
     if (funcName == 'getRoomInfo') {
