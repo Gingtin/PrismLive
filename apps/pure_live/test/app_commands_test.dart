@@ -22,6 +22,9 @@ final class _FakeRoom implements RoomCommands {
   Future<void> togglePlay() async => calls.add('play');
 
   @override
+  Future<void> pauseAndMute() async => calls.add('pauseAndMute');
+
+  @override
   Future<void> refresh() async => calls.add('refresh');
 
   @override

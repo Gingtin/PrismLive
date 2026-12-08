@@ -35,6 +35,10 @@ class LivePluginSite extends LiveSite {
         platform: id,
         watching: '',
         liveStatus: LiveStatus.unknown,
+        isPrivate: manifest.isPrivate,
+        restriction: manifest.categories.contains(SourceCategory.privateContent)
+            ? LiveRestriction.adult
+            : LiveRestriction.none,
       );
     }
   }

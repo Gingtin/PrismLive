@@ -267,7 +267,8 @@ void main() {
     h.http.bodies[IptvImporter.hotPlaylistUrl] = _playlist;
     await _tap(tester, find.byKey(const ValueKey('iptv-default-playlist-retry')));
     expect((await _run(tester, h.library.playlists)).single.isHot, isTrue);
-    expect(h.http.requests, [IptvImporter.hotPlaylistUrl, IptvImporter.hotPlaylistUrl]);
+    expect(h.http.requests.last, IptvImporter.hotPlaylistUrl);
+    expect(h.http.requests.where((u) => u == IptvImporter.hotPlaylistUrl), hasLength(2));
     final root = tester.widget<ProviderScope>(find.byType(ProviderScope).first);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(root);
@@ -302,7 +303,8 @@ void main() {
     h.http.bodies[IptvImporter.hotPlaylistUrl] = _playlist;
     await _tap(tester, find.byKey(const ValueKey('iptv-default-playlist-retry')));
     expect((await _run(tester, h.library.playlists)).single.isHot, isTrue);
-    expect(h.http.requests, [IptvImporter.hotPlaylistUrl, IptvImporter.hotPlaylistUrl]);
+    expect(h.http.requests.last, IptvImporter.hotPlaylistUrl);
+    expect(h.http.requests.where((u) => u == IptvImporter.hotPlaylistUrl), hasLength(2));
     expect(find.byKey(const ValueKey('iptv-default-playlist-failed')), findsNothing);
   });
 

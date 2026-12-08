@@ -49,6 +49,7 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
   bool _includeEpg = true;
   bool _isPrivate = false;
   bool _submitting = false;
+  bool _wasUnlocked = PrivateModeManager.instance.isUnlocked;
 
   @override
   void initState() {
@@ -61,12 +62,16 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
   }
 
   void _onPrivacyChanged() {
-    if (!PrivateModeManager.instance.isUnlocked && mounted) {
+    final nowUnlocked = PrivateModeManager.instance.isUnlocked;
+    final justLocked = _wasUnlocked && !nowUnlocked;
+    _wasUnlocked = nowUnlocked;
+    if (!mounted) return;
+    if (justLocked) {
       setState(() {
         _isPrivate = false;
         _clear();
       });
-    } else if (mounted) {
+    } else {
       setState(() {});
     }
   }

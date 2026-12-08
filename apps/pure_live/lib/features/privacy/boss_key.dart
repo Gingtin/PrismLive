@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:pure_live/app/commands.dart';
 import 'package:pure_live/app/desktop/desktop_window.dart';
 import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
 
@@ -21,6 +22,7 @@ abstract final class BossKey {
     } on Object catch (_) {}
 
     // 2. Lock private mode and wipe volatile credentials
+    DynamicPrivateRegistry.clear();
     PrivateModeManager.instance.lock();
 
     // 3. Return to clean initial home route
