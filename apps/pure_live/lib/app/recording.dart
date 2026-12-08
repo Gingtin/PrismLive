@@ -426,7 +426,8 @@ final class AppRecording {
     this._storageAccess,
     this.tasksKey = recorderTasksKey,
     this.legacyDirectory,
-  });
+    StreamTeeCoordinator? streamTee,
+  }) : streamTee = streamTee ?? StreamTeeCoordinator();
 
   /// 3.x's default recording folder ([legacyRecordDirectory]); its finished
   /// recordings move to the default folder once at [start].
@@ -459,8 +460,57 @@ final class AppRecording {
   Future<void>? _loaded;
   Future<void>? _started;
 
-  /// Whether this build can record.
-  bool get available => recorder != null;
+  /// Native Rust loopback relay and zero-copy Stream Tee coordinator (gracefully
+  /// degrades to no-op when `libpurelive_core_rs` is not loaded).
+  final StreamTeeCoordinator streamTee;
+
+  /// Whether native Rust zero-copy Stream Tee recording is available on this host.
+  bool get isRustStreamTeeAvailable => streamTee.isAvailable;
+
+  /// Whether this build can record (via FFmpeg or native Rust Stream Tee).
+  bool get available => recorder != null || streamTee.isAvailable;
+
+  /// Opens a Rust loopback relay session for [upstreamUrl], or returns null to fall back.
+  StreamTeeSession? openZeroCopyRelay({
+    required String sessionId,
+    required String upstreamUrl,
+    required String site,
+    NetworkMode? networkMode,
+    Map<String, String>? headers,
+    bool isFlv = true,
+  }) => streamTee.openPlaybackRelay(
+    sessionId: sessionId,
+    upstreamUrl: upstreamUrl,
+    site: site,
+    networkMode: networkMode,
+    headers: headers,
+    isFlv: isFlv,
+  );
+
+  /// Starts zero-copy Stream Tee recording for an active FLV relay session,
+  /// returning false when unavailable so callers can fall back to FFmpeg [addTask].
+  Future<bool> startZeroCopyRecording({
+    required String sessionId,
+    required String filePrefix,
+    int maxDurationSecs = 3600,
+    int maxBytes = 0,
+  }) async {
+    if (!streamTee.isAvailable) return false;
+    final outputDir = (await storage.recordDirectory()).path;
+    return streamTee.startZeroCopyRecording(
+      sessionId: sessionId,
+      outputDir: outputDir,
+      filePrefix: filePrefix,
+      maxDurationSecs: maxDurationSecs,
+      maxBytes: maxBytes,
+    );
+  }
+
+  /// Stops zero-copy Stream Tee recording for [sessionId].
+  bool stopZeroCopyRecording(String sessionId) => streamTee.stopZeroCopyRecording(sessionId);
+
+  /// Whether [sessionId] is actively recording via Rust Stream Tee.
+  bool isZeroCopyRecording(String sessionId) => streamTee.isZeroCopyRecording(sessionId);
 
   /// Loads the settings (once; pages wait for it).
   Future<void> loadSettings() => _loaded ??= settings.load();
@@ -557,6 +607,7 @@ final class AppRecording {
     }
     await _taskChanges?.cancel();
     await chat?.dispose();
+    streamTee.dispose();
   }
 }
 
@@ -575,6 +626,7 @@ AppRecording buildAppRecording({
   Future<bool> Function(RecordStorage storage, {required bool interactive})? storageAccess,
   String? Function()? caFile,
   String tasksKey = recorderTasksKey,
+  StreamTeeCoordinator? streamTee,
 }) {
   final settings = RecordSettingsStore(store);
   final storage = RecordStorage(
@@ -611,6 +663,7 @@ AppRecording buildAppRecording({
     storageAccess: access,
     tasksKey: tasksKey,
     legacyDirectory: legacyRecordDirectory,
+    streamTee: streamTee ?? StreamTeeCoordinator(),
   );
 }
 

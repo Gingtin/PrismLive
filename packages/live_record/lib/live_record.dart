@@ -18,6 +18,7 @@ export 'src/naming.dart';
 export 'src/policy.dart';
 export 'src/recorder.dart';
 export 'src/resolver.dart';
+export 'src/rust_stream_tee.dart';
 export 'src/scheduler.dart';
 export 'src/segments.dart';
 export 'src/settings.dart';
