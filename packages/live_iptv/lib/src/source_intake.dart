@@ -207,6 +207,48 @@ final class SourceIntakePreview {
 
   /// Whether anything actionable was extracted.
   bool get isEmpty => subscriptionUrls.isEmpty && channels.isEmpty;
+
+  /// Serializes deduplicated inline [channels] (with UDPXY rewrites and
+  /// anti-hotlink headers preserved) into a standard `#EXTM3U` playlist string
+  /// ready for [IptvImporter.importPlaylistText].
+  String toM3u() {
+    if (channels.isEmpty) return '';
+    final buffer = StringBuffer('#EXTM3U
+');
+    for (final channel in channels) {
+      for (final line in channel.lines) {
+        final attrs = <String>[];
+        if (channel.tvgId != null && channel.tvgId!.isNotEmpty) {
+          attrs.add('tvg-id="${_escapeM3uAttr(channel.tvgId!)}"');
+        }
+        if (channel.logo != null && channel.logo!.isNotEmpty) {
+          attrs.add('tvg-logo="${_escapeM3uAttr(channel.logo!)}"');
+        }
+        if (channel.group.isNotEmpty) {
+          attrs.add('group-title="${_escapeM3uAttr(channel.group)}"');
+        }
+        final attrStr = attrs.isEmpty ? '' : ' ${attrs.join(' ')}';
+        final label = (line.label != null && line.label!.isNotEmpty)
+            ? '${channel.displayName} (${line.label})'
+            : channel.displayName;
+        buffer.writeln('#EXTINF:-1$attrStr,$label');
+        for (final entry in line.headers.entries) {
+          final key = entry.key.trim().toLowerCase();
+          final val = entry.value.trim();
+          if (val.isEmpty) continue;
+          if (key == 'user-agent') {
+            buffer.writeln('#EXTVLCOPT:http-user-agent=$val');
+          } else if (key == 'referer' || key == 'referrer') {
+            buffer.writeln('#EXTVLCOPT:http-referrer=$val');
+          }
+        }
+        buffer.writeln(line.url);
+      }
+    }
+    return buffer.toString();
+  }
+
+  static String _escapeM3uAttr(String value) => value.replaceAll('"', "'");
 }
 
 /// Universal source intake, URL normalization, UDPXY multicast rewriting, and

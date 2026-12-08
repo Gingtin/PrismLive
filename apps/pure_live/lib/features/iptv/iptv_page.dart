@@ -15,6 +15,7 @@ import 'package:pure_live/features/iptv/iptv_data.dart';
 import 'package:pure_live/features/iptv/iptv_import.dart';
 import 'package:pure_live/features/iptv/iptv_settings.dart';
 import 'package:pure_live/features/iptv/iptv_speed_test_dialog.dart';
+import 'package:pure_live/features/iptv/iptv_universal_intake_card.dart';
 import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
@@ -414,6 +415,64 @@ class _IptvPageState extends ConsumerState<IptvPage> {
         );
         open = false;
         if (result != null) await _announce(kind, result);
+    }
+  }
+
+  Future<void> _importFromIntakePreview(
+    SourceIntakePreview preview, {
+    required String name,
+    required bool includeEpg,
+  }) async {
+    final importer = _importer;
+    if (importer == null || preview.isEmpty) return;
+    if (_importing || _defaultGuideLoading) {
+      _toast(i18n('iptv_import_in_progress'));
+      return;
+    }
+
+    for (var i = 0; i < preview.subscriptionUrls.length; i++) {
+      final url = preview.subscriptionUrls[i];
+      final itemName = preview.subscriptionUrls.length == 1 ? name : '$name #${i + 1}';
+      final result = await _guarded(
+        () => importer.importPlaylistFromUrl(
+          url,
+          name: itemName,
+          confirmReplace: _confirmFor(IptvImportKind.playlist),
+        ),
+      );
+      if (!mounted) return;
+      await _announce(IptvImportKind.playlist, result);
+    }
+
+    if (preview.channels.isNotEmpty) {
+      final m3u = preview.toM3u();
+      if (m3u.isNotEmpty) {
+        final result = await _guarded(
+          () => importer.importPlaylistText(
+            m3u,
+            name,
+            confirmReplace: _confirmFor(IptvImportKind.playlist),
+          ),
+        );
+        if (!mounted) return;
+        await _announce(IptvImportKind.playlist, result);
+      }
+    }
+
+    if (includeEpg && preview.epgUrls.isNotEmpty) {
+      for (var i = 0; i < preview.epgUrls.length; i++) {
+        final url = preview.epgUrls[i];
+        final epgName = preview.epgUrls.length == 1 ? '$name EPG' : '$name EPG #${i + 1}';
+        final result = await _guarded(
+          () => importer.importGuideFromUrl(
+            url,
+            name: epgName,
+            confirmReplace: _confirmFor(IptvImportKind.guide),
+          ),
+        );
+        if (!mounted) return;
+        await _announce(IptvImportKind.guide, result);
+      }
     }
   }
 
@@ -840,6 +899,11 @@ class _IptvPageState extends ConsumerState<IptvPage> {
               onTap: () => unawaited(_restoreHot()),
             ),
         ],
+      ),
+      const SizedBox(height: 12),
+      IptvUniversalIntakeCard(
+        busy: _importing || _defaultGuideLoading,
+        onImport: _importFromIntakePreview,
       ),
       const SizedBox(height: 12),
       if (_defaultPlaylistLoading && !hotRemoved)

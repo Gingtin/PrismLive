@@ -91,5 +91,22 @@ CCTV1 [超清],http://v4.example.com/cctv1.m3u8\$重复源
       // IPv4 line prioritized ahead of IPv6 when preferIpv6 is false
       expect(channel.lines.first.isIpv6, isFalse);
     });
+
+    test('toM3u serializes deduplicated channels with UDPXY rewrite and VLC headers', () {
+      const raw = '''#EXTM3U
+#EXTINF:-1 tvg-id="cctv1" group-title="央视",CCTV-1 HD
+#EXTVLCOPT:http-user-agent=PureLiveTest/1.0
+#EXTVLCOPT:http-referrer=https://origin.example.com/
+rtp://239.1.1.1:8000
+''';
+      final preview = SourceIntakeEngine.inspect(raw, udpxyGateway: 'http://192.168.5.2:4022');
+      final m3u = preview.toM3u();
+      expect(m3u, contains('#EXTM3U'));
+      expect(m3u, contains('tvg-id="cctv1"'));
+      expect(m3u, contains('group-title="央视"'));
+      expect(m3u, contains('#EXTVLCOPT:http-user-agent=PureLiveTest/1.0'));
+      expect(m3u, contains('#EXTVLCOPT:http-referrer=https://origin.example.com/'));
+      expect(m3u, contains('http://192.168.5.2:4022/rtp/239.1.1.1:8000'));
+    });
   });
 }
