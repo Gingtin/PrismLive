@@ -14,7 +14,7 @@ on:
       publish_release:
         description: Create/update a GitHub Release with all built APKs and SHA256SUMS.txt
         type: boolean
-        default: false
+        default: true
   push:
     branches: [ master ]
     tags: [ 'v*' ]
@@ -315,25 +315,68 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/master' || github.event.inputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             RELEASE_TAG="${GITHUB_REF#refs/tags/}"
-            PRERELEASE_FLAG=""
+            RELEASE_TITLE="PrismLive ${RELEASE_TAG}"
+            if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "$RELEASE_TITLE" \
+                --generate-notes
+            fi
           else
-            RELEASE_TAG="android-v${APP_VERSION}-${APP_BUILD}"
-            PRERELEASE_FLAG="--prerelease"
-          fi
+            RELEASE_TAG="android-latest"
+            RELEASE_TITLE="PrismLive Android Latest (v${APP_VERSION}+${APP_BUILD} · ${SHORT_SHA})"
+            RELEASE_NOTES=$(cat <<EOF
+          自动构建自 \`master\` 分支提交 \`${SHORT_SHA}\`：${COMMIT_MSG}
 
-          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "PrismLive ${RELEASE_TAG}" \
-              --generate-notes \
-              $PRERELEASE_FLAG
+          ### 安装包说明
+          - \`*android-arm64-v8a-release.apk\`：主流 64 位手机 / 平板 / 电视盒子（推荐）
+          - \`*android-armeabi-v7a-release.apk\`：老款 32 位安卓设备
+          - \`*android-x86_64-release.apk\`：模拟器 / x86 安卓设备
+          - \`*android-universal-release.apk\`：全架构通用包
+
+          ### SHA-256 校验
+          \`\`\`
+          $(cat dist/android/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          )
+
+            # Keep the rolling tag aligned with the latest built commit (never matches v* trigger)
+            git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
+            git push -f origin "refs/tags/${RELEASE_TAG}"
+
+            if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              # Remove stale APK assets from older version/build names before uploading fresh ones
+              while IFS= read -r asset; do
+                [ -z "$asset" ] && continue
+                if [ ! -f "dist/android/$asset" ]; then
+                  gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes || true
+                fi
+              done < <(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+
+              gh release edit "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "$RELEASE_TITLE" \
+                --notes "$RELEASE_NOTES" \
+                --prerelease
+            else
+              gh release create "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --target "$GITHUB_SHA" \
+                --title "$RELEASE_TITLE" \
+                --notes "$RELEASE_NOTES" \
+                --prerelease
+            fi
           fi
 
           gh release upload "$RELEASE_TAG" dist/android/* --repo "$GITHUB_REPOSITORY" --clobber
