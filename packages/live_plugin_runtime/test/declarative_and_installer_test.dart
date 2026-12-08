@@ -177,5 +177,79 @@ void main() {
       final loadedUnlocked = await restored.restoreInstalledPlugins(includePrivate: true);
       expect(loadedUnlocked.map((s) => s.id).toSet(), {'pub_site', 'priv_site'});
     });
+
+    test('supports static listMap arrays with context template interpolation and interpolated defaults', () async {
+      final fakeHttp = _PluginFakeHttp()
+        ..responses['https://api.example.com/cam/alice'] = LiveResponse(
+          status: 200,
+          headers: const {},
+          bodyBytes: utf8.encode(
+            jsonEncode({
+              'isLive': true,
+              'cam': {'streamName': 's_9988', 'server': 'node01'},
+            }),
+          ),
+        );
+
+      final manager = LivePluginManager(http: fakeHttp);
+      final bundleJson = jsonEncode({
+        'manifest': {
+          'id': 'static_list_demo',
+          'name': 'Static List Demo',
+          'version': '1.0.0',
+          'author': 'Test',
+          'allowedDomains': ['api.example.com', 'cdn.example.com'],
+          'isPrivate': true,
+        },
+        'rules': {
+          'vars': {'cdn': 'https://cdn.example.com/hls'},
+          'getRoomInfo': {
+            'steps': [
+              {
+                'responseType': 'json',
+                'request': {'method': 'GET', 'url': 'https://api.example.com/cam/{{roomId}}'},
+              },
+            ],
+            'map': {
+              'title': {'path': r'$.missing', 'default': '{{roomId}}'},
+              'isLive': {'path': r'$.isLive', 'transform': 'toBool'},
+            },
+          },
+          'getPlayQualities': {
+            'steps': [
+              {
+                'responseType': 'json',
+                'request': {'method': 'GET', 'url': 'https://api.example.com/cam/{{roomId}}'},
+                'extract': {
+                  'streamName': {'path': r'$.cam.streamName', 'default': ''},
+                  'server': {'path': r'$.cam.server', 'default': 'edge'},
+                },
+              },
+            ],
+            'listMap': [
+              {
+                'quality': 'Auto HLS',
+                'urls': ['{{cdn}}/{{streamName}}/master/{{streamName}}_auto.m3u8'],
+              },
+              {
+                'quality': 'Fallback',
+                'urls': ['https://{{server}}.cdn.example.com/{{streamName}}.m3u8'],
+              },
+            ],
+          },
+        },
+      });
+
+      final site = await manager.installFromJson(bundleJson, allowUntrusted: true);
+      final room = await site.getRoomDetail(roomId: 'alice');
+      expect(room.title, 'alice');
+      expect(room.liveStatus, LiveStatus.live);
+
+      final qualities = await site.getPlayQualities(detail: room);
+      expect(qualities, hasLength(2));
+      expect(qualities[0].quality, 'Auto HLS');
+      expect(qualities[0].urls.single, 'https://cdn.example.com/hls/s_9988/master/s_9988_auto.m3u8');
+      expect(qualities[1].urls.single, 'https://node01.cdn.example.com/s_9988.m3u8');
+    });
   });
 }

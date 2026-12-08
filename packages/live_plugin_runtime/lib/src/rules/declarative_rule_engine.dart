@@ -87,6 +87,12 @@ final class DeclarativeRuleEngine {
     }
 
     final listMap = rule['listMap'];
+    if (listMap is List) {
+      return [
+        for (final entry in listMap.whereType<Map<String, dynamic>>())
+          _mapFields(lastPayload, entry, context),
+      ];
+    }
     if (listMap is Map<String, dynamic>) {
       final itemsPath = rule['items']?.toString() ?? r'$';
       final items = _extractByPath(lastPayload, itemsPath);
@@ -192,7 +198,8 @@ final class DeclarativeRuleEngine {
         value = source;
       }
       if (value == null && spec.containsKey('default')) {
-        value = spec['default'];
+        final def = spec['default'];
+        value = def is String ? _interpolateSimple(def, context) : def;
       }
       final transforms = spec['transform'];
       if (transforms is List) {
