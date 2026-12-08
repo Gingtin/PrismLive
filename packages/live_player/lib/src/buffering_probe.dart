@@ -48,7 +48,7 @@ final class NativeBufferingProbe {
     _buffering = true;
     if (_timer != null || _reported) return;
     final generation = _generation;
-    _timer = Timer(const Duration(seconds: 3), () async {
+    _timer = Timer(const Duration(seconds: 6), () async {
       _timer = null;
       _reported = true;
       final values = await Future.wait(properties.map(_value));

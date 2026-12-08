@@ -207,11 +207,7 @@ final class MpvEngineConfig {
       rtxSuperResolution: rtxVideoSuperResolution,
       platform: platform,
     );
-    final (cacheSecs, readaheadSecs, maxBytes) = switch (liveBufferProfile) {
-      'ultra_low' => ('1', '0.5', '${16 * 1024 * 1024}'),
-      'anti_stall' => ('15', '6', '${64 * 1024 * 1024}'),
-      _ => ('6', '2', '${32 * 1024 * 1024}'),
-    };
+    final (cacheSecs, readaheadSecs, maxBytes) = liveBufferValues(liveBufferProfile);
     return {
       'force-seekable': 'yes',
       'protocol_whitelist': 'httpproxy,udp,rtp,tcp,tls,data,file,http,https,crypto,rtmp,rtmps,rtsp,srt',
@@ -229,16 +225,17 @@ final class MpvEngineConfig {
       'demuxer-max-back-bytes': '${4 * 1024 * 1024}',
       'demuxer-donate-buffer': 'no',
       'demuxer-readahead-secs': readaheadSecs,
+      'framedrop': 'vo',
       'network-timeout': '15',
       // Low-latency TCP connection handshake
       'tcp-fastopen': 'yes',
       // Automatic transport-level reconnect and socket read-write deadline for live streams
       'stream-lavf-o':
-          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000',
       'demuxer-lavf-o':
-          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
-      // Leave a failing hardware decoder after the first failing frame.
-      'hwdec-software-fallback': '1',
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000',
+      // Tolerate transient non-IDR/splice frames before falling back to CPU software decode.
+      'hwdec-software-fallback': '5',
       'ao': ?audioOutput,
       if (af.isNotEmpty) 'af': af,
       if (vf.isNotEmpty) 'vf': vf,
@@ -253,6 +250,13 @@ final class MpvEngineConfig {
     };
   }
 }
+
+/// Returns `(cacheSecs, readaheadSecs, maxBytes)` for a live buffer [profile].
+(String, String, String) liveBufferValues(String profile) => switch (profile) {
+  'ultra_low' => ('3', '1.5', '${16 * 1024 * 1024}'),
+  'anti_stall' => ('24', '10', '${64 * 1024 * 1024}'),
+  _ => ('12', '5', '${48 * 1024 * 1024}'),
+};
 
 /// Builds a composite audio filter string for mpv's `af` property.
 String buildAudioFilterString({

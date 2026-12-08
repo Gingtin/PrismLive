@@ -74,7 +74,7 @@ final class SessionTimings {
     this.sourceRefresh = const Duration(seconds: 12),
     this.unexpectedPauseGrace = const Duration(milliseconds: 350),
     this.unexpectedPauseFailure = const Duration(seconds: 5),
-    this.bufferingStall = const Duration(seconds: 12),
+    this.bufferingStall = const Duration(seconds: 16),
     this.stallNotice = const Duration(seconds: 4),
     this.frameStall = const Duration(seconds: 10),
     this.recoveryBudgetReset = const Duration(seconds: 30),

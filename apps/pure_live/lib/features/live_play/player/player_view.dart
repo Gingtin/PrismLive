@@ -1253,36 +1253,25 @@ class _RoomPlayerState extends ConsumerState<RoomPlayer> {
             right: 0,
             child: IgnorePointer(
               child: Center(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.65),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: Colors.white.withValues(alpha: 0.25), width: 0.8),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.35),
-                            blurRadius: 12,
-                            offset: const Offset(0, 3),
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.fast_forward_rounded, color: Colors.amber, size: 20),
-                          const SizedBox(width: 8),
-                          Text(
-                            i18n('live_play_long_press_speedup_hud'),
-                            style: Theme.of(context).textTheme.titleSmall?.emphasis
-                                .copyWith(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 0.5),
-                          ),
-                        ],
-                      ),
+                child: RepaintBoundary(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.78),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: Colors.white.withValues(alpha: 0.22), width: 0.8),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.fast_forward_rounded, color: Colors.amber, size: 20),
+                        const SizedBox(width: 8),
+                        Text(
+                          i18n('live_play_long_press_speedup_hud'),
+                          style: Theme.of(context).textTheme.titleSmall?.emphasis
+                              .copyWith(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 0.5),
+                        ),
+                      ],
                     ),
                   ),
                 ),

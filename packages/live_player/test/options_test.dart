@@ -13,14 +13,15 @@ void main() {
     expect(properties['network-timeout'], '15');
     expect(
       properties['stream-lavf-o'],
-      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
+      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000',
     );
     expect(
       properties['demuxer-lavf-o'],
-      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,rw_timeout=10000000',
+      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000',
     );
-    expect(properties['hwdec-software-fallback'], '1');
-    expect(properties['demuxer-max-bytes'], '33554432');
+    expect(properties['hwdec-software-fallback'], '5');
+    expect(properties['framedrop'], 'vo');
+    expect(properties['demuxer-max-bytes'], '50331648');
     expect(properties['demuxer-max-back-bytes'], '4194304');
     expect(properties['demuxer-donate-buffer'], 'no');
     expect(properties['cache-on-disk'], 'no');
@@ -116,10 +117,10 @@ void main() {
   });
 
   test('liveBufferProfile configures cache, readahead and buffer caps', () {
-    expect(const MpvEngineConfig(liveBufferProfile: 'ultra_low').liveProperties['cache-secs'], '1');
-    expect(const MpvEngineConfig(liveBufferProfile: 'ultra_low').liveProperties['demuxer-readahead-secs'], '0.5');
-    expect(const MpvEngineConfig().liveProperties['cache-secs'], '6');
-    expect(const MpvEngineConfig(liveBufferProfile: 'anti_stall').liveProperties['cache-secs'], '15');
-    expect(const MpvEngineConfig(liveBufferProfile: 'anti_stall').liveProperties['demuxer-readahead-secs'], '6');
+    expect(const MpvEngineConfig(liveBufferProfile: 'ultra_low').liveProperties['cache-secs'], '3');
+    expect(const MpvEngineConfig(liveBufferProfile: 'ultra_low').liveProperties['demuxer-readahead-secs'], '1.5');
+    expect(const MpvEngineConfig().liveProperties['cache-secs'], '12');
+    expect(const MpvEngineConfig(liveBufferProfile: 'anti_stall').liveProperties['cache-secs'], '24');
+    expect(const MpvEngineConfig(liveBufferProfile: 'anti_stall').liveProperties['demuxer-readahead-secs'], '10');
   });
 }

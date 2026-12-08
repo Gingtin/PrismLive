@@ -498,7 +498,7 @@ class _LivePlayPageState extends ConsumerState<LivePlayPage> with SingleTickerPr
     final controller = _controller = runtime.controller;
     _autoRoomSwitch?.setRoom(controller.room, automatic: automatic);
     controller.addListener(_syncAutoRoomSwitch);
-    _autoRoomStates = runtime.session.states.listen((_) => _syncAutoRoomSwitch());
+    _autoRoomStates = runtime.session.states.distinct((a, b) => a.status == b.status && a.error == b.error).listen((_) => _syncAutoRoomSwitch());
     _syncAutoRoomSwitch();
     _orientation = runtime.orientation;
     _reconnect = runtime.reconnect;

@@ -260,14 +260,12 @@ final class MpvEngine
 
   @override
   Future<void> setLiveBufferProfile(String profile) async {
-    final (cacheSecs, readaheadSecs, maxBytes) = switch (profile) {
-      'ultra_low' => ('1', '0.5', '${16 * 1024 * 1024}'),
-      'anti_stall' => ('15', '6', '${64 * 1024 * 1024}'),
-      _ => ('6', '2', '${32 * 1024 * 1024}'),
-    };
-    await _setProperty('cache-secs', cacheSecs);
-    await _setProperty('demuxer-readahead-secs', readaheadSecs);
-    await _setProperty('demuxer-max-bytes', maxBytes);
+    final (cacheSecs, readaheadSecs, maxBytes) = liveBufferValues(profile);
+    await Future.wait([
+      _setProperty('cache-secs', cacheSecs),
+      _setProperty('demuxer-readahead-secs', readaheadSecs),
+      _setProperty('demuxer-max-bytes', maxBytes),
+    ]);
   }
 
   late final NativeDiagnosticGate _gate;
