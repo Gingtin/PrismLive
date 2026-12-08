@@ -103,6 +103,9 @@ abstract interface class RoomCommands {
   /// Pauses or plays (space).
   Future<void> togglePlay();
 
+  /// Explicitly pauses and mutes playback (used by Boss Key).
+  Future<void> pauseAndMute();
+
   /// Loads the room again (⌘R; v3's R).
   Future<void> refresh();
 

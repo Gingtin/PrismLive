@@ -2051,6 +2051,14 @@ final class _RoomMenu implements RoomCommands {
   Future<void> togglePlay() async => await _state._controller?.togglePlayback();
 
   @override
+  Future<void> pauseAndMute() async {
+    final controller = _state._controller;
+    if (controller == null) return;
+    await controller.session.pause();
+    await controller.setVolume(0);
+  }
+
+  @override
   Future<void> refresh() async => await _state._controller?.load();
 
   @override

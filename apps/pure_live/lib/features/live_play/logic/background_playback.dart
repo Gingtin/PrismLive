@@ -807,7 +807,11 @@ class RoomBackgroundPolicy with WidgetsBindingObserver {
     // O01.3 R1: an open, a reconnect, a stopped broadcast or a call away
     // from the app show as playing, so the foreground service stays.
     final playing = state.isActive || kept;
-    final wanted = (playing || status == PlaybackStatus.paused) && continues;
+    final r = controller.room;
+    final privateRoom = r.isPrivate ||
+        SiteIds.descriptorOf(r.platform).isPrivate ||
+        r.effectiveRestriction == LiveRestriction.adult;
+    final wanted = !privateRoom && (playing || status == PlaybackStatus.paused) && continues;
     if (wanted && !_notified) {
       // Only first shown from the foreground: Android 12 and later refuse
       // to start the media notification's foreground service from the

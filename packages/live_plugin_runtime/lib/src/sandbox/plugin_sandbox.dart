@@ -123,6 +123,10 @@ class PluginSandbox implements PluginContract {
       area: area,
       watching: watching,
       liveStatus: isLive ? LiveStatus.live : LiveStatus.offline,
+      isPrivate: manifest.isPrivate,
+      restriction: manifest.categories.contains(SourceCategory.privateContent)
+          ? LiveRestriction.adult
+          : LiveRestriction.none,
     );
   }
 

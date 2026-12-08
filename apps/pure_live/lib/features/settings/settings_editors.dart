@@ -1092,30 +1092,105 @@ class OverlayPermissionTile extends StatelessWidget {
   );
 }
 
-/// Tile toggling private mode with optional PIN verification.
+/// Tile toggling private mode with optional PIN verification, auto-lock, and PIN setup.
 class PrivateModeTile extends StatelessWidget {
   /// Creates the tile.
   const new({super.key});
+
+  Future<void> _configurePin(BuildContext context) async {
+    final manager = PrivateModeManager.instance;
+    final controller = TextEditingController();
+    String? error;
+    final pin = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setState) => AlertDialog(
+          title: Text(manager.hasPin ? '修改 6 位隐私 PIN 码' : '设置 6 位隐私 PIN 码'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            obscureText: true,
+            maxLength: 6,
+            keyboardType: TextInputType.number,
+            decoration: InputDecoration(
+              hintText: '输入 6 位数字 PIN',
+              errorText: error,
+              counterText: '',
+            ),
+          ),
+          actions: [
+            if (manager.hasPin)
+              TextButton(
+                onPressed: () {
+                  manager.clearPin();
+                  Navigator.pop(ctx);
+                },
+                child: const Text('清除 PIN'),
+              ),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(i18n('cancel'))),
+            FilledButton(
+              onPressed: () {
+                final v = controller.text.trim();
+                if (v.length != 6 || int.tryParse(v) == null) {
+                  setState(() => error = '请输入恰好 6 位数字');
+                  return;
+                }
+                Navigator.pop(ctx, v);
+              },
+              child: Text(i18n('confirm')),
+            ),
+          ],
+        ),
+      ),
+    );
+    controller.dispose();
+    if (pin != null) {
+      manager.setPin(pin);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: PrivateModeManager.instance,
       builder: (context, _) {
-        final isUnlocked = PrivateModeManager.instance.isUnlocked;
-        return SettingsSwitchRow(
-          key: const ValueKey('settings-private-mode-toggle'),
-          title: i18n('private_mode_title'),
-          subtitle: i18n('private_mode_desc'),
-          icon: Icons.shield_outlined,
-          value: isUnlocked,
-          onChanged: (enable) async {
-            if (enable) {
-              await PrivateModeManager.instance.requestUnlock(context);
-            } else {
-              PrivateModeManager.instance.lock();
-            }
-          },
+        final manager = PrivateModeManager.instance;
+        final isUnlocked = manager.isUnlocked;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SettingsSwitchRow(
+              key: const ValueKey('settings-private-mode-toggle'),
+              title: i18n('private_mode_title'),
+              subtitle: i18n('private_mode_desc'),
+              icon: Icons.shield_outlined,
+              value: isUnlocked,
+              onChanged: (enable) async {
+                if (enable) {
+                  await manager.requestUnlock(context);
+                } else {
+                  manager.lock();
+                }
+              },
+            ),
+            if (isUnlocked) ...[
+              SettingsSwitchRow(
+                key: const ValueKey('settings-private-autolock-toggle'),
+                title: '切后台自动上锁',
+                subtitle: '应用切至后台或锁屏时立即隐藏私有源并清理内存缓存',
+                icon: AppIcons.infoLine,
+                value: manager.autoLockOnBackground,
+                onChanged: manager.setAutoLockOnBackground,
+              ),
+              SettingsLinkRow(
+                key: const ValueKey('settings-private-pin-setup'),
+                icon: AppIcons.platformSettings,
+                title: manager.hasPin ? '修改 / 清除 6 位 PIN 码' : '设置 6 位访问 PIN 码',
+                subtitle: manager.hasPin ? '已启用 PBKDF2 加密保护' : '当前未设 PIN，解锁需再次确认',
+                onTap: () => unawaited(_configurePin(context)),
+              ),
+            ],
+          ],
         );
       },
     );

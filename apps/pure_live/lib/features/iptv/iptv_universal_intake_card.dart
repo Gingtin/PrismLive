@@ -5,12 +5,14 @@ import 'package:flutter/services.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/features/iptv/iptv_import.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
 
 /// Callback triggered when the user confirms importing an analyzed [preview].
 typedef IptvUniversalIntakeSubmit = Future<void> Function(
   SourceIntakePreview preview, {
   required String name,
   required bool includeEpg,
+  bool isPrivate,
 });
 
 /// Paste-to-recognize universal source intake card powered by [SourceIntakeEngine].
@@ -45,19 +47,33 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
 
   SourceIntakePreview _preview = const SourceIntakePreview(kind: SourceIntakeKind.unknown);
   bool _includeEpg = true;
+  bool _isPrivate = false;
   bool _submitting = false;
 
   @override
   void initState() {
     super.initState();
+    PrivateModeManager.instance.addListener(_onPrivacyChanged);
     _input.addListener(_reanalyze);
     _udpxy.addListener(_reanalyze);
     _mirror.addListener(_reanalyze);
     if (widget.initialText.isNotEmpty) _reanalyze();
   }
 
+  void _onPrivacyChanged() {
+    if (!PrivateModeManager.instance.isUnlocked && mounted) {
+      setState(() {
+        _isPrivate = false;
+        _clear();
+      });
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
   @override
   void dispose() {
+    PrivateModeManager.instance.removeListener(_onPrivacyChanged);
     _input.dispose();
     _name.dispose();
     _udpxy.dispose();
@@ -129,7 +145,12 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
     setState(() => _submitting = true);
     try {
       final resolvedName = _name.text.trim().isEmpty ? _defaultNameFor(_preview) : _name.text.trim();
-      await widget.onImport(_preview, name: resolvedName, includeEpg: _includeEpg);
+      await widget.onImport(
+        _preview,
+        name: resolvedName,
+        includeEpg: _includeEpg,
+        isPrivate: _isPrivate && PrivateModeManager.instance.isUnlocked,
+      );
       if (mounted) {
         _clear();
       }
@@ -252,6 +273,18 @@ class _IptvUniversalIntakeCardState extends State<IptvUniversalIntakeCard> {
                   onChanged: disabled ? null : (v) => setState(() => _includeEpg = v),
                   title: Text('同步导入识别到的 ${_preview.epgUrls.length} 个 EPG 节目单', style: context.textStyles.t13),
                   secondary: Icon(AppIcons.guide, size: 18, color: scheme.primary),
+                ),
+              ],
+              if (PrivateModeManager.instance.isUnlocked) ...[
+                const SizedBox(height: 4),
+                SwitchListTile.adaptive(
+                  key: const ValueKey('iptv-universal-intake-private-toggle'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: _isPrivate,
+                  onChanged: disabled ? null : (v) => setState(() => _isPrivate = v),
+                  title: Text('仅在隐私模式下可见（导入至私密空间）', style: context.textStyles.t13),
+                  secondary: Icon(AppIcons.infoLine, size: 18, color: scheme.primary),
                 ),
               ],
               const SizedBox(height: 12),

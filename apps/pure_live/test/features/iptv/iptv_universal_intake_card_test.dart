@@ -19,7 +19,7 @@ void main() {
       await tester.pumpWidget(
         _wrap(
           IptvUniversalIntakeCard(
-            onImport: (preview, {required name, required includeEpg}) async {
+            onImport: (preview, {required name, required includeEpg, isPrivate = false}) async {
               submitted = preview;
               submittedName = name;
               submittedEpg = includeEpg;
@@ -53,7 +53,7 @@ void main() {
       await tester.pumpWidget(
         _wrap(
           IptvUniversalIntakeCard(
-            onImport: (preview, {required name, required includeEpg}) async {
+            onImport: (preview, {required name, required includeEpg, isPrivate = false}) async {
               submitted = preview;
             },
           ),
@@ -81,7 +81,7 @@ void main() {
       await tester.pumpWidget(
         _wrap(
           IptvUniversalIntakeCard(
-            onImport: (preview, {required name, required includeEpg}) async {
+            onImport: (preview, {required name, required includeEpg, isPrivate = false}) async {
               submitted = preview;
             },
           ),

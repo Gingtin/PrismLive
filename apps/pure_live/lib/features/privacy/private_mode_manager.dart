@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
@@ -31,16 +32,117 @@ class PrivateModeManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  static const int _pbkdf2Iterations = 100000;
+  static const int _maxFailedAttempts = 5;
+  static const Duration _lockoutDuration = Duration(seconds: 30);
+
   String? _hashedPin;
   String? _pinSalt;
+  bool _autoLockOnBackground = true;
+  bool _stealthMode = false;
+  int _failedAttempts = 0;
+  DateTime? _lockedUntil;
+  File? _vaultFile;
 
   /// Whether a custom PIN lock is currently configured.
   bool get hasPin => _hashedPin != null && _pinSalt != null;
 
+  /// Whether private mode automatically locks when the app is backgrounded.
+  bool get autoLockOnBackground => _autoLockOnBackground;
+
+  /// Whether overt private-mode toggles are hidden behind stealth triggers.
+  bool get stealthMode => _stealthMode;
+
+  /// Remaining lockout duration after too many wrong PIN attempts, or null.
+  Duration? get remainingLockout {
+    final until = _lockedUntil;
+    if (until == null) return null;
+    final left = until.difference(DateTime.now());
+    if (left <= Duration.zero) {
+      _lockedUntil = null;
+      _failedAttempts = 0;
+      return null;
+    }
+    return left;
+  }
+
   final Map<String, String> _sandboxedSessionTokens = {};
   final Map<String, Uint8List> _volatileThumbnailCache = {};
 
-  /// Sets or updates the 6-digit access PIN.
+  /// Attaches a local vault metadata file for cold-start persistence of PIN & rules.
+  Future<void> attachVaultFile(File file) async {
+    _vaultFile = file;
+    try {
+      if (!await file.exists()) return;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map<String, dynamic>) return;
+      _pinSalt = decoded['salt'] as String?;
+      _hashedPin = decoded['hash'] as String?;
+      _autoLockOnBackground = decoded['autoLockOnBackground'] as bool? ?? true;
+      _stealthMode = decoded['stealthMode'] as bool? ?? false;
+      notifyListeners();
+    } on Object catch (_) {}
+  }
+
+  Future<void> _persistVault() async {
+    final file = _vaultFile;
+    if (file == null) return;
+    try {
+      await file.parent.create(recursive: true);
+      await file.writeAsString(
+        jsonEncode({
+          if (_pinSalt != null) 'salt': _pinSalt,
+          if (_hashedPin != null) 'hash': _hashedPin,
+          'autoLockOnBackground': _autoLockOnBackground,
+          'stealthMode': _stealthMode,
+        }),
+        flush: true,
+      );
+    } on Object catch (_) {}
+  }
+
+  /// Updates background auto-lock preference.
+  void setAutoLockOnBackground(bool enabled) {
+    if (_autoLockOnBackground == enabled) return;
+    _autoLockOnBackground = enabled;
+    unawaited(_persistVault());
+    notifyListeners();
+  }
+
+  /// Updates stealth-mode preference.
+  void setStealthMode(bool enabled) {
+    if (_stealthMode == enabled) return;
+    _stealthMode = enabled;
+    unawaited(_persistVault());
+    notifyListeners();
+  }
+
+  static String _derivePinHash(String pin, String saltB64) {
+    final salt = base64Url.decode(saltB64);
+    final password = utf8.encode(pin);
+    final hmac = Hmac(sha256, password);
+    final block1 = List<int>.from(salt)..addAll(const [0, 0, 0, 1]);
+    var u = hmac.convert(block1).bytes;
+    final out = List<int>.from(u);
+    for (var i = 1; i < _pbkdf2Iterations; i++) {
+      u = hmac.convert(u).bytes;
+      for (var j = 0; j < out.length; j++) {
+        out[j] ^= u[j];
+      }
+    }
+    return base64Url.encode(out);
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  /// Sets or updates the 6-digit access PIN (PBKDF2-HMAC-SHA256, 100k rounds).
   void setPin(String pin) {
     if (pin.length != 6 || int.tryParse(pin) == null) {
       throw ArgumentError.value(pin, 'pin', 'PIN must be exactly 6 digits');
@@ -48,24 +150,40 @@ class PrivateModeManager extends ChangeNotifier {
     final random = Random.secure();
     final saltBytes = List<int>.generate(16, (_) => random.nextInt(256));
     final salt = base64Url.encode(saltBytes);
-    final hash = sha256.convert(utf8.encode('$salt:$pin')).toString();
+    final hash = _derivePinHash(pin, salt);
 
     _pinSalt = salt;
     _hashedPin = hash;
+    _failedAttempts = 0;
+    _lockedUntil = null;
+    unawaited(_persistVault());
     notifyListeners();
   }
 
-  /// Verifies a candidate PIN against the stored hash.
+  /// Verifies a candidate PIN against the stored hash with brute-force backoff.
   bool verifyPin(String pin) {
     if (_hashedPin == null || _pinSalt == null) return false;
-    final candidateHash = sha256.convert(utf8.encode('$_pinSalt:$pin')).toString();
-    return candidateHash == _hashedPin;
+    if (remainingLockout != null) return false;
+    final candidateHash = _derivePinHash(pin, _pinSalt!);
+    if (_constantTimeEquals(candidateHash, _hashedPin!)) {
+      _failedAttempts = 0;
+      _lockedUntil = null;
+      return true;
+    }
+    _failedAttempts++;
+    if (_failedAttempts >= _maxFailedAttempts) {
+      _lockedUntil = DateTime.now().add(_lockoutDuration);
+    }
+    return false;
   }
 
   /// Clears the configured PIN lock.
   void clearPin() {
     _hashedPin = null;
     _pinSalt = null;
+    _failedAttempts = 0;
+    _lockedUntil = null;
+    unawaited(_persistVault());
     notifyListeners();
   }
 
@@ -110,6 +228,10 @@ class PrivateModeManager extends ChangeNotifier {
     _isUnlocked = false;
     _sandboxedSessionTokens.clear();
     _volatileThumbnailCache.clear();
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } on Object catch (_) {}
     unawaited(_updateWindowSecurity(false));
     notifyListeners();
   }

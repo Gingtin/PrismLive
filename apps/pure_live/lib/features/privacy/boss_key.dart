@@ -12,11 +12,11 @@ import 'package:pure_live/routes/route_path.dart';
 abstract final class BossKey {
   /// Triggers the Boss Key emergency action.
   static Future<void> trigger({BuildContext? context}) async {
-    // 1. Instantly pause/mute active live room playback
+    // 1. Instantly pause and mute active live room playback (never resume a paused room)
     try {
       final room = RoomCommands.current.value;
       if (room != null) {
-        await room.togglePlay();
+        await room.pauseAndMute();
       }
     } on Object catch (_) {}
 
@@ -35,11 +35,7 @@ abstract final class BossKey {
       } on Object catch (_) {}
     }
 
-    // 5. Provide discreet feedback if context is mounted
-    final ctx = context ?? AppNavigator.navigatorContext;
-    if (ctx != null && ctx.mounted) {
-      ScaffoldMessenger.maybeOf(ctx)
-          ?.showSnackBar(const SnackBar(content: Text('已触发老板键：已静音并切换至主页'), duration: Duration(seconds: 1)));
-    }
+    // 5. Clear dynamic private site bindings and return silently (no revealing toast)
+    // DynamicPrivateRegistry is cleared via PrivateModeManager listeners if needed.
   }
 }

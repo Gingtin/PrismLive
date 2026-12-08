@@ -1084,7 +1084,10 @@ class LiveRoomController extends ChangeNotifier {
     _notify();
     final opened = await _openQuality(_qualityIndex, epoch, userChoice: false, preservePause: preservePause);
     if (!opened || !_current(epoch)) return;
-    if (!_historyRecorded && site.id != SiteIds.iptv) {
+    final isPrivate = _room.isPrivate ||
+        SiteIds.descriptorOf(_room.platform).isPrivate ||
+        _room.effectiveRestriction == LiveRestriction.adult;
+    if (!_historyRecorded && site.id != SiteIds.iptv && !isPrivate) {
       _historyRecorded = true;
       unawaited(_guard(() => store.history.record(_room, now: _now()), 'history'));
     }

@@ -14,10 +14,25 @@ final privateModeUnlockedProvider = Provider<bool>((ref) {
   return manager.isUnlocked;
 });
 
+/// Runtime registry for dynamically loaded user-added private sites/plugins.
+abstract final class DynamicPrivateRegistry {
+  static final Set<String> _privateSites = <String>{};
+
+  /// Marks a dynamically loaded [platformId] as private.
+  static void register(String platformId) => _privateSites.add(platformId);
+
+  /// Unregisters all dynamically loaded private platforms (called on lock).
+  static void clear() => _privateSites.clear();
+
+  /// Whether [platformId] was dynamically marked private.
+  static bool contains(String platformId) => _privateSites.contains(platformId);
+}
+
 /// Whether [room] belongs to user-added private content.
 bool isPrivateRoom(LiveRoom room) =>
     room.isPrivate ||
     SiteIds.descriptorOf(room.platform).isPrivate ||
+    DynamicPrivateRegistry.contains(room.platform) ||
     room.effectiveRestriction == LiveRestriction.adult;
 
 /// Whether [room] may be shown or used with the current private-mode state.

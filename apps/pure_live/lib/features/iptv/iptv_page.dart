@@ -483,7 +483,9 @@ class _IptvPageState extends ConsumerState<IptvPage> {
     SourceIntakePreview preview, {
     required String name,
     required bool includeEpg,
+    bool isPrivate = false,
   }) async {
+    bool canCommit() => !isPrivate || PrivateModeManager.instance.isUnlocked;
     final importer = _importer;
     if (importer == null || preview.isEmpty) return;
     if (_importing || _defaultGuideLoading) {
@@ -495,7 +497,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       final url = preview.subscriptionUrls[i];
       final itemName = preview.subscriptionUrls.length == 1 ? name : '$name #${i + 1}';
       final result = await _guarded(
-        () => importer.importPlaylistFromUrl(url, name: itemName, confirmReplace: _confirmFor(IptvImportKind.playlist)),
+        () => importer.importPlaylistFromUrl(url, name: itemName, isPrivate: isPrivate, confirmReplace: _confirmFor(IptvImportKind.playlist), canCommit: canCommit),
       );
       if (!mounted) return;
       await _announce(IptvImportKind.playlist, result);
@@ -505,7 +507,7 @@ class _IptvPageState extends ConsumerState<IptvPage> {
       final m3u = preview.toM3u();
       if (m3u.isNotEmpty) {
         final result = await _guarded(
-          () => importer.importPlaylistText(m3u, name, confirmReplace: _confirmFor(IptvImportKind.playlist)),
+          () => importer.importPlaylistText(m3u, name, isPrivate: isPrivate, confirmReplace: _confirmFor(IptvImportKind.playlist), canCommit: canCommit),
         );
         if (!mounted) return;
         await _announce(IptvImportKind.playlist, result);

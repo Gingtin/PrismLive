@@ -24,6 +24,8 @@ import 'package:pure_live/app/system_bars.dart';
 import 'package:pure_live/app/ui_mode.dart';
 import 'package:pure_live/features/favorite/favorite_controller.dart';
 import 'package:pure_live/features/home/home_menu.dart';
+import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/live_play/mini/floating_window.dart';
 import 'package:pure_live/features/live_play/switch_room/room_switch_panel.dart';
 import 'package:pure_live/features/remote_receiver/screen_mirror_page.dart';
@@ -184,7 +186,14 @@ class _PureLiveAppState extends ConsumerState<PureLiveApp> with WidgetsBindingOb
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(TvDevice.detect());
+    if (state == AppLifecycleState.resumed) {
+      unawaited(TvDevice.detect());
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      if (PrivateModeManager.instance.autoLockOnBackground && PrivateModeManager.instance.isUnlocked) {
+        DynamicPrivateRegistry.clear();
+        PrivateModeManager.instance.lock();
+      }
+    }
   }
 
   GoRouter _buildRouter({required bool tv}) {
