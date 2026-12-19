@@ -6,7 +6,7 @@
 
 路径规则按 OWNERS.toml 里的顺序第一条匹配的生效，所以一条目录规则只管前面的规则没拿走的文件。本页只随归属表、设置、来源和通道变化，加删代码文件不用重新生成。
 
-路径规则 248 条；设置 305 个（分节默认 24 条、单独指定 117 个）；来源 35 个；通道 24 个。
+路径规则 254 条；设置 334 个（分节默认 24 条、单独指定 117 个）；来源 35 个；通道 24 个。
 
 | 子分类 | 路径规则 | 设置 | 播放 | 弹幕 | 通道 |
 |---|---:|---:|---:|---:|---:|
@@ -22,10 +22,10 @@
 | A11 设置界面 | 3 | 1 |  |  |  |
 | A12 账号和数据界面 | 6 |  |  |  |  |
 | A13 网络电视和多画面界面 | 2 | 1 |  |  |  |
-| A15 小页面 | 6 |  |  |  |  |
+| A15 小页面 | 7 |  |  |  |  |
 | A16 桌面界面 | 1 | 13 |  |  |  |
 | A17 电视界面 | 3 | 19 |  |  |  |
-| A18 苹果平台界面 | 3 | 1 |  |  | 1 |
+| A18 苹果平台界面 | 4 | 1 |  |  | 1 |
 | C01 进房和房间逻辑 | 2 | 3 |  |  |  |
 | C02 小窗、画中画、后台播放 | 3 | 8 |  |  | 1 |
 | C03 直播间工具 | 3 | 2 |  |  |  |
@@ -33,7 +33,7 @@
 | D02 过滤和屏蔽 | 2 | 13 |  |  |  |
 | D03 飞行弹幕引擎 | 2 |  |  |  |  |
 | D04 数据流和性能 | 1 |  |  |  |  |
-| D05 弹幕设置生效 | 2 | 34 |  |  |  |
+| D05 弹幕设置生效 | 2 | 37 |  |  |  |
 | D07 礼物和付费消息 | 2 | 1 |  |  |  |
 | D08 本地互动 | 1 | 34 |  |  |  |
 | E01 国内五大平台 | 5 |  | 5 |  |  |
@@ -41,27 +41,27 @@
 | E03 海外平台 | 16 | 1 | 16 |  |  |
 | E04 链接解析和分享口令 | 2 |  |  |  |  |
 | E05 平台框架和模型 | 1 |  |  |  |  |
-| E06 平台层升级 | 1 |  |  |  |  |
+| E06 平台层升级 | 2 |  |  |  |  |
 | E07 平台巡检 | 1 |  |  |  |  |
-| G01 引擎 | 4 | 15 |  |  |  |
+| G01 引擎 | 5 | 36 |  |  |  |
 | G02 会话和恢复 | 1 |  |  |  |  |
 | G03 起播速度和弱网 | 1 |  |  |  |  |
 | G04 画面 |  | 3 |  |  |  |
 | G05 声音和媒体控制 | 2 | 7 |  |  | 1 |
 | H01 录制核心 | 2 | 1 |  |  |  |
 | H02 录制中心 | 6 |  |  |  |  |
-| H03 录制设置和存储 | 4 | 13 |  |  |  |
+| H03 录制设置和存储 | 4 | 15 |  |  |  |
 | H04 自动录制和排队 | 1 | 6 |  |  |  |
 | H05 录制通知 | 1 |  |  |  |  |
 | I01 首页外壳和全局 | 5 | 3 |  |  |  |
 | I02 热门 | 4 | 4 |  |  |  |
-| I03 分区 | 2 | 1 |  |  |  |
+| I03 分区 | 2 | 2 |  |  |  |
 | I04 关注 | 3 | 7 |  |  |  |
 | I05 搜索 | 5 |  |  |  |  |
 | I06 观看历史 | 2 | 1 |  |  |  |
 | I08 小页面 | 1 | 1 |  |  |  |
-| J01 设置 | 4 | 6 |  |  |  |
-| J02 存储和加密 | 2 |  |  |  | 1 |
+| J01 设置 | 4 | 8 |  |  |  |
+| J02 存储和加密 | 3 |  |  |  | 1 |
 | J03 备份恢复 | 2 | 1 |  |  |  |
 | J04 WebDAV | 5 | 6 |  |  |  |
 | J05 设备同步 | 5 | 1 |  |  |  |
@@ -95,7 +95,7 @@
 | Y01 版本签名和发布 | 2 |  |  |  |  |
 | Y02 更新通道 | 1 | 5 |  |  | 1 |
 | Z01 工具链和依赖 | 3 |  |  |  |  |
-| Z02 门禁 | 1 |  |  |  |  |
+| Z02 门禁 | 2 |  |  |  |  |
 | Z03 清点和归属 | 1 |  |  |  |  |
 | Z04 构建和装机 | 3 |  |  |  |  |
 | Z05 多语言 | 2 | 1 |  |  |  |
@@ -158,7 +158,7 @@
 
 ## A15 小页面
 
-- 代码：`apps/pure_live/lib/features/replay/`（三个平台共用的官方回放目录）、`apps/pure_live/lib/features/douyu_vod/`、`apps/pure_live/lib/features/about/`、`apps/pure_live/lib/features/toolbox/`、`apps/pure_live/lib/features/version/`、`apps/pure_live/lib/shared/links/`
+- 代码：`apps/pure_live/lib/features/replay/`（三个平台共用的官方回放目录）、`apps/pure_live/lib/features/douyu_vod/`、`apps/pure_live/lib/features/about/`、`apps/pure_live/lib/features/plugins/`、`apps/pure_live/lib/features/toolbox/`、`apps/pure_live/lib/features/version/`、`apps/pure_live/lib/shared/links/`
 
 ## A16 桌面界面
 
@@ -172,7 +172,7 @@
 
 ## A18 苹果平台界面
 
-- 代码：`apps/pure_live/lib/app/desktop/mac_menu_bar.dart`、`apps/pure_live/lib/app/commands.dart`、`apps/pure_live/lib/shared/navigation/`
+- 代码：`apps/pure_live/lib/app/desktop/mac_menu_bar.dart`、`apps/pure_live/lib/app/commands.dart`、`apps/pure_live/lib/features/command_palette/`、`apps/pure_live/lib/shared/navigation/`
 - 设置：`showMenuBarIcon`
 - 通道：`pure_live/key_commands`
 
@@ -214,7 +214,7 @@
 ## D05 弹幕设置生效
 
 - 代码：`apps/pure_live/lib/shared/danmaku/danmaku_settings.dart`、`apps/pure_live/lib/shared/danmaku/danmaku_templates.dart`
-- 设置：`danmakuFontFamilyFileName`、`hideDanmaku`、`noEmojiMode`、`danmakuTopArea`、`danmakuArea`、`danmakuBottomArea`、`danmakuSpeed`、`danmakuFontSize`、`danmakuFontWeight`、`danmakuFontBorder`、`danmakuOpacity`、`enableDanmakuDisplay`、`enableDanmakuStroke`、`showFullscreenSuperChat`、`danmakuPausedBehavior`、`danmakuFps`、`danmakuAutoFps`、`danmakuMaxVisibleCount`、`savedDanmakuTemplate`、`danmakuFontFamilyName`、`enablePipDanmaku`、`pipDanmakuAutoScale`、`pipDanmaNoEmojiMode`、`pipDanmakuUseOriginalColor`、`pipDanmakuColor`、`pipDanmakuFontSize`、`pipDanmakuFontWeight`、`pipDanmakuSpeed`、`pipDanmakuOpacity`、`pipDanmakuArea`、`pipDanmakuMaxVisibleCount`、`pipDanmakuEmitInterval`、`pipDanmakuFps`、`pipDanmakuAutoFps`
+- 设置：`danmakuFontFamilyFileName`、`hideDanmaku`、`noEmojiMode`、`danmakuTopArea`、`danmakuArea`、`danmakuBottomArea`、`danmakuSpeed`、`danmakuFontSize`、`danmakuFontWeight`、`danmakuFontBorder`、`danmakuOpacity`、`enableDanmakuDisplay`、`enableDanmakuStroke`、`danmakuGlowRadius`、`danmakuOutlineThickness`、`danmakuBurstAlert`、`showFullscreenSuperChat`、`danmakuPausedBehavior`、`danmakuFps`、`danmakuAutoFps`、`danmakuMaxVisibleCount`、`savedDanmakuTemplate`、`danmakuFontFamilyName`、`enablePipDanmaku`、`pipDanmakuAutoScale`、`pipDanmaNoEmojiMode`、`pipDanmakuUseOriginalColor`、`pipDanmakuColor`、`pipDanmakuFontSize`、`pipDanmakuFontWeight`、`pipDanmakuSpeed`、`pipDanmakuOpacity`、`pipDanmakuArea`、`pipDanmakuMaxVisibleCount`、`pipDanmakuEmitInterval`、`pipDanmakuFps`、`pipDanmakuAutoFps`
 
 ## D07 礼物和付费消息
 
@@ -253,7 +253,7 @@
 
 ## E06 平台层升级
 
-- 代码：`apps/pure_live/lib/app/platforms.dart`
+- 代码：`apps/pure_live/lib/app/platforms.dart`、`packages/live_plugin_runtime/`
 
 ## E07 平台巡检
 
@@ -261,8 +261,8 @@
 
 ## G01 引擎
 
-- 代码：`apps/pure_live/lib/shared/rooms/playback_telemetry.dart`、`packages/live_media/`、`packages/live_player/lib/src/engine*.dart`、`packages/live_player/lib/src/mpv_*.dart`
-- 设置：`videoPlayerKey`、`enableCodec`、`preferH264`、`bilibiliPreferRaw`、`playerCompatMode`、`customPlayerOutput`、`videoOutputDriver`、`audioOutputDriver`、`videoHardwareDecoder`、`floatWindowPosition`、`useSystemPip`、`floatOverlayTipShown`、`portraitFullscreenDanmakuLayout`、`playbackHud`、`playbackLineDetails`
+- 代码：`apps/pure_live/lib/shared/rooms/playback_telemetry.dart`、`packages/live_bridge/`、`packages/live_media/`、`packages/live_player/lib/src/engine*.dart`、`packages/live_player/lib/src/mpv_*.dart`
+- 设置：`videoPlayerKey`、`enableCodec`、`preferH264`、`bilibiliPreferRaw`、`playerCompatMode`、`customPlayerOutput`、`videoOutputDriver`、`audioOutputDriver`、`videoHardwareDecoder`、`floatWindowPosition`、`useSystemPip`、`floatOverlayTipShown`、`portraitFullscreenDanmakuLayout`、`enableAmbientLighting`、`ambientLightingIntensity`、`ambientLightingBlurRadius`、`autoLineFailover`、`autoLineFailoverDelay`、`autoQualityFallback`、`audioLoudnorm`、`audioLoudnormTarget`、`playerHapticFeedback`、`videoSharpen`、`smoothMotion`、`audioEqualizerPreset`、`audioEqualizerBands`、`liveLowLatencyChase`、`longPressSpeedup`、`videoBrightness`、`videoContrast`、`videoSaturation`、`videoGamma`、`audioChannelMode`、`liveBufferProfile`、`playbackHud`、`playbackLineDetails`
 
 ## G02 会话和恢复
 
@@ -294,7 +294,7 @@
 ## H03 录制设置和存储
 
 - 代码：`apps/pure_live/lib/features/record_settings/record_settings_texts.dart`、`packages/live_record/lib/src/naming.dart`、`packages/live_record/lib/src/settings.dart`、`packages/live_record/lib/src/storage.dart`
-- 设置：`segmentTime`、`autoReconnect`、`maxCacheMB`、`enableCacheLimit`、`recordSavePath`、`default_quality`、`max_retry_count`、`retry_delay`、`recorder_prefer_best_stream`、`recorder_rw_timeout`、`recorder_thread_queue_size`、`recorder_folder_naming_strategy`、`recorder_record_danmaku`
+- 设置：`segmentTime`、`autoReconnect`、`maxCacheMB`、`enableCacheLimit`、`recordSavePath`、`default_quality`、`max_retry_count`、`retry_delay`、`recorder_prefer_best_stream`、`recorder_rw_timeout`、`recorder_thread_queue_size`、`recorder_folder_naming_strategy`、`recorder_record_danmaku`、`autoRecordFollows`、`autoRecordMaxStreams`
 
 ## H04 自动录制和排队
 
@@ -318,7 +318,7 @@
 ## I03 分区
 
 - 代码：`apps/pure_live/lib/features/areas/area_catalog.dart`、`apps/pure_live/lib/features/areas/areas_common.dart`
-- 设置：`hotAreasList`
+- 设置：`hotAreasList`、`defaultLandingCategory`
 
 ## I04 关注
 
@@ -342,11 +342,11 @@
 ## J01 设置
 
 - 代码：`apps/pure_live/lib/features/settings/loading_style_names.dart`、`apps/pure_live/lib/features/settings/settings_catalog.dart`、`apps/pure_live/lib/features/settings/settings_model.dart`、`packages/live_store/lib/src/settings/`
-- 设置：`autoRefreshTime`、`desktopPauseWhenMinimized`、`autoSwitchLiveFollows`、`multiviewMixAudio`、`autoShutDownTime`、`enableAutoShutDownTime`
+- 设置：`autoRefreshTime`、`desktopPauseWhenMinimized`、`autoSwitchLiveFollows`、`multiviewMixAudio`、`hideOfflineRooms`、`preferRealtimeCover`、`autoShutDownTime`、`enableAutoShutDownTime`
 
 ## J02 存储和加密
 
-- 代码：`apps/pure_live/lib/platform/secret_cipher.dart`、`packages/live_store/`
+- 代码：`apps/pure_live/lib/platform/secret_cipher.dart`、`apps/pure_live/lib/features/privacy/`、`packages/live_store/`
 - 通道：`pure_live/secret_cipher`
 
 ## J03 备份恢复
@@ -508,7 +508,7 @@
 
 ## Z02 门禁
 
-- 代码：`tools/gate/`
+- 代码：`tools/arch_lint/`、`tools/gate/`
 
 ## Z03 清点和归属
 

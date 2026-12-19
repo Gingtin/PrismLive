@@ -76,7 +76,7 @@ def check_ffi_guards() -> list[str]:
     api_file = RUST_SRC / "api.rs"
     content = api_file.read_text(encoding="utf-8")
     fn_matches = list(
-        re.finditer(r'#\[no_mangle\]\s*pub\s+extern\s+"C"\s+fn\s+(\w+)', content)
+        re.finditer(r'#\[no_mangle\]\s*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)', content)
     )
     if not fn_matches:
         return ["rust/purelive_core_rs/src/api.rs: no #[no_mangle] C-ABI functions found"]

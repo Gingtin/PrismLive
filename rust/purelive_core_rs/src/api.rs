@@ -49,8 +49,10 @@ pub extern "C" fn purelive_core_init() -> i32 {
     })
 }
 
+/// # Safety
+/// `proxy_config_json`, if non-null, must point to a valid NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn purelive_relay_create(proxy_config_json: *const c_char) -> *mut RelayHandle {
+pub unsafe extern "C" fn purelive_relay_create(proxy_config_json: *const c_char) -> *mut RelayHandle {
     ffi_guard(std::ptr::null_mut(), || {
         let rt = match global_runtime() {
             Some(rt) => rt,
@@ -83,8 +85,10 @@ pub extern "C" fn purelive_relay_create(proxy_config_json: *const c_char) -> *mu
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a live pointer returned by `purelive_relay_create`.
 #[no_mangle]
-pub extern "C" fn purelive_relay_get_port(handle: *mut RelayHandle) -> u16 {
+pub unsafe extern "C" fn purelive_relay_get_port(handle: *mut RelayHandle) -> u16 {
     ffi_guard(0, || {
         if handle.is_null() {
             return 0;
@@ -94,8 +98,11 @@ pub extern "C" fn purelive_relay_get_port(handle: *mut RelayHandle) -> u16 {
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a live pointer returned by `purelive_relay_create`.
+/// `session_config_json`, if non-null, must point to a valid NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn purelive_relay_register_session(
+pub unsafe extern "C" fn purelive_relay_register_session(
     handle: *mut RelayHandle,
     session_config_json: *const c_char,
 ) -> *mut c_char {
@@ -122,8 +129,11 @@ pub extern "C" fn purelive_relay_register_session(
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a live pointer returned by `purelive_relay_create`.
+/// `session_id`, if non-null, must point to a valid NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn purelive_relay_unregister_session(
+pub unsafe extern "C" fn purelive_relay_unregister_session(
     handle: *mut RelayHandle,
     session_id: *const c_char,
 ) {
@@ -139,8 +149,11 @@ pub extern "C" fn purelive_relay_unregister_session(
     });
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a live pointer returned by `purelive_relay_create`.
+/// Non-null string arguments must point to valid NUL-terminated C strings.
 #[no_mangle]
-pub extern "C" fn purelive_relay_start_record(
+pub unsafe extern "C" fn purelive_relay_start_record(
     handle: *mut RelayHandle,
     session_id: *const c_char,
     output_dir: *const c_char,
@@ -182,8 +195,11 @@ pub extern "C" fn purelive_relay_start_record(
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a live pointer returned by `purelive_relay_create`.
+/// `session_id`, if non-null, must point to a valid NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn purelive_relay_stop_record(
+pub unsafe extern "C" fn purelive_relay_stop_record(
     handle: *mut RelayHandle,
     session_id: *const c_char,
 ) -> i32 {
@@ -205,8 +221,11 @@ pub extern "C" fn purelive_relay_stop_record(
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a live pointer returned by `purelive_relay_create`.
+/// `session_id`, if non-null, must point to a valid NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn purelive_relay_is_recording(
+pub unsafe extern "C" fn purelive_relay_is_recording(
     handle: *mut RelayHandle,
     session_id: *const c_char,
 ) -> i32 {
@@ -228,8 +247,11 @@ pub extern "C" fn purelive_relay_is_recording(
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a unique pointer returned by `purelive_relay_create`
+/// that has not already been destroyed.
 #[no_mangle]
-pub extern "C" fn purelive_relay_destroy(handle: *mut RelayHandle) {
+pub unsafe extern "C" fn purelive_relay_destroy(handle: *mut RelayHandle) {
     ffi_guard((), || {
         if handle.is_null() {
             return;
@@ -239,8 +261,11 @@ pub extern "C" fn purelive_relay_destroy(handle: *mut RelayHandle) {
     });
 }
 
+/// # Safety
+/// `ptr`, if non-null, must have been returned by this library via `CString::into_raw`
+/// and must not be freed more than once.
 #[no_mangle]
-pub extern "C" fn purelive_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn purelive_free_string(ptr: *mut c_char) {
     ffi_guard((), || {
         if !ptr.is_null() {
             unsafe {
@@ -255,8 +280,10 @@ pub struct DanmakuFilterHandle {
     pub filter: DanmakuDedupFilter,
 }
 
+/// # Safety
+/// `text`, if non-null, must point to a valid NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn purelive_simhash64(text: *const c_char) -> u64 {
+pub unsafe extern "C" fn purelive_simhash64(text: *const c_char) -> u64 {
     ffi_guard(0, || {
         if text.is_null() {
             return 0;
@@ -286,8 +313,11 @@ pub extern "C" fn purelive_danmaku_filter_create(
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a live pointer returned by `purelive_danmaku_filter_create`.
+/// `text`, if non-null, must point to a valid NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn purelive_danmaku_filter_is_duplicate(
+pub unsafe extern "C" fn purelive_danmaku_filter_is_duplicate(
     handle: *mut DanmakuFilterHandle,
     text: *const c_char,
 ) -> bool {
@@ -305,8 +335,11 @@ pub extern "C" fn purelive_danmaku_filter_is_duplicate(
     })
 }
 
+/// # Safety
+/// `handle`, if non-null, must be a unique pointer returned by `purelive_danmaku_filter_create`
+/// that has not already been freed.
 #[no_mangle]
-pub extern "C" fn purelive_danmaku_filter_free(handle: *mut DanmakuFilterHandle) {
+pub unsafe extern "C" fn purelive_danmaku_filter_free(handle: *mut DanmakuFilterHandle) {
     ffi_guard((), || {
         if !handle.is_null() {
             unsafe {
@@ -323,32 +356,36 @@ mod tests {
     #[test]
     fn test_core_init_and_null_guards() {
         assert_eq!(purelive_core_init(), 0);
-        assert_eq!(purelive_relay_get_port(std::ptr::null_mut()), 0);
-        assert!(purelive_relay_register_session(std::ptr::null_mut(), std::ptr::null()).is_null());
-        assert_eq!(
-            purelive_relay_start_record(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
+        unsafe {
+            assert_eq!(purelive_relay_get_port(std::ptr::null_mut()), 0);
+            assert!(
+                purelive_relay_register_session(std::ptr::null_mut(), std::ptr::null()).is_null()
+            );
+            assert_eq!(
+                purelive_relay_start_record(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0
+                ),
+                -1
+            );
+            assert_eq!(
+                purelive_relay_stop_record(std::ptr::null_mut(), std::ptr::null()),
+                -1
+            );
+            assert_eq!(
+                purelive_relay_is_recording(std::ptr::null_mut(), std::ptr::null()),
                 0
-            ),
-            -1
-        );
-        assert_eq!(
-            purelive_relay_stop_record(std::ptr::null_mut(), std::ptr::null()),
-            -1
-        );
-        assert_eq!(
-            purelive_relay_is_recording(std::ptr::null_mut(), std::ptr::null()),
-            0
-        );
-        assert_eq!(purelive_simhash64(std::ptr::null()), 0);
-        assert!(!purelive_danmaku_filter_is_duplicate(
-            std::ptr::null_mut(),
-            std::ptr::null()
-        ));
+            );
+            assert_eq!(purelive_simhash64(std::ptr::null()), 0);
+            assert!(!purelive_danmaku_filter_is_duplicate(
+                std::ptr::null_mut(),
+                std::ptr::null()
+            ));
+        }
     }
 
     #[test]

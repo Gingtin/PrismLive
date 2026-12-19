@@ -6,12 +6,13 @@ default:
 
 # 1. Environment setup: apply Flutter SDK patch and resolve workspace dependencies
 setup:
-    python tools/flutter_sdk/prepare.py --apply
+    python3 tools/flutter_sdk/prepare.py --apply
     flutter pub get
 
 # 2. Workspace verification: architecture lint & full-workspace package tests
 test:
-    python tools/arch_lint/check_architecture.py
+    python3 tools/arch_lint/check_architecture.py
+    cargo test --manifest-path rust/purelive_core_rs/Cargo.toml
     dart test packages/live_bridge
     dart test packages/live_iptv
     dart test packages/live_store
@@ -31,13 +32,20 @@ build-armv8:
 build-armv8-debug:
     pwsh -NoProfile -File tools/release/build_armv8.ps1 -Mode Debug
 
+# Build ARMv8 (arm64-v8a) release/debug APK on Linux/macOS
+build-armv8-sh mode="release":
+    bash tools/release/build_armv8.sh {{mode}}
+
 # 4. Stream probe: inspect live stream media parameters as JSON
 probe url:
     ffprobe -v quiet -print_format json -show_format -show_streams "{{url}}"
 
-# 5. Full quality gate: architecture rules, dependency direction, fixtures, UI structure
+# 5. Full quality gate: architecture rules, dependency direction, fixtures, docs, owners, Rust safety, UI structure
 gate:
-    python tools/arch_lint/check_architecture.py
-    python tools/gate/check_deps.py
-    python tools/gate/check_fixtures.py
-    python tools/gate/check_ui_structure.py
+    python3 tools/arch_lint/check_architecture.py
+    python3 tools/gate/check_deps.py
+    python3 tools/gate/check_fixtures.py
+    python3 tools/gate/check_rust_safety.py
+    python3 tools/docs/docs.py --check
+    python3 tools/docs/owners.py --check
+    python3 tools/gate/check_ui_structure.py

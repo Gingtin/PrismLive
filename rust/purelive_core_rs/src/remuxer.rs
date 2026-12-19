@@ -105,15 +105,23 @@ impl FlvParser {
             return None;
         }
         // FLV header (9) + PreviousTagSize0 (4) = 13 bytes
-        if self.buffer.len() < 13 {
-            return None;
+        while self.buffer.len() >= 13 {
+            if &self.buffer[0..3] == b"FLV" {
+                self.header_parsed = true;
+                return Some(self.buffer.split_to(13).freeze());
+            }
+            // Invalid signature: advance to the next candidate "FLV" magic (or keep
+            // at most the final 2 bytes in case a header spans chunk boundaries) so
+            // non-FLV garbage cannot grow the buffer without bound.
+            if let Some(pos) = self.buffer[1..].windows(3).position(|w| w == b"FLV") {
+                self.buffer.advance(pos + 1);
+            } else {
+                let drop_len = self.buffer.len().saturating_sub(2);
+                self.buffer.advance(drop_len);
+                return None;
+            }
         }
-        if &self.buffer[0..3] != b"FLV" {
-            // Invalid signature, discard
-            return None;
-        }
-        self.header_parsed = true;
-        Some(self.buffer.split_to(13).freeze())
+        None
     }
 
     /// Tries to parse the next complete tag
@@ -201,5 +209,30 @@ impl FlvParser {
         buf.put_u32(prev_size);
 
         buf.freeze()
+    }
+}
+
+impl Default for FlvParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_header_discards_invalid_prefix_and_recovers() {
+        let mut parser = FlvParser::new();
+        parser.push(&[0x00; 1024]);
+        assert!(parser.parse_header().is_none());
+        assert!(parser.buffer.len() <= 2);
+
+        parser.push(b"GARBAGEFLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00");
+        let hdr = parser.parse_header();
+        assert!(hdr.is_some());
+        assert_eq!(&hdr.as_ref().unwrap()[0..3], b"FLV");
+        assert_eq!(hdr.unwrap().len(), 13);
     }
 }

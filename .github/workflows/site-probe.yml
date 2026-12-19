@@ -32,7 +32,7 @@ jobs:
       - name: Prepare workspace dependencies
         run: |
           set -euo pipefail
-          python3 tools/flutter_sdk/prepare.py --apply || true
+          python3 tools/flutter_sdk/prepare.py --apply
           flutter pub get
 
       - name: Architecture and Security Gate
@@ -47,9 +47,10 @@ jobs:
           set -euo pipefail
           mkdir -p reports
           # Run domestic platforms probe and output JSON + Markdown report
-          dart run tools/live_cli/bin/live_cli.dart patrol --domestic --out reports/patrol_report.md --json reports/patrol_report.json || true
+          dart run tools/live_cli/bin/live_cli.dart patrol --domestic --out reports/patrol_report.md --json reports/patrol_report.json
 
       - name: Upload Inspection Report Artifacts
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: site-probe-report

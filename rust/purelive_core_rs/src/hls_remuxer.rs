@@ -7,13 +7,31 @@
 //!   `baseMediaDecodeTime` monotonically so every output slice is independently playable.
 //! - Zero `.unwrap()` / `.expect()` in production paths (safe under `panic = "abort"`).
 
-use std::fs::File;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::PathBuf;
 
 use bytes::{Bytes, BytesMut};
 use thiserror::Error;
+
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+fn sanitize_file_prefix(prefix: &str) -> String {
+    let cleaned: String = prefix
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '\0' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "recording".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Standard MPEG-TS packet size in bytes.
 pub const TS_PACKET_SIZE: usize = 188;
@@ -54,10 +72,11 @@ impl HlsContainerKind {
 
 /// Detects whether [data] is an MPEG-TS stream or an ISO-BMFF fMP4 segment.
 pub fn detect_container(data: &[u8]) -> Option<HlsContainerKind> {
-    if data.len() >= TS_PACKET_SIZE && data[0] == TS_SYNC_BYTE {
-        if data.len() < TS_PACKET_SIZE * 2 || data[TS_PACKET_SIZE] == TS_SYNC_BYTE {
-            return Some(HlsContainerKind::MpegTs);
-        }
+    if data.len() >= TS_PACKET_SIZE
+        && data[0] == TS_SYNC_BYTE
+        && (data.len() < TS_PACKET_SIZE * 2 || data[TS_PACKET_SIZE] == TS_SYNC_BYTE)
+    {
+        return Some(HlsContainerKind::MpegTs);
     }
     if data.len() >= 8 {
         let fourcc = &data[4..8];
@@ -132,7 +151,7 @@ impl TsTimelineAligner {
         let mut segment_first_raw_pts: Option<u64> = None;
         let mut segment_max_out_pts = self.last_out_pts;
 
-        for packet in buf.chunks_exact_mut(TS_PACKET_SIZE) {
+        for packet in buf.as_chunks_mut::<TS_PACKET_SIZE>().0 {
             if packet[0] != TS_SYNC_BYTE {
                 continue;
             }
@@ -428,7 +447,7 @@ pub struct HlsSliceRecorder {
     fmp4_init_segment: Option<Bytes>,
     ts_aligner: TsTimelineAligner,
     fmp4_aligner: Fmp4TimelineAligner,
-    current_file: Option<File>,
+    current_file: Option<BufWriter<File>>,
     current_path: PathBuf,
     slice_index: usize,
     slice_duration_ms: u64,
@@ -502,9 +521,7 @@ impl HlsSliceRecorder {
             }
         };
 
-        if self.should_rotate() && can_rotate {
-            self.open_next_slice(detected)?;
-        } else if self.current_file.is_none() {
+        if self.current_file.is_none() || (self.should_rotate() && can_rotate) {
             self.open_next_slice(detected)?;
         }
 
@@ -551,15 +568,17 @@ impl HlsSliceRecorder {
 
     fn open_next_slice(&mut self, container: HlsContainerKind) -> Result<(), HlsRemuxError> {
         self.finish()?;
+        fs::create_dir_all(&self.config.output_dir)?;
         self.slice_index += 1;
+        let prefix = sanitize_file_prefix(&self.config.file_prefix);
         let filename = format!(
             "{}_part{:03}.{}",
-            self.config.file_prefix,
+            prefix,
             self.slice_index,
             container.file_extension()
         );
         let path = self.config.output_dir.join(filename);
-        let mut file = File::create(&path)?;
+        let mut file = BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create(&path)?);
         let mut initial_bytes = 0u64;
 
         if container == HlsContainerKind::Fmp4 {

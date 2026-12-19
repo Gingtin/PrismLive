@@ -19,6 +19,19 @@ mkdir -p "$JNI_LIBS_ARM64"
 if [ -n "${ANDROID_NDK_HOME:-}" ] || [ -n "${ANDROID_NDK_ROOT:-}" ]; then
     NDK_DIR="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
     echo "[1/3] Compiling purelive_core_rs for aarch64-linux-android with NDK: $NDK_DIR..."
+    NDK_BIN=""
+    for host_tag in linux-x86_64 darwin-arm64 darwin-x86_64; do
+        if [ -d "$NDK_DIR/toolchains/llvm/prebuilt/$host_tag/bin" ]; then
+            NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/$host_tag/bin"
+            break
+        fi
+    done
+    if [ -n "$NDK_BIN" ]; then
+        export PATH="${NDK_BIN}:${PATH}"
+        export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang"
+        export AR_aarch64_linux_android="${NDK_BIN}/llvm-ar"
+        export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android26-clang"
+    fi
     pushd "$RUST_CORE_DIR" > /dev/null
     cargo build --release --target aarch64-linux-android
     if [ -f "$RUST_CORE_DIR/target/aarch64-linux-android/release/libpurelive_core_rs.so" ]; then

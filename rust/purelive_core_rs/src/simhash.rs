@@ -17,41 +17,44 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Computes a 64-bit SimHash fingerprint using 2-gram character windowing.
+/// Computes a 64-bit SimHash fingerprint using 2-gram character windowing
+/// without heap allocations.
 pub fn compute_simhash64(text: &str) -> u64 {
     let clean = text.trim();
     if clean.is_empty() {
         return 0;
     }
 
-    let chars: Vec<char> = clean.chars().collect();
-    if chars.is_empty() {
+    let mut chars = clean.chars();
+    let Some(mut prev) = chars.next() else {
         return 0;
-    }
+    };
+
+    let mut buf = [0u8; 8];
+    let Some(first_next) = chars.next() else {
+        let bytes = prev.encode_utf8(&mut buf[..4]).as_bytes();
+        return fnv1a_64(bytes);
+    };
 
     let mut v = [0i32; 64];
-
-    if chars.len() == 1 {
-        let mut buf = [0u8; 4];
-        let bytes = chars[0].encode_utf8(&mut buf).as_bytes();
-        return fnv1a_64(bytes);
-    }
-
-    // 2-gram character extraction
-    for window in chars.windows(2) {
-        let mut s = String::with_capacity(8);
-        s.push(window[0]);
-        s.push(window[1]);
-        let h = fnv1a_64(s.as_bytes());
-
+    let mut process_pair = |a: char, b: char| {
+        let len_a = a.encode_utf8(&mut buf[..4]).len();
+        let len_b = b.encode_utf8(&mut buf[len_a..len_a + 4]).len();
+        let h = fnv1a_64(&buf[..len_a + len_b]);
         for (i, slot) in v.iter_mut().enumerate() {
-            let bit = (h >> i) & 1;
-            if bit == 1 {
+            if ((h >> i) & 1) == 1 {
                 *slot += 1;
             } else {
                 *slot -= 1;
             }
         }
+    };
+
+    process_pair(prev, first_next);
+    prev = first_next;
+    for ch in chars {
+        process_pair(prev, ch);
+        prev = ch;
     }
 
     let mut fingerprint = 0u64;
@@ -152,5 +155,45 @@ mod tests {
         assert!(filter.is_duplicate("主播666666"));
         filter.clear();
         assert!(!filter.is_duplicate("主播666666"));
+    }
+
+    #[test]
+    fn test_simhash_matches_reference_and_handles_unicode() {
+        fn ref_simhash(text: &str) -> u64 {
+            let clean = text.trim();
+            if clean.is_empty() {
+                return 0;
+            }
+            let chars: Vec<char> = clean.chars().collect();
+            if chars.len() == 1 {
+                let mut buf = [0u8; 4];
+                return fnv1a_64(chars[0].encode_utf8(&mut buf).as_bytes());
+            }
+            let mut v = [0i32; 64];
+            for w in chars.windows(2) {
+                let mut s = String::with_capacity(8);
+                s.push(w[0]);
+                s.push(w[1]);
+                let h = fnv1a_64(s.as_bytes());
+                for (i, slot) in v.iter_mut().enumerate() {
+                    if ((h >> i) & 1) == 1 {
+                        *slot += 1;
+                    } else {
+                        *slot -= 1;
+                    }
+                }
+            }
+            let mut fp = 0u64;
+            for (i, &w) in v.iter().enumerate() {
+                if w > 0 {
+                    fp |= 1u64 << i;
+                }
+            }
+            fp
+        }
+
+        for sample in ["", "   ", "A", "🔥", "hello world", "主播666666🔥🎉", "a\u{200d}b"] {
+            assert_eq!(compute_simhash64(sample), ref_simhash(sample), "mismatch for {sample:?}");
+        }
     }
 }

@@ -37,43 +37,54 @@ pub struct ProxyConfig {
 /// Stealth TLS Client Engine with browser fingerprint simulation
 #[derive(Clone)]
 pub struct StealthTlsClient {
-    default_client: Client,
-    proxy_clients: Arc<parking_lot::RwLock<HashMap<String, Client>>>,
+    api_default_client: Client,
+    stream_default_client: Client,
+    api_proxy_clients: Arc<parking_lot::RwLock<HashMap<String, Client>>>,
+    stream_proxy_clients: Arc<parking_lot::RwLock<HashMap<String, Client>>>,
     config: Arc<parking_lot::RwLock<ProxyConfig>>,
 }
 
 impl StealthTlsClient {
     pub fn new(config: ProxyConfig) -> Result<Self, TlsClientError> {
-        let default_client = Self::build_client(None)?;
-        let proxy_clients = Arc::new(parking_lot::RwLock::new(HashMap::new()));
-        
-        let client = Self {
-            default_client,
-            proxy_clients,
-            config: Arc::new(parking_lot::RwLock::new(config)),
-        };
+        let api_default_client = Self::build_client(None, true)?;
+        let stream_default_client = Self::build_client(None, false)?;
 
-        Ok(client)
+        Ok(Self {
+            api_default_client,
+            stream_default_client,
+            api_proxy_clients: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            stream_proxy_clients: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            config: Arc::new(parking_lot::RwLock::new(config)),
+        })
     }
 
-    fn build_client(proxy_url: Option<&str>) -> Result<Client, TlsClientError> {
+    fn build_client(proxy_url: Option<&str>, total_timeout: bool) -> Result<Client, TlsClientError> {
         let mut builder = Client::builder()
-            .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
             .tcp_keepalive(Duration::from_secs(60))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(10);
 
+        // Live streams stay open indefinitely; only apply a hard total request
+        // timeout to short API calls so streaming connections aren't killed at 30s.
+        if total_timeout {
+            builder = builder.timeout(Duration::from_secs(30));
+        }
+
         if let Some(proxy_str) = proxy_url {
             if !proxy_str.is_empty() {
-                let proxy = if proxy_str.starts_with("socks5://") || proxy_str.starts_with("socks5h://") {
-                    Proxy::all(proxy_str).map_err(|e| TlsClientError::InvalidProxy(e.to_string()))?
-                } else if proxy_str.starts_with("http://") || proxy_str.starts_with("https://") {
-                    Proxy::all(proxy_str).map_err(|e| TlsClientError::InvalidProxy(e.to_string()))?
+                let normalized = if proxy_str.starts_with("socks5://")
+                    || proxy_str.starts_with("socks5h://")
+                    || proxy_str.starts_with("http://")
+                    || proxy_str.starts_with("https://")
+                {
+                    proxy_str.to_string()
                 } else {
-                    Proxy::all(format!("http://{}", proxy_str))
-                        .map_err(|e| TlsClientError::InvalidProxy(e.to_string()))?
+                    format!("http://{}", proxy_str)
                 };
+                let proxy = Proxy::all(&normalized)
+                    .map_err(|e| TlsClientError::InvalidProxy(e.to_string()))?;
                 builder = builder.proxy(proxy);
             }
         }
@@ -109,30 +120,61 @@ impl StealthTlsClient {
         Ok(client)
     }
 
-    pub fn get_client_for_site(&self, site: &str, mode: NetworkMode) -> Client {
-        let config = self.config.read();
-        
-        let proxy_target = match mode {
-            NetworkMode::Direct => None,
-            NetworkMode::ProxyRecommended | NetworkMode::ProxyRequired => {
-                config.site_proxies.get(site).or(config.default_proxy.as_ref())
+    fn resolve_client(
+        &self,
+        site: &str,
+        mode: NetworkMode,
+        default_client: &Client,
+        cache: &parking_lot::RwLock<HashMap<String, Client>>,
+        total_timeout: bool,
+    ) -> Client {
+        let proxy_target = {
+            let config = self.config.read();
+            match mode {
+                NetworkMode::Direct => None,
+                NetworkMode::ProxyRecommended | NetworkMode::ProxyRequired => config
+                    .site_proxies
+                    .get(site)
+                    .or(config.default_proxy.as_ref())
+                    .cloned(),
             }
         };
 
-        match proxy_target {
-            Some(proxy_url) if !proxy_url.is_empty() => {
-                let mut map = self.proxy_clients.write();
-                if let Some(existing) = map.get(proxy_url) {
-                    existing.clone()
-                } else if let Ok(new_client) = Self::build_client(Some(proxy_url)) {
-                    map.insert(proxy_url.to_string(), new_client.clone());
-                    new_client
-                } else {
-                    self.default_client.clone()
-                }
-            }
-            _ => self.default_client.clone(),
+        let Some(proxy_url) = proxy_target.filter(|u| !u.is_empty()) else {
+            return default_client.clone();
+        };
+
+        // Fast-path read lock for cached proxy clients.
+        if let Some(existing) = cache.read().get(&proxy_url) {
+            return existing.clone();
         }
+
+        let Ok(new_client) = Self::build_client(Some(&proxy_url), total_timeout) else {
+            return default_client.clone();
+        };
+
+        let mut map = cache.write();
+        map.entry(proxy_url).or_insert(new_client).clone()
+    }
+
+    pub fn get_client_for_site(&self, site: &str, mode: NetworkMode) -> Client {
+        self.resolve_client(
+            site,
+            mode,
+            &self.api_default_client,
+            &self.api_proxy_clients,
+            true,
+        )
+    }
+
+    pub fn get_stream_client_for_site(&self, site: &str, mode: NetworkMode) -> Client {
+        self.resolve_client(
+            site,
+            mode,
+            &self.stream_default_client,
+            &self.stream_proxy_clients,
+            false,
+        )
     }
 
     pub async fn fetch_stream(
@@ -142,7 +184,7 @@ impl StealthTlsClient {
         site: &str,
         mode: NetworkMode,
     ) -> Result<Response, TlsClientError> {
-        let client = self.get_client_for_site(site, mode);
+        let client = self.get_stream_client_for_site(site, mode);
         let mut req = client.get(url);
 
         for (k, v) in headers {

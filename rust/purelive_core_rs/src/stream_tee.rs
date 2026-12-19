@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,6 +10,24 @@ use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
 use crate::remuxer::{FlvParser, FlvTag, TAG_TYPE_SCRIPT, TAG_TYPE_VIDEO};
+
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+fn sanitize_file_prefix(prefix: &str) -> String {
+    let cleaned: String = prefix
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '\0' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "recording".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Recording Configuration
 #[derive(Debug, Clone)]
@@ -23,7 +41,7 @@ pub struct RecordConfig {
 /// Active Recording Sink
 struct RecordSink {
     config: RecordConfig,
-    current_file: Option<File>,
+    current_file: Option<BufWriter<File>>,
     current_path: PathBuf,
     slice_index: usize,
     slice_started_at: Instant,
@@ -53,12 +71,14 @@ impl RecordSink {
             let _ = f.flush();
         }
 
+        fs::create_dir_all(&self.config.output_dir)?;
         self.slice_index += 1;
-        let filename = format!("{}_part{:03}.flv", self.config.file_prefix, self.slice_index);
+        let prefix = sanitize_file_prefix(&self.config.file_prefix);
+        let filename = format!("{}_part{:03}.flv", prefix, self.slice_index);
         let path = self.config.output_dir.join(&filename);
-        
+
         info!("StreamTee opening recording slice: {:?}", path);
-        let mut file = File::create(&path)?;
+        let mut file = BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create(&path)?);
 
         // Write FLV Header
         if let Some(ref hdr) = self.flv_header {
@@ -106,10 +126,8 @@ impl RecordSink {
             self.video_seq_header = Some(raw_tag_bytes.clone());
         }
 
-        // Check IDR keyframe boundary for slicing
-        if tag.is_keyframe() && self.should_slice() {
-            self.open_next_slice()?;
-        } else if self.current_file.is_none() {
+        // Check IDR keyframe boundary for slicing (or open initial slice)
+        if self.current_file.is_none() || (tag.is_keyframe() && self.should_slice()) {
             self.open_next_slice()?;
         }
 
@@ -174,17 +192,17 @@ impl StreamTee {
             let mut sink = RecordSink::new(config);
             let mut parser = FlvParser::new();
 
-            loop {
+            'record: loop {
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
                         info!("StreamTee: recording worker cancellation received");
-                        break;
+                        break 'record;
                     }
                     recv_res = rx.recv() => {
                         match recv_res {
                             Ok(bytes) => {
                                 parser.push(&bytes);
-                                
+
                                 if sink.flv_header.is_none() {
                                     if let Some(hdr) = parser.parse_header() {
                                         sink.flv_header = Some(hdr);
@@ -195,7 +213,7 @@ impl StreamTee {
                                     let serialized = FlvParser::serialize_tag(&tag);
                                     if let Err(e) = sink.write_tag(&tag, &serialized) {
                                         error!("StreamTee write error: {}", e);
-                                        break;
+                                        break 'record;
                                     }
                                 }
                             }
@@ -204,7 +222,7 @@ impl StreamTee {
                             }
                             Err(broadcast::error::RecvError::Closed) => {
                                 info!("StreamTee stream ended");
-                                break;
+                                break 'record;
                             }
                         }
                     }
@@ -222,5 +240,54 @@ impl StreamTee {
 
     pub fn is_recording(&self) -> bool {
         self.recording_active.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_sanitize_file_prefix_blocks_path_separators() {
+        assert_eq!(sanitize_file_prefix("../foo/bar:baz"), ".._foo_bar_baz".trim_matches('.'));
+        assert_eq!(sanitize_file_prefix("  ...  "), "recording");
+        assert_eq!(sanitize_file_prefix("live_2026"), "live_2026");
+    }
+
+    #[tokio::test]
+    async fn test_recording_aborts_cleanly_on_io_error() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "purelive_tee_io_err_{}",
+            std::process::id()
+        ));
+        let blocker_file = tmp_dir.join("not_a_dir");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::write(&blocker_file, b"blocker").unwrap();
+
+        let tee = StreamTee::new(8);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let config = RecordConfig {
+            output_dir: blocker_file.clone(),
+            file_prefix: "test".to_string(),
+            max_slice_duration_secs: 60,
+            max_slice_bytes: 0,
+        };
+
+        tee.start_recording(config, cancel.clone(), &tokio::runtime::Handle::current());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00");
+        payload.extend_from_slice(&[
+            0x09, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x17, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ]);
+        tee.broadcast(Bytes::from(payload));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!tee.is_recording(), "worker must stop and clear recording flag after I/O error");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

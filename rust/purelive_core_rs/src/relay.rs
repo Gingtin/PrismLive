@@ -54,7 +54,7 @@ impl LoopbackRelayEngine {
         info!("LoopbackRelayEngine listening on http://127.0.0.1:{}", port);
 
         let client = StealthTlsClient::new(proxy_config)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let sessions = Arc::new(RwLock::new(HashMap::new()));
         let shutdown_token = CancellationToken::new();
@@ -200,7 +200,8 @@ impl LoopbackRelayEngine {
 
         let mut parts = request_line.split_whitespace();
         let _method = parts.next().unwrap_or("GET");
-        let path = parts.next().unwrap_or("/");
+        let raw_path = parts.next().unwrap_or("/");
+        let path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
 
         // Match /stream/<session_id>
         if let Some(session_id) = path.strip_prefix("/stream/") {
@@ -227,7 +228,12 @@ impl LoopbackRelayEngine {
         config: &StreamSessionConfig,
         tee: &Arc<StreamTee>,
     ) -> Result<(), std::io::Error> {
-        info!("Loopback relay proxying stream for: {}", config.upstream_url);
+        let log_url = config
+            .upstream_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&config.upstream_url);
+        info!("Loopback relay proxying stream for: {}", log_url);
 
         let upstream_res = self
             .client
@@ -243,11 +249,25 @@ impl LoopbackRelayEngine {
             Ok(resp) => resp,
             Err(e) => {
                 error!("Upstream fetch failed: {}", e);
-                let err_resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let err_resp =
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 stream.write_all(err_resp.as_bytes()).await?;
                 return Ok(());
             }
         };
+
+        if !upstream_resp.status().is_success() {
+            let status = upstream_resp.status();
+            let reason = status.canonical_reason().unwrap_or("Bad Gateway");
+            warn!("Upstream returned non-success status {} for {}", status, log_url);
+            let err_resp = format!(
+                "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                status.as_u16(),
+                reason
+            );
+            stream.write_all(err_resp.as_bytes()).await?;
+            return Ok(());
+        }
 
         let content_type = if config.is_flv {
             "video/x-flv"
@@ -255,23 +275,43 @@ impl LoopbackRelayEngine {
             "application/vnd.apple.mpegurl"
         };
 
-        // Send HTTP 200 OK Chunked Response Headers to local player
+        // Send HTTP 200 OK chunked response headers to the local player (no wildcard CORS,
+        // since this relay may attach site-specific cookies/headers).
         let response_headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             content_type
         );
         stream.write_all(response_headers.as_bytes()).await?;
 
         let mut byte_stream = upstream_resp.bytes_stream();
-        let mut flv_parser = if config.is_flv { Some(FlvParser::new()) } else { None };
+        let mut flv_parser = if config.is_flv {
+            Some(FlvParser::new())
+        } else {
+            None
+        };
 
-        while let Some(chunk_res) = byte_stream.next().await {
+        loop {
+            let next_chunk = tokio::select! {
+                _ = self.shutdown_token.cancelled() => {
+                    break;
+                }
+                item = byte_stream.next() => item,
+            };
+
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+
             match chunk_res {
                 Ok(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+
                     // Send to Stream Tee for concurrent zero-copy recording
                     tee.broadcast(chunk.clone());
 
-                    // If FLV, verify monotonicity
+                    // If FLV, emit only complete parsed tags/headers to avoid duplicating partial bytes.
                     let out_bytes = if let Some(ref mut parser) = flv_parser {
                         parser.push(&chunk);
                         let mut fixed_buf = bytes::BytesMut::new();
@@ -282,13 +322,16 @@ impl LoopbackRelayEngine {
                             fixed_buf.extend_from_slice(&FlvParser::serialize_tag(&tag));
                         }
                         if fixed_buf.is_empty() {
-                            chunk
-                        } else {
-                            fixed_buf.freeze()
+                            continue;
                         }
+                        fixed_buf.freeze()
                     } else {
                         chunk
                     };
+
+                    if out_bytes.is_empty() {
+                        continue;
+                    }
 
                     // Send HTTP Chunk: <hex_len>\r\n<data>\r\n
                     let hex_len = format!("{:X}\r\n", out_bytes.len());
@@ -312,5 +355,115 @@ impl LoopbackRelayEngine {
         // Close chunked stream
         let _ = stream.write_all(b"0\r\n\r\n").await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read_http_response(port: u16, path: &str) -> (String, Vec<u8>) {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", path, port);
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+        let mut body = Vec::new();
+        let mut rest = &raw[split + 4..];
+        if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+                let size = usize::from_str_radix(
+                    std::str::from_utf8(&rest[..pos]).unwrap().trim(),
+                    16,
+                )
+                .unwrap();
+                rest = &rest[pos + 2..];
+                if size == 0 {
+                    break;
+                }
+                body.extend_from_slice(&rest[..size]);
+                rest = &rest[size + 2..];
+            }
+        } else {
+            body.extend_from_slice(rest);
+        }
+        (headers, body)
+    }
+
+    #[tokio::test]
+    async fn test_relay_partial_flv_framing_query_strip_and_status_propagation() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+
+        let flv_hdr = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        let flv_tag = vec![
+            0x09, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x17, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let mut expected_flv = flv_hdr.clone();
+        expected_flv.extend_from_slice(&flv_tag);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = upstream.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /forbidden ") {
+                    sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope").await.unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n").await.unwrap();
+                    sock.write_all(&flv_hdr).await.unwrap();
+                    sock.flush().await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    // Split FLV tag across two network chunks to ensure partial bytes are not leaked.
+                    sock.write_all(&flv_tag[..7]).await.unwrap();
+                    sock.flush().await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    sock.write_all(&flv_tag[7..]).await.unwrap();
+                    sock.flush().await.unwrap();
+                }
+            }
+        });
+
+        let engine = LoopbackRelayEngine::start(
+            ProxyConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .await
+        .unwrap();
+
+        engine.register_session(StreamSessionConfig {
+            session_id: "ok".to_string(),
+            upstream_url: format!("http://127.0.0.1:{}/live.flv?token=secret", up_port),
+            site: "test".to_string(),
+            network_mode: NetworkMode::Direct,
+            headers: HashMap::new(),
+            is_flv: true,
+        });
+        engine.register_session(StreamSessionConfig {
+            session_id: "deny".to_string(),
+            upstream_url: format!("http://127.0.0.1:{}/forbidden", up_port),
+            site: "test".to_string(),
+            network_mode: NetworkMode::Direct,
+            headers: HashMap::new(),
+            is_flv: true,
+        });
+
+        let (hdrs_ok, body_ok) = read_http_response(engine.port(), "/stream/ok?cachebust=1").await;
+        assert!(hdrs_ok.starts_with("HTTP/1.1 200 OK"), "unexpected headers: {hdrs_ok}");
+        assert!(!hdrs_ok.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        assert!(hdrs_ok.to_ascii_lowercase().contains("connection: close"));
+        assert_eq!(body_ok, expected_flv, "partial FLV tag must not be duplicated");
+
+        let (hdrs_deny, body_deny) = read_http_response(engine.port(), "/stream/deny").await;
+        assert!(hdrs_deny.starts_with("HTTP/1.1 403 Forbidden"), "unexpected headers: {hdrs_deny}");
+        assert!(body_deny.is_empty());
+
+        engine.shutdown();
+        srv.await.unwrap();
     }
 }
