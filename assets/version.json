@@ -1,10 +1,10 @@
 {
-  "version": "5.6.5",
-  "build_number": 5144,
-  "version_num": 506055144,
-  "version_desc": "- Windows 安装更新时，如果桌面快捷方式仍指向同一个程序，保留原快捷方式和图标位置。#205\n- 宽屏直播间增加视频底栏开关，默认保留原布局；关闭后人数、时长、画质和线路回到聊天栏上方，折叠聊天时仍可从播放控制条选择画质、线路。#180 / #216\n- 多屏联动记住所选屏幕。点击按钮开关，右键重新选择；旧屏幕断开时提示重新选择。#214\n- B 站关注列表使用已知身份批量刷新；缺项、身份不匹配或接口失败时回落原逐房间刷新。#204\n- 全屏醒目留言入口随控制栏显示，未读状态不因隐藏丢失。#207\n- Android 播放日志补充当前配置的解码器和输出模式，帮助排查绿屏及 TV 播放差异。#213 / #177",
+  "version": "5.6.6",
+  "build_number": 5145,
+  "version_num": 506065145,
+  "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
   "prerelease": false,
-  "download_url": "https://github.com/Gingtin/PureLive/releases/tag/v5.6.5",
+  "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6",
   "android_abis": [
     "arm64-v8a",
     "armeabi-v7a",
@@ -12,12 +12,12 @@
   ],
   "platforms": {
     "android": {
-      "version": "5.6.5",
-      "build_number": 5144,
-      "version_num": 506055144,
-      "version_desc": "- Windows 安装更新时，如果桌面快捷方式仍指向同一个程序，保留原快捷方式和图标位置。#205\n- 宽屏直播间增加视频底栏开关，默认保留原布局；关闭后人数、时长、画质和线路回到聊天栏上方，折叠聊天时仍可从播放控制条选择画质、线路。#180 / #216\n- 多屏联动记住所选屏幕。点击按钮开关，右键重新选择；旧屏幕断开时提示重新选择。#214\n- B 站关注列表使用已知身份批量刷新；缺项、身份不匹配或接口失败时回落原逐房间刷新。#204\n- 全屏醒目留言入口随控制栏显示，未读状态不因隐藏丢失。#207\n- Android 播放日志补充当前配置的解码器和输出模式，帮助排查绿屏及 TV 播放差异。#213 / #177",
+      "version": "5.6.6",
+      "build_number": 5145,
+      "version_num": 506065145,
+      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PureLive/releases/tag/v5.6.5",
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6",
       "android_abis": [
         "arm64-v8a",
         "armeabi-v7a",
@@ -25,37 +25,37 @@
       ]
     },
     "windows": {
-      "version": "5.6.5",
-      "build_number": 5144,
-      "version_num": 506055144,
-      "version_desc": "- Windows 安装更新时，如果桌面快捷方式仍指向同一个程序，保留原快捷方式和图标位置。#205\n- 宽屏直播间增加视频底栏开关，默认保留原布局；关闭后人数、时长、画质和线路回到聊天栏上方，折叠聊天时仍可从播放控制条选择画质、线路。#180 / #216\n- 多屏联动记住所选屏幕。点击按钮开关，右键重新选择；旧屏幕断开时提示重新选择。#214\n- B 站关注列表使用已知身份批量刷新；缺项、身份不匹配或接口失败时回落原逐房间刷新。#204\n- 全屏醒目留言入口随控制栏显示，未读状态不因隐藏丢失。#207\n- Android 播放日志补充当前配置的解码器和输出模式，帮助排查绿屏及 TV 播放差异。#213 / #177",
+      "version": "5.6.6",
+      "build_number": 5145,
+      "version_num": 506065145,
+      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PureLive/releases/tag/v5.6.5",
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6",
       "windows_msix_available": false
     },
     "linux": {
-      "version": "5.6.5",
-      "build_number": 5144,
-      "version_num": 506055144,
-      "version_desc": "- Windows 安装更新时，如果桌面快捷方式仍指向同一个程序，保留原快捷方式和图标位置。#205\n- 宽屏直播间增加视频底栏开关，默认保留原布局；关闭后人数、时长、画质和线路回到聊天栏上方，折叠聊天时仍可从播放控制条选择画质、线路。#180 / #216\n- 多屏联动记住所选屏幕。点击按钮开关，右键重新选择；旧屏幕断开时提示重新选择。#214\n- B 站关注列表使用已知身份批量刷新；缺项、身份不匹配或接口失败时回落原逐房间刷新。#204\n- 全屏醒目留言入口随控制栏显示，未读状态不因隐藏丢失。#207\n- Android 播放日志补充当前配置的解码器和输出模式，帮助排查绿屏及 TV 播放差异。#213 / #177",
+      "version": "5.6.6",
+      "build_number": 5145,
+      "version_num": 506065145,
+      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PureLive/releases/tag/v5.6.5"
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6"
     },
     "macos": {
-      "version": "5.6.5",
-      "build_number": 5144,
-      "version_num": 506055144,
-      "version_desc": "- Windows 安装更新时，如果桌面快捷方式仍指向同一个程序，保留原快捷方式和图标位置。#205\n- 宽屏直播间增加视频底栏开关，默认保留原布局；关闭后人数、时长、画质和线路回到聊天栏上方，折叠聊天时仍可从播放控制条选择画质、线路。#180 / #216\n- 多屏联动记住所选屏幕。点击按钮开关，右键重新选择；旧屏幕断开时提示重新选择。#214\n- B 站关注列表使用已知身份批量刷新；缺项、身份不匹配或接口失败时回落原逐房间刷新。#204\n- 全屏醒目留言入口随控制栏显示，未读状态不因隐藏丢失。#207\n- Android 播放日志补充当前配置的解码器和输出模式，帮助排查绿屏及 TV 播放差异。#213 / #177",
+      "version": "5.6.6",
+      "build_number": 5145,
+      "version_num": 506065145,
+      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PureLive/releases/tag/v5.6.5"
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6"
     },
     "ios": {
-      "version": "5.6.5",
-      "build_number": 5144,
-      "version_num": 506055144,
-      "version_desc": "- Windows 安装更新时，如果桌面快捷方式仍指向同一个程序，保留原快捷方式和图标位置。#205\n- 宽屏直播间增加视频底栏开关，默认保留原布局；关闭后人数、时长、画质和线路回到聊天栏上方，折叠聊天时仍可从播放控制条选择画质、线路。#180 / #216\n- 多屏联动记住所选屏幕。点击按钮开关，右键重新选择；旧屏幕断开时提示重新选择。#214\n- B 站关注列表使用已知身份批量刷新；缺项、身份不匹配或接口失败时回落原逐房间刷新。#204\n- 全屏醒目留言入口随控制栏显示，未读状态不因隐藏丢失。#207\n- Android 播放日志补充当前配置的解码器和输出模式，帮助排查绿屏及 TV 播放差异。#213 / #177",
+      "version": "5.6.6",
+      "build_number": 5145,
+      "version_num": 506065145,
+      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PureLive/releases/tag/v5.6.5"
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6"
     }
   },
   "windows_msix_available": false

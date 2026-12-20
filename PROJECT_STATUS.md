@@ -4,7 +4,7 @@
 > **更新时间**：2026-12-20
 > **当前变更**：`ai/audit-optimize` 全量加固完成（Rust 原生底座、FFI/插件安全、IPTV 与主流平台源兼容性升级、多画面硬解预算与本地存储健壮性、i18n 全语言键对齐、UI 门禁 62 → 12 行）
 > **当前软件名称**：**棱镜直播 (PrismLive)**（全库已彻底统一，零历史遗留旧名）  
-> **当前版本基线**：5.6.5+ / 4.x NextGen Master Spec 2.0 对齐  
+> **当前版本基线**：5.6.6+5145 / 4.x NextGen Master Spec 2.0 对齐  
 > **代码仓库**：`https://github.com/Gingtin/PrismLive.git` (`master` 分支)
 
 ---
