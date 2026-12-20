@@ -184,8 +184,11 @@ final class BilibiliSite extends LiveSite
     }
   }
 
-  Future<LiveResponse> _get(Uri url, String cookie) =>
-      _send(LiveRequest(site: _site, url: url, headers: _headers(cookie)));
+  Future<LiveResponse> _get(Uri url, String cookie, {Duration? timeout, CancelToken? cancel}) => _send(
+    timeout == null
+        ? LiveRequest(site: _site, url: url, headers: _headers(cookie), cancel: cancel)
+        : LiveRequest(site: _site, url: url, headers: _headers(cookie), timeout: timeout, cancel: cancel),
+  );
 
   Future<LiveResponse> _unsigned(Uri url) async => await _get(url, await _cookie(_current()));
 
@@ -488,19 +491,30 @@ final class BilibiliSite extends LiveSite
   Future<List<String>> getPlayUrls({required LiveRoom detail, required LivePlayQuality quality}) async =>
       (await resolvePlayUrlsRaw(detail: detail, quality: quality)).urls;
 
+  /// Bound on optional signed-out codec-enrichment and gateway requests.
+  static const Duration _attemptTimeout = Duration(seconds: 4);
+
   /// Lines at [quality] with the quality the server applied: guests asking
-  /// for 10000 are served 250, and the lines say so. The room's state is not
-  /// checked first: a carousel plays whenever the platform gives it a stream
-  /// (signed in); without one (guests), and for
-  /// [BilibiliApi.carouselQuality], it plays the video in rotation from
-  /// where the carousel is ([_carousel]).
+  /// for Blu-ray+ first try the bounded `play-gateway/master/url?try_look=1`
+  /// path and fall back seamlessly to standard `getRoomPlayInfo`.
   @override
   Future<LivePlayUrlResolution> resolvePlayUrlsRaw({required LiveRoom detail, required LivePlayQuality quality}) async {
     final longId = _longId(detail);
     if (quality.data == BilibiliApi.carouselQualityId) return await _carousel(longId);
-    final play = await _play(longId, quality.data);
+    final requested = jsonInt(quality.data);
+    final guest = _uid(_current()) == 0;
+    final aboveBluRay = guest && requested != null && requested >= BilibiliApi.bluRayQn;
+    final optional = aboveBluRay ? await _guestPlay(longId, quality.data) : null;
+    final play = optional?.play ?? await _play(longId, quality.data);
     final data = play.data;
     if (data == null) return await _carousel(longId);
+    if (aboveBluRay && optional!.enriched) {
+      try {
+        if (await _gateway(longId, data, requested) case final gateway? when gateway.lines.isNotEmpty) return gateway;
+      } on SiteError {
+        // Fall back to standard getRoomPlayInfo lines when gateway fails.
+      }
+    }
     return BilibiliApi.resolution(
       data,
       requestedQn: quality.data,
@@ -509,6 +523,61 @@ final class BilibiliSite extends LiveSite
       cookie: play.cookie,
       preferRaw: _preferRaw(),
     );
+  }
+
+  Future<({({Map<String, dynamic>? data, DateTime issuedAt, String cookie}) play, bool enriched})> _guestPlay(
+    String longId,
+    Object? qn,
+  ) async {
+    final cancel = CancelToken();
+    try {
+      final rich = await _play(
+        longId,
+        qn,
+        additionalCodecs: true,
+        timeout: _attemptTimeout,
+        cancel: cancel,
+      ).timeout(_attemptTimeout);
+      return (play: rich, enriched: true);
+    } on TimeoutException {
+      cancel.cancel();
+    } on SiteError {
+      cancel.cancel();
+    }
+    return (play: await _play(longId, qn), enriched: false);
+  }
+
+  Future<LivePlayUrlResolution?> _gateway(String longId, Map<String, dynamic> data, int requestedQn) async {
+    final cookie = await _cookie(_current());
+    final names = BilibiliApi.streamNames(data);
+    if (names.isEmpty) return null;
+    final responses = await Future.wait([
+      for (final name in names) _gatewayAnswer(longId, name, cookie, requestedQn),
+    ], eagerError: true);
+    final variants = <BilibiliGatewayVariant>[
+      for (final response in responses)
+        if (response != null) ...BilibiliApi.gatewayVariants(response),
+    ];
+    if (variants.isEmpty) return null;
+    return BilibiliApi.gatewayResolutionOf(variants, roomId: longId, issuedAt: _now(), requestedQn: requestedQn);
+  }
+
+  Future<String?> _gatewayAnswer(String longId, String name, String cookie, int requestedQn) async {
+    final cancel = CancelToken();
+    try {
+      final response = await _get(
+        BilibiliApi.playGatewayUrl(longId, name, qn: requestedQn),
+        cookie,
+        timeout: _attemptTimeout,
+        cancel: cancel,
+      ).timeout(_attemptTimeout);
+      return response.text;
+    } on TimeoutException {
+      cancel.cancel();
+      return null;
+    } on SiteError {
+      return null;
+    }
   }
 
   /// The video [longId]'s carousel is playing (1-1): `getRoundPlayVideo`,
@@ -530,14 +599,20 @@ final class BilibiliSite extends LiveSite
 
   /// `getRoomPlayInfo` at [qn]; `data` is null for a carousel without a
   /// stream for this client ([BilibiliApi.carouselWithoutStream]).
-  Future<({Map<String, dynamic>? data, DateTime issuedAt, String cookie})> _play(String longId, Object? qn) async {
+  Future<({Map<String, dynamic>? data, DateTime issuedAt, String cookie})> _play(
+    String longId,
+    Object? qn, {
+    bool additionalCodecs = false,
+    Duration? timeout,
+    CancelToken? cancel,
+  }) async {
     final cookie = await _cookie(_current());
     final response = await _get(
       Uri.https(_liveApi, '/xlive/web-room/v2/index/getRoomPlayInfo', {
         'room_id': longId,
         'protocol': '0,1',
         'format': '0,1,2',
-        'codec': '0',
+        'codec': additionalCodecs ? '0,1,2' : '0',
         'qn': '${qn ?? 0}',
         'platform': 'web',
         'ptype': '8',
@@ -547,6 +622,8 @@ final class BilibiliSite extends LiveSite
         'no_playurl': '0',
       }),
       cookie,
+      timeout: timeout,
+      cancel: cancel,
     );
     final issuedAt = _now();
     if (BilibiliApi.carouselWithoutStream(response.text, status: response.status)) {

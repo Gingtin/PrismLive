@@ -121,6 +121,7 @@ final class LivePlayUrlResolution {
     required List<String> urls,
     this.appliedQualityData,
     this.qualityUnconfirmed = false,
+    this.gateway = false,
     this.appliedQuality,
     this.start,
   }) : lines = List.unmodifiable([for (final url in urls) LivePlayLine(url)]),
@@ -136,6 +137,7 @@ final class LivePlayUrlResolution {
     List<LivePlayLine> lines, {
     this.appliedQualityData,
     this.qualityUnconfirmed = false,
+    this.gateway = false,
     this.appliedQuality,
     this.start,
     Map<String, HlsVariantSelector> sourceVariantSelectors = const {},
@@ -149,6 +151,7 @@ final class LivePlayUrlResolution {
     required LiveInputRecipe input,
     this.appliedQualityData,
     this.qualityUnconfirmed = false,
+    this.gateway = false,
     this.appliedQuality,
     this.start,
   }) : inputRecipe = input,
@@ -162,6 +165,7 @@ final class LivePlayUrlResolution {
     required this.sourceVariantSelectors,
     this.appliedQualityData,
     this.qualityUnconfirmed = false,
+    this.gateway = false,
     this.appliedQuality,
     this.start,
   }) : inputRecipe = null;
@@ -173,6 +177,7 @@ final class LivePlayUrlResolution {
     required Map<String, HlsSourceQueryPolicy> sourceQueryPolicies,
     Object? appliedQualityData,
     bool qualityUnconfirmed = false,
+    bool gateway = false,
     LivePlayQuality? appliedQuality,
     Duration? start,
   }) => LivePlayUrlResolution._validated(
@@ -180,6 +185,7 @@ final class LivePlayUrlResolution {
     sourceQueryPolicies,
     appliedQualityData: appliedQualityData,
     qualityUnconfirmed: qualityUnconfirmed,
+    gateway: gateway,
     appliedQuality: appliedQuality,
     start: start,
   );
@@ -190,6 +196,7 @@ final class LivePlayUrlResolution {
     Map<String, HlsVariantSelector> sourceVariantSelectors = const {},
     Object? appliedQualityData,
     bool qualityUnconfirmed = false,
+    bool gateway = false,
     LivePlayQuality? appliedQuality,
     Duration? start,
   }) {
@@ -209,6 +216,7 @@ final class LivePlayUrlResolution {
       sourceVariantSelectors: _checkedSelectors(normalized, sourceVariantSelectors),
       appliedQualityData: appliedQualityData,
       qualityUnconfirmed: qualityUnconfirmed,
+      gateway: gateway,
       appliedQuality: appliedQuality,
       start: start,
     );
@@ -248,6 +256,10 @@ final class LivePlayUrlResolution {
   /// The adapter expected a confirmation but the answer had none.
   final bool qualityUnconfirmed;
 
+  /// Whether lines were served by a signed-out guest gateway (e.g. Bilibili
+  /// Blu-ray and above via `play-gateway/master/url?try_look=1`).
+  final bool gateway;
+
   /// The quality the platform played instead of the requested one, when it
   /// switched to one the caller may not know (11-1: Picarto's recovery after
   /// the streamer changed the profile plays the new best quality): its name
@@ -278,6 +290,7 @@ final class LivePlayUrlResolution {
           sourceVariantSelectors: sourceVariantSelectors,
           appliedQualityData: appliedQualityData,
           qualityUnconfirmed: qualityUnconfirmed,
+          gateway: gateway,
           appliedQuality: appliedQuality,
           start: start,
         );

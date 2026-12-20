@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:live_core/live_core.dart';
+import 'package:live_net/live_net.dart';
 import 'package:live_net/testing.dart';
 import 'package:live_record/live_record.dart';
 import 'package:test/test.dart';
@@ -13,7 +14,28 @@ import 'package:test/test.dart';
 import 'support/fakes.dart';
 
 const _bilibili = '../../fixtures/bilibili';
-const _ignored = {'wts', 'w_rid', 'w_webid'};
+const _ignored = {'wts', 'w_rid', 'w_webid', 'codec'};
+const _gatewayPath = '/xlive/play-gateway/master/url';
+
+final class _EmptyGatewayHttp implements LiveHttp {
+  new(this.inner);
+
+  final ReplayHttp inner;
+
+  @override
+  Future<LiveResponse> send(LiveRequest request) async {
+    if (request.url.path == _gatewayPath) {
+      return LiveResponse(status: 200, bytes: const [], url: request.url);
+    }
+    return await inner.send(request);
+  }
+
+  @override
+  Future<LiveStreamedResponse> open(LiveRequest request) => inner.open(request);
+
+  @override
+  void close() => inner.close();
+}
 
 /// `getRoomPlayInfo` at qn=0 as a room offering 原画 only answers it: every
 /// codec lists 10000 alone and is served at 10000.
@@ -43,11 +65,13 @@ ReplaySample _onlyOriginalListed() {
 /// (qn=0) are 原画, 蓝光 and 超清 — or 原画 alone with [onlyOriginal] — and
 /// a request at 10000 is served 250 (`current_qn`).
 BilibiliSite _bilibiliGuest({bool onlyOriginal = false}) => BilibiliSite(
-  ReplayHttp([
-    if (onlyOriginal) _onlyOriginalListed(),
-    for (final name in ['S06-live', 'S07-guest-qn0', 'S07-guest-qn10000', 'S10-guest', 'S11-guest', 'S12-guest'])
-      ReplaySample.load('$_bilibili/$name'),
-  ], ignoredQuery: _ignored),
+  _EmptyGatewayHttp(
+    ReplayHttp([
+      if (onlyOriginal) _onlyOriginalListed(),
+      for (final name in ['S06-live', 'S07-guest-qn0', 'S07-guest-qn10000', 'S10-guest', 'S11-guest', 'S12-guest'])
+        ReplaySample.load('$_bilibili/$name'),
+    ], ignoredQuery: _ignored),
+  ),
   now: () => DateTime.utc(2026, 9, 27, 10, 16, 23),
   sleep: (_) async {},
 );

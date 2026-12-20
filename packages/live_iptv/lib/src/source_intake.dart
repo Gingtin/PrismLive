@@ -226,6 +226,17 @@ final class SourceIntakePreview {
             buffer.writeln('#EXTVLCOPT:http-referrer=$val');
           }
         }
+        final extraHeaders = <String, String>{
+          for (final entry in line.headers.entries)
+            if (entry.value.trim().isNotEmpty &&
+                entry.key.trim().toLowerCase() != 'user-agent' &&
+                entry.key.trim().toLowerCase() != 'referer' &&
+                entry.key.trim().toLowerCase() != 'referrer')
+              entry.key.trim(): entry.value.trim(),
+        };
+        if (extraHeaders.isNotEmpty) {
+          buffer.writeln('#EXTHTTP:${jsonEncode(extraHeaders)}');
+        }
         buffer.writeln(line.url);
       }
     }
@@ -241,7 +252,7 @@ abstract final class SourceIntakeEngine {
   static final RegExp _githubBlob = RegExp(r'^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$', caseSensitive: false);
   static final RegExp _giteeBlob = RegExp(r'^https?://gitee\.com/([^/]+)/([^/]+)/blob/(.+)$', caseSensitive: false);
   static final RegExp _gitlabBlob = RegExp(r'^https?://gitlab\.com/([^/]+)/([^/]+)/-/blob/(.+)$', caseSensitive: false);
-  static final RegExp _cctvPattern = RegExp(r'^cctv[\s\-_]*0*(\d+\+?)', caseSensitive: false);
+  static final RegExp _cctvPattern = RegExp(r'^cctv[\s\-_]*0*(\d+(?:\+|k)?|[48]k)\b', caseSensitive: false);
   static final RegExp _bracketTags = RegExp(r'[\[\(（【][^\]\)）】]{1,24}[\]\)）】]');
   static final RegExp _qualityNoise = RegExp(
     r'(?:超高清|超清|高清|标清|蓝光|原画|高码|流畅|测试|备用|主线|线路\d*|fhd|uhd|4k|8k|2k|hd|sd|1080p|720p|50fps|60fps|hevc|h265|h264|ipv6|ipv4)',
@@ -249,6 +260,7 @@ abstract final class SourceIntakeEngine {
   );
   static final RegExp _multicastScheme = RegExp(r'^(rtp|udp)://@?(.+)$', caseSensitive: false);
   static final RegExp _ipv6Host = RegExp(r'^https?://\[[0-9a-fA-F:]+\]');
+  static final RegExp _multiUrlSplit = RegExp('#(?=(?:https?|rtmps?|rtsps?|rtp|udp|srt|mms)://)', caseSensitive: false);
 
   /// Rewrites web viewer URLs (GitHub/Gitee/GitLab `blob` links) into direct raw URLs,
   /// and optionally prepends a GitHub mirror prefix (e.g. `https://ghfast.top/`).
@@ -300,7 +312,12 @@ abstract final class SourceIntakeEngine {
   static String normalizeChannelKey(String name) {
     var cleaned = name.trim();
     if (cleaned.isEmpty) return '';
-    cleaned = cleaned.replaceAll(_bracketTags, ' ');
+    cleaned = cleaned.replaceAll(_bracketTags, ' ').trim();
+    // Match CCTV numbering before stripping 4K/8K so CCTV-4K stays distinct from CCTV-4.
+    final cctvPrefix = _cctvPattern.firstMatch(cleaned);
+    if (cctvPrefix != null) {
+      return 'cctv${cctvPrefix.group(1)!.toLowerCase()}';
+    }
     cleaned = cleaned.replaceAll(_qualityNoise, ' ');
     cleaned = cleaned.replaceAll(RegExp(r'[\s\-_·•|]+'), '').toLowerCase();
 
@@ -318,7 +335,7 @@ abstract final class SourceIntakeEngine {
     String? githubMirrorPrefix,
     bool preferIpv6 = false,
   }) {
-    final trimmed = input.trim();
+    final trimmed = _stripBom(input).trim();
     if (trimmed.isEmpty) {
       return const SourceIntakePreview(kind: SourceIntakeKind.unknown);
     }
@@ -410,6 +427,7 @@ abstract final class SourceIntakeEngine {
     List<IptvEntry> entries, {
     String? udpxyGateway,
     bool preferIpv6 = false,
+    Map<String, String>? preferredUrls,
   }) {
     final buckets = <String, _ChannelBucket>{};
 
@@ -447,8 +465,13 @@ abstract final class SourceIntakeEngine {
 
     final result = <AggregatedChannel>[];
     for (final bucket in buckets.values) {
+      final preferredUrl = preferredUrls?[bucket.key];
       bucket.lines.sort(
-        (a, b) => _linePriority(a, preferIpv6: preferIpv6).compareTo(_linePriority(b, preferIpv6: preferIpv6)),
+        (a, b) => _linePriority(
+          a,
+          preferIpv6: preferIpv6,
+          preferredUrl: preferredUrl,
+        ).compareTo(_linePriority(b, preferIpv6: preferIpv6, preferredUrl: preferredUrl)),
       );
       result.add(
         AggregatedChannel(
@@ -464,8 +487,9 @@ abstract final class SourceIntakeEngine {
     return result;
   }
 
-  static int _linePriority(AggregatedStreamLine line, {required bool preferIpv6}) {
+  static int _linePriority(AggregatedStreamLine line, {required bool preferIpv6, String? preferredUrl}) {
     var score = 0;
+    if (preferredUrl != null && line.url == preferredUrl) score -= 50;
     if (line.isMulticast) score += 20;
     if (line.isIpv6 != preferIpv6) score += 10;
     final lower = line.url.toLowerCase();
@@ -511,7 +535,7 @@ abstract final class SourceIntakeEngine {
 
   static SourceIntakePreview? _tryParseTvboxJson(String text, {String? githubMirrorPrefix}) {
     try {
-      final decoded = jsonDecode(text);
+      final decoded = jsonDecode(_stripJsonLineComments(text));
       if (decoded is! Map<String, dynamic>) return null;
       final lives = decoded['lives'];
       if (lives is! List) return null;
@@ -541,21 +565,57 @@ abstract final class SourceIntakeEngine {
     }
   }
 
+  static String _stripBom(String text) => text.startsWith('\uFEFF') ? text.substring(1) : text;
+
+  static String _stripJsonLineComments(String text) {
+    final buffer = StringBuffer();
+    var inString = false;
+    var escaped = false;
+    for (var i = 0; i < text.length; i++) {
+      final ch = text[i];
+      if (inString) {
+        buffer.write(ch);
+        if (escaped) {
+          escaped = false;
+        } else if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch == '"') {
+        inString = true;
+        buffer.write(ch);
+        continue;
+      }
+      if (ch == '/' && i + 1 < text.length && text[i + 1] == '/') {
+        while (i < text.length && text[i] != '\n') {
+          i++;
+        }
+        if (i < text.length) buffer.write('\n');
+        continue;
+      }
+      buffer.write(ch);
+    }
+    return buffer.toString();
+  }
+
   static ({List<IptvEntry> entries, List<String> subscriptions}) _extractExpandedEntries(String text) {
     final entries = <IptvEntry>[];
     final subscriptions = <String>[];
     final seenSubs = <String>{};
 
-    // First handle multi-line `#` concatenated URLs like `CCTV1,http://a.m3u8#http://b.m3u8$高清`
+    // First handle multi-line `#` concatenated URLs like `CCTV1,http://a.m3u8#rtmp://b/live$高清`
     for (final rawLine in text.split(RegExp(r'\r?\n'))) {
       final line = rawLine.trim();
       if (line.isEmpty || (line.startsWith('#') && !line.contains('://'))) continue;
 
       final comma = line.indexOf(',');
-      if (comma > 0 && line.substring(comma + 1).contains('#http')) {
+      if (comma > 0 && _multiUrlSplit.hasMatch(line.substring(comma + 1))) {
         final name = line.substring(0, comma).trim();
         final rhs = line.substring(comma + 1).trim();
-        for (final part in rhs.split('#')) {
+        for (final part in rhs.split(_multiUrlSplit)) {
           final candidate = part.trim();
           if (candidate.contains('://')) {
             entries.add(IptvEntry(name: name, streamUrl: candidate));
@@ -576,16 +636,7 @@ abstract final class SourceIntakeEngine {
     return (entries: entries, subscriptions: subscriptions);
   }
 
-  static ({String url, String? label}) _splitLabelSuffix(String url) {
-    final dollar = url.lastIndexOf(r'$');
-    if (dollar > 8 && dollar < url.length - 1) {
-      final suffix = url.substring(dollar + 1).trim();
-      if (!suffix.contains('/') && !suffix.contains('=')) {
-        return (url: url.substring(0, dollar).trim(), label: suffix);
-      }
-    }
-    return (url: url, label: null);
-  }
+  static ({String url, String? label}) _splitLabelSuffix(String url) => stripTvboxLineLabel(url);
 
   static bool _looksLikeSubscriptionUrl(String url) {
     final lower = url.toLowerCase();
@@ -594,7 +645,9 @@ abstract final class SourceIntakeEngine {
         path.endsWith('.txt') ||
         path.endsWith('.json') ||
         lower.contains('raw.githubusercontent.com/') ||
-        lower.contains('/get.php?');
+        lower.contains('gist.githubusercontent.com/') ||
+        lower.contains('/get.php?') ||
+        lower.contains('type=m3u');
   }
 
   static String _cleanDisplayName(String name) {

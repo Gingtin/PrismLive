@@ -67,7 +67,11 @@ class CommandPalette extends ConsumerStatefulWidget {
 
   /// Shows the command palette in a dialog.
   static Future<void> show(BuildContext context) {
-    return showDialog<void>(context: context, barrierColor: Colors.black54, builder: (ctx) => const CommandPalette());
+    return showDialog<void>(
+      context: context,
+      barrierColor: Theme.of(context).colorScheme.scrim.withValues(alpha: 0.54),
+      builder: (ctx) => const CommandPalette(),
+    );
   }
 
   @override
@@ -113,7 +117,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
             title: '解析并播放直播链接',
             subtitle: _query,
             category: '快捷打开',
-            icon: Icons.link_rounded,
+            icon: AppIcons.commandLink,
             onExecute: () {
               Navigator.of(context).pop();
               unawaited(AppNavigator.toNamed<void>(RoutePath.kToolbox, arguments: _query));
@@ -127,7 +131,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
             title: '按房间号/频道号检索',
             subtitle: '全网检索房间号: $_query',
             category: '快捷打开',
-            icon: Icons.search_rounded,
+            icon: AppIcons.searchField,
             onExecute: () {
               Navigator.of(context).pop();
               unawaited(AppNavigator.toNamed<void>(RoutePath.kSearch, arguments: _query));
@@ -182,7 +186,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'iptv_manage',
         'IPTV 源管理与导入',
         '导入外部 M3U/M3U8 播放列表与频道测速',
-        Icons.tv_rounded,
+        AppIcons.castDevice,
         () => unawaited(AppNavigator.toNamed<void>(RoutePath.kIptv)),
         'I',
       ),
@@ -190,7 +194,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'multiview',
         '多路同屏监播 (Multi-View)',
         '开启 2×2 / 3×3 多路同屏同时播放与矩阵监听',
-        Icons.grid_view_rounded,
+        AppIcons.multiview,
         () => unawaited(AppNavigator.toNamed<void>(RoutePath.kMultiview)),
         'M',
       ),
@@ -198,7 +202,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'search',
         '全平台聚合搜索',
         '跨平台主播、房间与分类搜索',
-        Icons.search_rounded,
+        AppIcons.searchField,
         () => unawaited(AppNavigator.toNamed<void>(RoutePath.kSearch)),
         '⌘F',
       ),
@@ -206,7 +210,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'toolbox',
         '工具箱 / 剪贴板快速解析',
         '粘贴任意平台分享链接一键解析',
-        Icons.build_circle_outlined,
+        AppIcons.commandToolbox,
         () => unawaited(AppNavigator.toNamed<void>(RoutePath.kToolbox)),
         '⌘L',
       ),
@@ -214,7 +218,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'history',
         '观看历史记录',
         '最近看过的房间与电台回放',
-        Icons.history_rounded,
+        AppIcons.localRecent,
         () => unawaited(AppNavigator.toNamed<void>(RoutePath.kHistory)),
         '⌘Y',
       ),
@@ -222,7 +226,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'favorites',
         '我的关注列表',
         '查看当前正在开播的关注主播',
-        Icons.favorite_rounded,
+        AppIcons.audienceFollowers,
         () {
           AppNavigator.router.go(RoutePath.kInitial);
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -235,7 +239,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'settings',
         '应用设置与偏好',
         '外观、网络代理、硬件解码与弹幕过滤',
-        Icons.settings_rounded,
+        AppIcons.settings,
         () => unawaited(AppNavigator.toNamed<void>(RoutePath.kSettings)),
         '⌘,',
       ),
@@ -243,7 +247,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
         'backup',
         '数据备份与恢复',
         '关注列表、历史记录及配置本地/WebDAV 同步',
-        Icons.cloud_sync_rounded,
+        AppIcons.commandBackup,
         () => unawaited(AppNavigator.toNamed<void>(RoutePath.kBackup)),
         null,
       ),
@@ -325,7 +329,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
           constraints: const BoxConstraints(maxWidth: 620, maxHeight: 520),
           child: Material(
             elevation: 16,
-            shadowColor: Colors.black.withValues(alpha: 0.4),
+            shadowColor: scheme.shadow.withValues(alpha: 0.4),
             borderRadius: BorderRadius.circular(16),
             color: scheme.surface,
             clipBehavior: Clip.antiAlias,
@@ -340,7 +344,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                   ),
                   child: Row(
                     children: [
-                      Icon(Icons.search_rounded, size: 22, color: scheme.primary),
+                      Icon(AppIcons.searchField, size: 22, color: scheme.primary),
                       const SizedBox(width: 12),
                       Expanded(
                         child: TextField(
@@ -348,17 +352,22 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                           autofocus: true,
                           decoration: InputDecoration(
                             hintText: '搜索直播源、频道号、链接或指令 (↑↓ 选择，Enter 执行)...',
-                            hintStyle: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant.withValues(alpha: 0.6)),
+                            hintStyle: theme.textTheme.bodyMedium?.copyWith(
+                              color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
+                            ),
                             border: InputBorder.none,
                             isDense: true,
                             contentPadding: EdgeInsets.zero,
                           ),
-                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: scheme.onSurface),
+                          style: theme.textTheme.bodyLarge?.copyWith(
+                            fontWeight: FontWeight.w400,
+                            color: scheme.onSurface,
+                          ),
                         ),
                       ),
                       if (_query.isNotEmpty)
                         IconButton(
-                          icon: const Icon(Icons.close_rounded, size: 18),
+                          icon: const Icon(AppIcons.clearQuery, size: 18),
                           onPressed: _ctrl.clear,
                           padding: EdgeInsets.zero,
                           constraints: const BoxConstraints(),
@@ -373,7 +382,10 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                         ),
                         child: Text(
                           'ESC',
-                          style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: scheme.onSurfaceVariant),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ],
@@ -387,9 +399,12 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(Icons.search_off_rounded, size: 40, color: scheme.outlineVariant),
+                              Icon(AppIcons.searchEmpty, size: 40, color: scheme.outlineVariant),
                               const SizedBox(height: 12),
-                              Text('未找到相关直播源或指令', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13)),
+                              Text(
+                                '未找到相关直播源或指令',
+                                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
                             ],
                           ),
                         )
@@ -437,9 +452,8 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                                             children: [
                                               Text(
                                                 item.title,
-                                                style: TextStyle(
-                                                  fontSize: 14,
-                                                  fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                                                style: theme.textTheme.bodyMedium?.copyWith(
+                                                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
                                                   color: isSelected ? scheme.primary : scheme.onSurface,
                                                 ),
                                               ),
@@ -458,8 +472,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                                               item.subtitle!,
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 11,
+                                              style: theme.textTheme.labelSmall?.copyWith(
                                                 color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
                                               ),
                                             ),
@@ -475,15 +488,17 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                                         ),
                                         child: Text(
                                           item.shortcut!,
-                                          style: TextStyle(
-                                            fontSize: 11,
+                                          style: theme.textTheme.labelSmall?.copyWith(
                                             fontWeight: FontWeight.w600,
                                             color: scheme.onSurfaceVariant,
                                           ),
                                         ),
                                       )
                                     else
-                                      Text(item.category, style: TextStyle(fontSize: 11, color: scheme.outline)),
+                                      Text(
+                                        item.category,
+                                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.outline),
+                                      ),
                                   ],
                                 ),
                               ),
@@ -503,13 +518,14 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                     children: [
                       Text(
                         '按 Enter 执行 · ↑↓ 移动 · Esc 退出 · 快速搜索 55+ 平台与频道',
-                        style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant.withValues(alpha: 0.7)),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+                        ),
                       ),
                       const Spacer(),
                       Text(
                         'PrismLive Palette',
-                        style: TextStyle(
-                          fontSize: 10,
+                        style: theme.textTheme.labelSmall?.copyWith(
                           fontWeight: FontWeight.w600,
                           color: scheme.primary.withValues(alpha: 0.7),
                         ),

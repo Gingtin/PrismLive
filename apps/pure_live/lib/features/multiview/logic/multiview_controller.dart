@@ -187,7 +187,11 @@ class MultiviewController extends ChangeNotifier {
   }) : maxCells = maxCells ?? (mobile ? MultiviewLayout.focus.capacity : desktopMaxCells),
        _now = now ?? DateTime.now,
        decoderBudgetManager =
-           decoderBudgetManager ?? DecoderBudgetManager(maxHardwareDecoders: mobile ? 2 : 8, onBudgetNotice: toast) {
+           decoderBudgetManager ??
+           DecoderBudgetManager(
+             maxHardwareDecoders: DecoderBudgetManager.recommendedMaxDecoders(lowMemory: mobile),
+             onBudgetNotice: toast,
+           ) {
     if (this.maxCells < MultiviewLayout.focus.capacity || this.maxCells > desktopMaxCells) {
       throw ArgumentError.value(this.maxCells, 'maxCells', 'must be between 4 and $desktopMaxCells');
     }
@@ -897,8 +901,18 @@ class MultiviewController extends ChangeNotifier {
       .._stage = CellStage.playing
       .._failure = null;
     final opened = ++cell._opens;
-    final mode = decoderBudgetManager.allocateDecoderForCell(cell.id, isAudible: _cells.indexOf(cell) == _audio);
-    final decoders = _decodersFor(mode);
+    final allocation = decoderBudgetManager.allocateDecoderForCellWithEviction(
+      cell.id,
+      isAudible: _cells.indexOf(cell) == _audio,
+    );
+    for (final demotedId in allocation.demoted) {
+      final demoted = _cells.where((c) => c.id == demotedId).firstOrNull;
+      final demotedSession = demoted?._session;
+      if (demotedSession != null) {
+        unawaited(demotedSession.setDecoderPolicy(_decodersFor(DecoderMode.software)));
+      }
+    }
+    final decoders = _decodersFor(allocation.mode);
     final existingSession = cell._session;
     final PlaybackSession session;
     if (existingSession != null) {

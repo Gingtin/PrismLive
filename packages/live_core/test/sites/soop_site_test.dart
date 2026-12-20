@@ -189,7 +189,7 @@ void main() {
       final rooms = await setup.site.getCategoryRooms(area, pageSize: 999);
       expect(rooms, hasLength(60));
       expect(rooms.every((room) => room.area == '토크/캠방'), isTrue);
-      expect(setup.http.requests.single.url, Uri.parse(_legacyRequest('S02-area-p1')['url'] as String));
+      expect(setup.http.requests.single.url, _migratedUri(Uri.parse(_legacyRequest('S02-area-p1')['url'] as String)));
     });
 
     test('recommendations by page; the list ends with an empty page', () async {
@@ -197,13 +197,13 @@ void main() {
       expect(await setup.site.getRecommendRooms(), hasLength(60));
       expect(await setup.site.getRecommendRooms(page: 36), hasLength(20));
       expect(await setup.site.getRecommendRooms(page: 37), isEmpty);
-      expect(setup.http.requests.first.url, Uri.parse(_legacyRequest('S03-main-p1')['url'] as String));
+      expect(setup.http.requests.first.url, _migratedUri(Uri.parse(_legacyRequest('S03-main-p1')['url'] as String)));
     });
 
     test("search: 3.x's request; page size limited to 50; a blank keyword sends nothing", () async {
       final setup = _setup(['S04-search-p1', 'S04-search-empty']);
       expect(await setup.site.searchRooms('게임'), hasLength(30));
-      expect(setup.http.requests.single.url, Uri.parse(_legacyRequest('S04-search-p1')['url'] as String));
+      expect(setup.http.requests.single.url, _migratedUri(Uri.parse(_legacyRequest('S04-search-p1')['url'] as String)));
       expect(await setup.site.searchRooms(' zzqqxxkkyyww '), isEmpty);
       final before = setup.http.requests.length;
       expect(await setup.site.searchRooms('  '), isEmpty);
@@ -230,7 +230,7 @@ void main() {
       final request = setup.http.requests.first;
       final legacy = _legacyRequest('S05-live-live');
       expect(request.method, 'POST');
-      expect(request.url, Uri.parse(legacy['url'] as String));
+      expect(request.url, _migratedUri(Uri.parse(legacy['url'] as String)));
       expect(_form(request), legacy['form']);
       expect({...request.headers}..remove('content-type'), _legacyHeaders('S05-live-live'));
       expect(room.roomId, 'khm11903');

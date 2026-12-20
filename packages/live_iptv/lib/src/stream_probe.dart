@@ -25,7 +25,7 @@ enum StreamHealth {
 /// The result of a stream health probe.
 class StreamProbeResult {
   /// Creates a probe result.
-  const new({required this.health, this.statusCode, this.message, this.latency});
+  const new({required this.health, this.statusCode, this.message, this.latency, this.bandwidth, this.resolution});
 
   /// The evaluated health of the stream.
   final StreamHealth health;
@@ -38,6 +38,12 @@ class StreamProbeResult {
 
   /// Response latency.
   final Duration? latency;
+
+  /// Highest advertised HLS master `BANDWIDTH` in bits/sec, when parsed.
+  final int? bandwidth;
+
+  /// Highest advertised HLS master `RESOLUTION` (e.g. `1920x1080`), when parsed.
+  final String? resolution;
 
   /// Whether the stream is ready for immediate playback.
   bool get isPlayable => health == StreamHealth.live;
@@ -232,6 +238,7 @@ abstract final class StreamProbe {
     Map<String, String>? headers,
     Duration timeout = defaultProbeTimeout,
     CancelToken? cancel,
+    bool followHlsVariant = false,
   }) async {
     final stopwatch = Stopwatch()..start();
     if (url.scheme != 'http' && url.scheme != 'https') {
@@ -301,7 +308,40 @@ abstract final class StreamProbe {
           );
         }
         if (bodyPrefix.contains('#EXTM3U')) {
-          if (bodyPrefix.contains('#EXTINF:') || bodyPrefix.contains('#EXT-X-STREAM-INF:')) {
+          if (bodyPrefix.contains('#EXT-X-STREAM-INF:')) {
+            final variant = _parseBestHlsVariant(bodyPrefix, baseUri: url);
+            if (variant == null) {
+              return StreamProbeResult(
+                health: StreamHealth.offline,
+                statusCode: status,
+                latency: stopwatch.elapsed,
+                message: 'HLS master manifest has no variant URI',
+              );
+            }
+            if (followHlsVariant && variant.uri != null && variant.uri != url) {
+              final remaining = timeout - stopwatch.elapsed;
+              if (remaining > const Duration(milliseconds: 50)) {
+                final child = await probe(http, variant.uri!, headers: headers, timeout: remaining, cancel: cancel);
+                return StreamProbeResult(
+                  health: child.health,
+                  statusCode: child.statusCode ?? status,
+                  latency: stopwatch.elapsed + (child.latency ?? Duration.zero),
+                  bandwidth: variant.bandwidth,
+                  resolution: variant.resolution,
+                  message: child.message,
+                );
+              }
+            }
+            return StreamProbeResult(
+              health: StreamHealth.live,
+              statusCode: status,
+              latency: stopwatch.elapsed,
+              bandwidth: variant.bandwidth,
+              resolution: variant.resolution,
+              message: 'HLS master manifest with active variants',
+            );
+          }
+          if (bodyPrefix.contains('#EXTINF:')) {
             return StreamProbeResult(
               health: StreamHealth.live,
               statusCode: status,
@@ -395,6 +435,39 @@ abstract final class StreamProbe {
         message: 'Network error: $error',
       );
     }
+  }
+
+  static final RegExp _bandwidthPattern = RegExp(r'\bBANDWIDTH=(\d+)', caseSensitive: false);
+  static final RegExp _resolutionPattern = RegExp(r'\bRESOLUTION=(\d+x\d+)', caseSensitive: false);
+
+  static ({Uri? uri, int? bandwidth, String? resolution})? _parseBestHlsVariant(
+    String manifest, {
+    required Uri baseUri,
+  }) {
+    final lines = manifest.split(RegExp(r'\r?\n'));
+    ({Uri? uri, int? bandwidth, String? resolution})? best;
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+      final bw = int.tryParse(_bandwidthPattern.firstMatch(line)?.group(1) ?? '');
+      final res = _resolutionPattern.firstMatch(line)?.group(1);
+      Uri? target;
+      for (var j = i + 1; j < lines.length; j++) {
+        final next = lines[j].trim();
+        if (next.isEmpty) continue;
+        if (next.startsWith('#')) continue;
+        final parsed = Uri.tryParse(next);
+        if (parsed != null) {
+          target = parsed.hasScheme ? parsed : baseUri.resolveUri(parsed);
+        }
+        break;
+      }
+      if (target == null) continue;
+      if (best == null || (bw ?? 0) > (best.bandwidth ?? 0)) {
+        best = (uri: target, bandwidth: bw, resolution: res);
+      }
+    }
+    return best;
   }
 
   /// Probes [channels] concurrently with worker limit [concurrency].

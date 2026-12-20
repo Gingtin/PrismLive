@@ -1739,4 +1739,22 @@ abstract final class AppIcons {
 
   /// Network indicator when a proxy is required (`ProxyBadge`).
   static const IconData proxyRequired = Remix.shield_keyhole_line;
+
+  /// Link / stream parser command icon.
+  static const IconData commandLink = Icons.link_rounded;
+
+  /// Toolbox action icon in the command palette.
+  static const IconData commandToolbox = Icons.build_circle_outlined;
+
+  /// Cloud sync / backup action icon in the command palette.
+  static const IconData commandBackup = Icons.cloud_sync_rounded;
+
+  /// Search returned no results icon.
+  static const IconData searchEmpty = Icons.search_off_rounded;
+
+  /// Extension plugin slot icon in the source directory.
+  static const IconData pluginExtension = Remix.puzzle_line;
+
+  /// Search directory returned no matching platform.
+  static const IconData searchEye = Remix.search_eye_line;
 }

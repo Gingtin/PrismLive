@@ -48,8 +48,32 @@ final class RankedChannelResult {
 /// Probes and ranks multi-line channel backups by health, first-frame latency,
 /// and dual-stack IPv4/IPv6 reachability.
 abstract final class ChannelLineOptimizer {
+  /// Maximum number of sticky last-known-good channel line entries retained in memory.
+  static const int maxPreferredLines = 500;
+  static final Map<String, String> _preferredLines = {};
   static int _consecutiveIpv6Failures = 0;
   static DateTime? _ipv6CooldownUntil;
+
+  /// Records the last-known-good playback URL for a normalized channel key.
+  static void recordPreferredLine(String channelKey, String url) {
+    final key = channelKey.trim().toLowerCase();
+    final trimmedUrl = url.trim();
+    if (key.isEmpty || trimmedUrl.isEmpty) return;
+    _preferredLines.remove(key);
+    if (_preferredLines.length >= maxPreferredLines) {
+      _preferredLines.remove(_preferredLines.keys.first);
+    }
+    _preferredLines[key] = trimmedUrl;
+  }
+
+  /// Returns the sticky last-known-good stream URL for [channelKey], if any.
+  static String? preferredLineFor(String channelKey) => _preferredLines[channelKey.trim().toLowerCase()];
+
+  /// Returns an unmodifiable snapshot of remembered preferred lines.
+  static Map<String, String> preferredLinesSnapshot() => Map.unmodifiable(_preferredLines);
+
+  /// Clears remembered sticky preferred stream lines.
+  static void clearPreferredLines() => _preferredLines.clear();
 
   /// Records a real IPv6 probe outcome to demote unrouted public IPv6 interfaces.
   static void recordIpv6ProbeOutcome({required bool succeeded}) {
@@ -163,6 +187,7 @@ abstract final class ChannelLineOptimizer {
       }
     }
 
+    final preferredUrl = preferredLineFor(channel.normalizedKey);
     final workers = [for (var i = 0; i < concurrency && i < channel.lines.length; i++) worker()];
     await Future.wait(workers);
 
@@ -172,7 +197,22 @@ abstract final class ChannelLineOptimizer {
       }
     }
 
-    var ordered = ranked.nonNulls.toList()..sort((a, b) => a.score.compareTo(b.score));
+    var ordered =
+        ranked.nonNulls
+            .map(
+              (entry) => RankedStreamLine(
+                line: entry.line,
+                probe: entry.probe,
+                score: computeScore(
+                  entry.line,
+                  entry.probe,
+                  ipv6Available: ipv6Available,
+                  isPreferred: preferredUrl != null && entry.line.url == preferredUrl,
+                ),
+              ),
+            )
+            .toList()
+          ..sort((a, b) => a.score.compareTo(b.score));
     if (dropPermanentlyDead && ordered.length > 1) {
       final surviving = ordered.where((r) => !r.probe.isPermanentlyDead).toList();
       if (surviving.isNotEmpty) {
@@ -218,7 +258,9 @@ abstract final class ChannelLineOptimizer {
         isIpv6: SourceIntakeEngine.isIpv6Url(url),
         isMulticast: SourceIntakeEngine.isMulticastUrl(url),
       );
-      final score = computeScore(line, probe, ipv6Available: ipv6Available);
+      final channelKey = SourceIntakeEngine.normalizeChannelKey(channel.name);
+      final isPreferred = channelKey.isNotEmpty && preferredLineFor(channelKey) == url;
+      final score = computeScore(line, probe, ipv6Available: ipv6Available, isPreferred: isPreferred);
       scored.add((channel, score, i));
     }
     scored.sort((a, b) {
@@ -229,7 +271,12 @@ abstract final class ChannelLineOptimizer {
   }
 
   /// Computes a deterministic priority score (lower is better).
-  static int computeScore(AggregatedStreamLine line, StreamProbeResult probe, {required bool ipv6Available}) {
+  static int computeScore(
+    AggregatedStreamLine line,
+    StreamProbeResult probe, {
+    required bool ipv6Available,
+    bool isPreferred = false,
+  }) {
     final healthTier = switch (probe.health) {
       StreamHealth.live => 0,
       StreamHealth.unknown => 100000,
@@ -240,6 +287,11 @@ abstract final class ChannelLineOptimizer {
     // Demote IPv6 lines sharply when host lacks IPv6; slight bonus when IPv6 is healthy.
     final ipv6Penalty = line.isIpv6 ? (ipv6Available ? 0 : 50000) : 0;
 
+    // Slight hysteresis bonus for the sticky last-known-good line to avoid CDN flapping.
+    final stickyBonus = isPreferred && probe.health != StreamHealth.dead && probe.health != StreamHealth.offline
+        ? -100
+        : 0;
+
     // Latency in milliseconds (clamped to 0..30000) drives ordering within the same tier.
     final latencyMs = (probe.latency?.inMilliseconds ?? 15000).clamp(0, 30000);
 
@@ -249,6 +301,6 @@ abstract final class ChannelLineOptimizer {
         ? 0
         : 10;
 
-    return healthTier + ipv6Penalty + latencyMs + protocolBias;
+    return healthTier + ipv6Penalty + stickyBonus + latencyMs + protocolBias;
   }
 }

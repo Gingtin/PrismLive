@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:developer';
 import 'dart:io';
 
+import 'package:live_bridge/live_bridge.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_danmaku/live_danmaku.dart';
 import 'package:live_media/live_media.dart';
@@ -457,6 +458,7 @@ final class AppRecording {
   final Future<bool> Function({required bool interactive})? _storageAccess;
   StreamSubscription<RecordSettings>? _settingsChanges;
   StreamSubscription<List<RecordTask>>? _taskChanges;
+  StreamSubscription<Setting<Object>>? _proxyChanges;
   Future<void>? _loaded;
   Future<void>? _started;
 
@@ -511,6 +513,26 @@ final class AppRecording {
 
   /// Whether [sessionId] is actively recording via Rust Stream Tee.
   bool isZeroCopyRecording(String sessionId) => streamTee.isZeroCopyRecording(sessionId);
+
+  /// Opens a native Rust zero-copy HLS slice recorder in the configured record directory.
+  Future<RustHlsRecorder?> openZeroCopyHlsRecorder({
+    required String filePrefix,
+    int maxSliceDurationMs = 3600000,
+    int maxSliceBytes = 0,
+  }) async {
+    if (!streamTee.isAvailable) return null;
+    final outputDir = (await storage.recordDirectory()).path;
+    return streamTee.openHlsRecorder(
+      outputDir: outputDir,
+      filePrefix: filePrefix,
+      maxSliceDurationMs: maxSliceDurationMs,
+      maxSliceBytes: maxSliceBytes,
+    );
+  }
+
+  /// Syncs updated app proxy routing into the native Rust relay backend.
+  void updateProxyConfig({String? defaultProxy, Map<String, String>? siteProxies}) =>
+      streamTee.updateProxyConfig(defaultProxy: defaultProxy, siteProxies: siteProxies);
 
   /// Loads the settings (once; pages wait for it).
   Future<void> loadSettings() => _loaded ??= settings.load();
@@ -600,6 +622,7 @@ final class AppRecording {
   /// writes the settings.
   Future<void> dispose() async {
     await _settingsChanges?.cancel();
+    await _proxyChanges?.cancel();
     try {
       await recorder?.dispose();
     } on Object catch (error, stack) {
@@ -651,7 +674,7 @@ AppRecording buildAppRecording({
         );
   final connect =
       chatConnector ?? (danmaku == null ? null : recordChatConnector(sites: sites, danmaku: danmaku, store: store));
-  return AppRecording(
+  final recording = AppRecording(
     settings: settings,
     storage: storage,
     recorder: recorder,
@@ -665,6 +688,24 @@ AppRecording buildAppRecording({
     legacyDirectory: legacyRecordDirectory,
     streamTee: streamTee ?? StreamTeeCoordinator(),
   );
+  void syncRustProxy() {
+    final route = proxy.routeFor('', Uri.https('example.com'));
+    final proxyUrl = route is HttpProxyRoute
+        ? 'http://${route.host.contains(':') ? '[${route.host}]' : route.host}:${route.port}'
+        : null;
+    recording.updateProxyConfig(defaultProxy: proxyUrl);
+  }
+
+  syncRustProxy();
+  recording._proxyChanges = store.settings.changes
+      .where(
+        (setting) =>
+            setting.key == Settings.enableAppProxy.key ||
+            setting.key == Settings.appProxyHost.key ||
+            setting.key == Settings.appProxyPort.key,
+      )
+      .listen((_) => syncRustProxy());
+  return recording;
 }
 
 /// The saved task list under [key]: v4's, else (the main window's list)

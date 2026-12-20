@@ -100,9 +100,8 @@ class PinnedDock extends StatelessWidget {
                             const SizedBox(width: 6),
                             Text(
                               desc.name,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
                                 color: isSelected ? scheme.primary : scheme.onSurface,
                               ),
                             ),
@@ -142,11 +141,12 @@ class PinnedDock extends StatelessWidget {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Remix.apps_2_line, size: 16, color: scheme.primary),
+                        Icon(AppIcons.areas, size: 16, color: scheme.primary),
                         const SizedBox(width: 4),
                         Text(
                           '全量源',
-                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: scheme.primary),
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(fontWeight: FontWeight.w600, color: scheme.primary),
                         ),
                       ],
                     ),

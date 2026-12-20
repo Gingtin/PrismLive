@@ -103,5 +103,34 @@ rtp://239.1.1.1:8000
       expect(m3u, contains('#EXTVLCOPT:http-referrer=https://origin.example.com/'));
       expect(m3u, contains('http://192.168.5.2:4022/rtp/239.1.1.1:8000'));
     });
+
+    test('preserves CCTV-4K/8K keys, strips TVBox BOM/comments, splits #rtmp, and emits #EXTHTTP', () {
+      expect(SourceIntakeEngine.normalizeChannelKey('CCTV-4K 超高清'), 'cctv4k');
+      expect(SourceIntakeEngine.normalizeChannelKey('CCTV-4 中文国际 HD'), 'cctv4');
+      expect(SourceIntakeEngine.normalizeChannelKey('CCTV-8K'), 'cctv8k');
+
+      const tvboxWithComments =
+          '\uFEFF{\n// live config comment\n"lives": [{"name": "TV", "url": "https://gist.githubusercontent.com/u/id/raw/list.m3u"}]\n}';
+      final tvboxPreview = SourceIntakeEngine.inspect(tvboxWithComments);
+      expect(tvboxPreview.kind, SourceIntakeKind.tvboxLives);
+      expect(tvboxPreview.subscriptionUrls, ['https://gist.githubusercontent.com/u/id/raw/list.m3u']);
+
+      const multiProto = r'CCTV-1,https://a.example.com/1.m3u8$主线#rtmp://b.example.com/live/1$RTMP';
+      final multiPreview = SourceIntakeEngine.inspect(multiProto);
+      expect(multiPreview.channels.single.lines.map((l) => l.url).toList(), contains('rtmp://b.example.com/live/1'));
+
+      const withExtraHeaders = '''
+#EXTM3U
+#EXTINF:-1,Test Channel
+#EXTVLCOPT:http-user-agent=Box/1.0
+#EXTHTTP:{"origin":"https://origin.example","cookie":"sid=1"}
+https://cdn.example.com/live.m3u8
+''';
+      final headerM3u = SourceIntakeEngine.inspect(withExtraHeaders).toM3u();
+      expect(headerM3u, contains('#EXTVLCOPT:http-user-agent=Box/1.0'));
+      expect(headerM3u, contains('#EXTHTTP:'));
+      expect(headerM3u, contains('"origin":"https://origin.example"'));
+      expect(headerM3u, contains('"cookie":"sid=1"'));
+    });
   });
 }

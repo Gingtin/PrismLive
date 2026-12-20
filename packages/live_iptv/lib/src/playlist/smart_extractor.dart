@@ -4,12 +4,7 @@ import 'package:meta/meta.dart';
 @immutable
 final class ExtractedSource {
   /// Creates an extracted source.
-  const new({
-    required this.name,
-    required this.url,
-    this.group,
-    this.raw = '',
-  });
+  const new({required this.name, required this.url, this.group, this.raw = ''});
 
   /// Name of the channel or subscription list.
   final String name;
@@ -55,13 +50,11 @@ final class IptvSmartExtractor {
   const new();
 
   static final RegExp _urlRegex = RegExp(
-    r'(?:https?|rtmp|rtsp|rtp|udp|mms|p2p)://[^\s"<>]+',
+    r'(?:https?|rtmps?|rtsps?|rtp|udp|srt|mms|p2p)://[^\s"<>]+',
     caseSensitive: false,
   );
 
-  static final RegExp _leadingBulletRegex = RegExp(
-    r'^[\s\-_*•·>]*(\d+[\.\、\:\)\-\s]+|\[\d+\]\s*|\(\d+\)\s*)?',
-  );
+  static final RegExp _leadingBulletRegex = RegExp(r'^[\s\-_*•·>]*(\d+[\.\、\:\)\-\s]+|\[\d+\]\s*|\(\d+\)\s*)?');
 
   /// Extracts all [ExtractedSource] entries found within [text].
   static List<ExtractedSource> extract(String text) {
@@ -88,7 +81,7 @@ final class IptvSmartExtractor {
     // If newline splitting didn't find anything, try regex search over the whole block
     if (results.isEmpty) {
       for (final match in _urlRegex.allMatches(text)) {
-        final url = match.group(0)!;
+        final url = _trimTrailingPunctuation(match.group(0)!);
         if (!seenUrls.contains(url)) {
           seenUrls.add(url);
           results.add(ExtractedSource(name: _deriveNameFromUrl(url), url: url));
@@ -116,18 +109,41 @@ final class IptvSmartExtractor {
 
     for (var i = 0; i < matches.length; i++) {
       final match = matches[i];
-      final url = match.group(0)!.trim();
+      final url = _trimTrailingPunctuation(match.group(0)!.trim());
       final startIndex = match.start;
-      final precedingText = line.substring(
-        i == 0 ? 0 : matches[i - 1].end,
-        startIndex,
-      );
+      final precedingText = line.substring(i == 0 ? 0 : matches[i - 1].end, startIndex);
 
       final name = _cleanName(precedingText, fallbackUrl: url);
       items.add(ExtractedSource(name: name, url: url, raw: line));
     }
 
     return items;
+  }
+
+  static String _trimTrailingPunctuation(String raw) {
+    var url = raw;
+    while (url.isNotEmpty) {
+      final last = url[url.length - 1];
+      if (last == ')' || last == '）') {
+        final opens = '('.allMatches(url).length + '（'.allMatches(url).length;
+        final closes = ')'.allMatches(url).length + '）'.allMatches(url).length;
+        if (closes > opens) {
+          url = url.substring(0, url.length - 1);
+          continue;
+        }
+      } else if (last == ']' ||
+          last == '】' ||
+          last == ',' ||
+          last == '，' ||
+          last == ';' ||
+          last == '；' ||
+          last == '。') {
+        url = url.substring(0, url.length - 1);
+        continue;
+      }
+      break;
+    }
+    return url;
   }
 
   static String _cleanName(String raw, {required String fallbackUrl}) {
@@ -147,8 +163,7 @@ final class IptvSmartExtractor {
 
     // Strip any remaining surrounding quotes
     if (name.length > 1 &&
-        ((name.startsWith('"') && name.endsWith('"')) ||
-            (name.startsWith("'") && name.endsWith("'")))) {
+        ((name.startsWith('"') && name.endsWith('"')) || (name.startsWith("'") && name.endsWith("'")))) {
       name = name.substring(1, name.length - 1).trim();
     }
 

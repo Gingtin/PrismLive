@@ -173,12 +173,12 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                   ),
                   Row(
                     children: [
-                      const Icon(Remix.apps_2_line, size: 20),
+                      const Icon(AppIcons.areas, size: 20),
                       const SizedBox(width: 8),
-                      Text('全部直播平台与源目录', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                      Text('全部直播平台与源目录', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
                       const Spacer(),
                       IconButton(
-                        icon: const Icon(Remix.close_line, size: 20),
+                        icon: const Icon(AppIcons.chipRemove, size: 20),
                         onPressed: () => Navigator.of(context).pop(),
                       ),
                     ],
@@ -189,12 +189,9 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                     controller: _searchCtrl,
                     decoration: InputDecoration(
                       hintText: '搜索平台 (支持中英文及拼音首字母，如 bz, dy, tw)...',
-                      prefixIcon: const Icon(Remix.search_2_line, size: 18),
+                      prefixIcon: const Icon(AppIcons.searchField, size: 18),
                       suffixIcon: _searchQuery.isNotEmpty
-                          ? IconButton(
-                              icon: const Icon(Remix.close_circle_fill, size: 16),
-                              onPressed: _searchCtrl.clear,
-                            )
+                          ? IconButton(icon: const Icon(AppIcons.clearText, size: 16), onPressed: _searchCtrl.clear)
                           : null,
                       filled: true,
                       fillColor: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
@@ -273,7 +270,7 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(Remix.search_eye_line, size: 40, color: Colors.grey),
+                          Icon(AppIcons.searchEye, size: 40, color: theme.colorScheme.outline),
                           const SizedBox(height: 8),
                           Text('未找到匹配的直播平台或源', style: TextStyle(color: theme.colorScheme.outline)),
                         ],
@@ -328,9 +325,8 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                                               desc.name,
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-                                                fontSize: 13,
+                                              style: theme.textTheme.bodySmall?.copyWith(
+                                                fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
                                                 color: isSelected ? theme.colorScheme.primary : null,
                                               ),
                                             ),
@@ -357,7 +353,7 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                                       if (widget.onTogglePin != null)
                                         IconButton(
                                           icon: Icon(
-                                            isPinned ? Remix.pushpin_fill : Remix.pushpin_line,
+                                            isPinned ? AppIcons.pinned : AppIcons.unpinned,
                                             size: 16,
                                             color: isPinned ? theme.colorScheme.primary : theme.colorScheme.outline,
                                           ),
@@ -376,14 +372,14 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                             data: theme.copyWith(dividerColor: Colors.transparent),
                             child: ExpansionTile(
                               tilePadding: const EdgeInsets.symmetric(horizontal: 4),
-                              leading: Icon(Remix.puzzle_line, size: 20, color: theme.colorScheme.primary),
+                              leading: Icon(AppIcons.pluginExtension, size: 20, color: theme.colorScheme.primary),
                               title: Text(
                                 '待接入扩展平台 (${pending.length})',
-                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                                style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
                               ),
-                              subtitle: const Text(
+                              subtitle: Text(
                                 '等待 Phase 2 QuickJS-NG 沙箱热更接入',
-                                style: TextStyle(fontSize: 11, color: Colors.grey),
+                                style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.outline),
                               ),
                               children: [
                                 GridView.builder(
@@ -431,7 +427,9 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                                                     desc.name,
                                                     maxLines: 1,
                                                     overflow: TextOverflow.ellipsis,
-                                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                                                    style: theme.textTheme.bodySmall?.copyWith(
+                                                      fontWeight: FontWeight.w400,
+                                                    ),
                                                   ),
                                                   const SizedBox(height: 3),
                                                   Row(
@@ -444,8 +442,7 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
                                                         ),
                                                         child: Text(
                                                           '待接入',
-                                                          style: TextStyle(
-                                                            fontSize: 9,
+                                                          style: theme.textTheme.labelSmall?.copyWith(
                                                             color: theme.colorScheme.outline,
                                                           ),
                                                         ),

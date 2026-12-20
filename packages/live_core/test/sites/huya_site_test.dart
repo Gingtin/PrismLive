@@ -633,7 +633,7 @@ void main() {
   });
 
   group('streams', () {
-    test('优先 H.264 off: FLV lines ask for HEVC (codec unknown), HLS stays on H.264; read on every open', () async {
+    test('Prefer H.264 off: every FLV line opens twice (265 then 264), HLS stays on 264; read on every open', () async {
       var preferH264 = false;
       final http = _Http(
         [_patched('S05-multicdn', antiCode: _withTemplate)],
@@ -643,12 +643,18 @@ void main() {
       final site = _site(http, preferH264: () => preferH264);
       final room = await site.getRoomDetail(roomId: '660000');
       final quality = (await site.getPlayQualities(detail: room)).first;
-      final hevc = await site.resolvePlayUrls(detail: room, quality: quality);
-      for (final line in hevc.lines) {
-        final flv = line.format == StreamFormat.flv;
-        expect(Uri.parse(line.url).queryParameters['codec'], flv ? '265' : '264');
-        expect(line.codec, flv ? isNull : 'avc');
-      }
+      final opened = await site.resolvePlayUrls(detail: room, quality: quality);
+      expect(opened.lines.map((line) => line.lineId), [
+        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) ...['$cdn|flv|native|hevc', '$cdn|flv|native|avc'],
+        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) '$cdn|hls|web|avc',
+      ]);
+      final hevcAt = await site.resolvePlayUrlAtRaw(detail: room, quality: quality, lineIndex: 0);
+      expect(hevcAt.lines.single.codec, 'hevc');
+      final avcAt = await site.resolvePlayUrlAtRaw(detail: room, quality: quality, lineIndex: 1);
+      expect(avcAt.lines.single.codec, 'avc');
+      final hlsAt = await site.resolvePlayUrlAtRaw(detail: room, quality: quality, lineIndex: 10);
+      expect(hlsAt.lines.single.lineId, 'AL|hls|web|avc');
+      expect((await site.resolvePlayUrlAtRaw(detail: room, quality: quality, lineIndex: 15)).urls, isEmpty);
       preferH264 = true;
       final avc = await site.resolvePlayUrls(detail: room, quality: quality);
       expect(avc.lines.map((line) => Uri.parse(line.url).queryParameters['codec']), everyElement('264'));
@@ -666,8 +672,8 @@ void main() {
       final resolution = await site.resolvePlayUrls(detail: room, quality: qualities.first);
       expect(resolution.appliedQualityData, 0, reason: 'Huya does not report the delivered quality');
       expect(resolution.lines.map((line) => line.lineId), [
-        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) '$cdn|flv|native',
-        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) '$cdn|hls|web',
+        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) '$cdn|flv|native|avc',
+        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) '$cdn|hls|web|avc',
       ]);
       for (final line in resolution.lines) {
         final url = Uri.parse(line.url);
@@ -823,7 +829,7 @@ void main() {
         'https://al-game.flv.huya.com/src/$_stream1.flv?wsTime=6aba3701&ctype=tars_mp&fs=bgct&t=102'
         '&wsSecret=dacbea4ab2bb0c07f5c99e3c6ecf8874&seqid=1791848882565&ver=1&u=1134703440&codec=264',
       );
-      expect(line.lineId, 'AL|flv|web');
+      expect(line.lineId, 'AL|flv|web|avc');
       expect(line.lease!.cutsConnection, isTrue);
       expect(line.lease!.refreshAt, _now.add(const Duration(seconds: 100)));
       expect(line.lease!.expiresAt, _now.add(const Duration(seconds: 125)));
@@ -849,7 +855,7 @@ void main() {
       );
       // The recorded fm is scrubbed: FLV recovers through the web token, HLS has no fallback.
       expect(resolution.lines.map((line) => line.lineId), [
-        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) '$cdn|flv|web',
+        for (final cdn in ['AL', 'TX', 'HS', 'TX15', 'HS24']) '$cdn|flv|web|avc',
       ]);
       for (final line in resolution.lines) {
         final url = Uri.parse(line.url);
@@ -978,7 +984,7 @@ void main() {
       final room = await site.getRoomDetail(roomId: '660000');
       final quality = (room.data! as HuyaRoomData).qualities.first;
       final hls = await site.resolvePlayUrlAtRaw(detail: room, quality: quality, lineIndex: 5);
-      expect(hls.lines.single.lineId, 'AL|hls|web');
+      expect(hls.lines.single.lineId, 'AL|hls|web|avc');
       expect(http.on('wup.huya.com'), isEmpty, reason: 'only the requested HLS line was signed');
       for (final index in [-1, 10]) {
         expect((await site.resolvePlayUrlAtRaw(detail: room, quality: quality, lineIndex: index)).urls, isEmpty);

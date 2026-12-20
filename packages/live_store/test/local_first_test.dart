@@ -394,5 +394,41 @@ void main() {
       expect(favOnlyRooms, hasLength(1));
       expect((favOnlyRooms.first as Map)['platform'], 'bilibili');
     });
+
+    test('exportDelta skips corrupted JSON rows and garbageCollectTombstones prunes old soft-deletes', () async {
+      final store = await memoryStore();
+      await store.follows.add(LiveRoom(platform: 'bilibili', roomId: 'good-1'));
+      await store.database.run(
+        'INSERT INTO follows (identity, position, room, sync_id, updated_at, is_deleted) VALUES (?, 1, ?, ?, ?, 0)',
+        ['corrupt:1', '{not valid json', generateUuidV7(), 500],
+      );
+      await store.database.run(
+        'INSERT INTO follow_areas (identity, position, area, sync_id, updated_at, is_deleted) VALUES (?, 0, ?, ?, ?, 0)',
+        ['corrupt:area', '{bad', generateUuidV7(), 500],
+      );
+      await store.database.run(
+        'INSERT INTO follows (identity, position, room, sync_id, updated_at, is_deleted) VALUES (?, 2, ?, ?, ?, 1)',
+        ['old:del', jsonEncode(LiveRoom(platform: 'huya', roomId: 'old').toJson()), generateUuidV7(), 100],
+      );
+      await store.database.run(
+        'INSERT INTO follows (identity, position, room, sync_id, updated_at, is_deleted) VALUES (?, 3, ?, ?, ?, 1)',
+        ['new:del', jsonEncode(LiveRoom(platform: 'huya', roomId: 'new').toJson()), generateUuidV7(), 900],
+      );
+
+      final delta = await store.syncManager.exportDelta();
+      final follows = (delta['follows']! as List).cast<Map<String, Object?>>();
+      expect(follows.any((r) => r['identity'] == 'corrupt:1'), isFalse);
+      expect(delta['followAreas'], isEmpty);
+
+      final removed = await store.syncManager.garbageCollectTombstones(beforeHlc: 500);
+      expect(removed, 1);
+      final remaining = await store.database.rows('SELECT identity FROM follows ORDER BY identity');
+      final ids = remaining.map((r) => r.read<String>('identity')).toList();
+      expect(ids, isNot(contains('old:del')));
+      expect(ids, contains('new:del'));
+
+      expect(receiveHybridLogicalClock(4000000000000000, 100), greaterThan(4000000000000000));
+      await store.close();
+    });
   });
 }

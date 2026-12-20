@@ -65,8 +65,20 @@ Future<PrivateContentIdentities> privateContentIdentitiesInStore(
   PrivateContentIdentitiesLookup? extra,
 }) async {
   final keys = <String>{};
-  for (final room in [...await store.follows.all(), ...await store.history.all()]) {
-    if (isPrivateLiveRoom(room)) keys.add(room.identityKey);
+  for (final table in const [StoreTables.follows, StoreTables.history]) {
+    for (final row in await store.database.rows('SELECT identity, room FROM $table')) {
+      final identity = row.read<String>('identity');
+      try {
+        final room = LiveRoom.fromJson((jsonDecode(row.read<String>('room')) as Map).cast<String, Object?>());
+        if (isPrivateLiveRoom(room)) keys.add(room.identityKey);
+      } on Object {
+        // Fail closed for corrupted rows whose identity belongs to a private platform.
+        final colon = identity.indexOf(':');
+        if (colon > 0 && SiteIds.descriptorOf(identity.substring(0, colon)).isPrivate) {
+          keys.add(identity);
+        }
+      }
+    }
   }
   for (final row in await store.database.rows(
     "SELECT DISTINCT platform, room_id FROM local_events WHERE platform != '' AND room_id != ''",
@@ -84,9 +96,18 @@ Future<PrivateContentIdentities> privateContentIdentitiesInStore(
     }
   }
   final areaKeys = <String>{};
-  for (final area in await store.followAreas.all()) {
-    final key = area.identityKey;
-    if (SiteIds.descriptorOf(area.platform).isPrivate && key != null) areaKeys.add(key);
+  for (final row in await store.database.rows('SELECT identity, area FROM follow_areas')) {
+    final identity = row.read<String>('identity');
+    try {
+      final area = LiveArea.fromJson((jsonDecode(row.read<String>('area')) as Map).cast<String, Object?>());
+      final key = area.identityKey;
+      if (SiteIds.descriptorOf(area.platform).isPrivate && key != null) areaKeys.add(key);
+    } on Object {
+      final colon = identity.indexOf(':');
+      if (colon > 0 && SiteIds.descriptorOf(identity.substring(0, colon)).isPrivate) {
+        areaKeys.add(identity);
+      }
+    }
   }
   final outside = await extra?.call();
   return (roomKeys: {...keys, ...?outside?.roomKeys}, areaKeys: {...areaKeys, ...?outside?.areaKeys});
@@ -254,7 +275,12 @@ final class LocalFirstSyncManager {
     final followAreas = <Map<String, Object?>>[];
     for (final row in areaRows) {
       final areaJsonStr = row.read<String>('area');
-      final areaMap = jsonDecode(areaJsonStr) as Map<String, Object?>;
+      final Map<String, Object?> areaMap;
+      try {
+        areaMap = jsonDecode(areaJsonStr) as Map<String, Object?>;
+      } on Object {
+        continue;
+      }
       final area = LiveArea.fromJson(areaMap);
       final platform = area.platform.trim().toLowerCase();
       if (SiteIds.descriptorOf(platform).isPrivate || privateAreaKeys.contains(area.identityKey)) continue;
@@ -448,6 +474,38 @@ final class LocalFirstSyncManager {
     }
 
     return modified;
+  }
+
+  /// Permanently purges soft-deleted tombstones (`is_deleted = 1`) older than
+  /// [olderThan] (or [beforeHlc] microseconds when supplied for testing).
+  ///
+  /// Returns the number of deleted rows across local-first sync tables.
+  Future<int> garbageCollectTombstones({Duration olderThan = const Duration(days: 30), int? beforeHlc}) async {
+    final cutoff = beforeHlc ?? DateTime.now().toUtc().subtract(olderThan).microsecondsSinceEpoch;
+    var removed = 0;
+    const tables = [
+      StoreTables.follows,
+      StoreTables.history,
+      StoreTables.followAreas,
+      StoreTables.tags,
+      StoreTables.roomTags,
+      StoreTables.blockRules,
+    ];
+    for (final table in tables) {
+      final countRows = await _db.rows(
+        'SELECT COUNT(*) AS cnt FROM $table WHERE is_deleted = 1 AND updated_at > 0 AND updated_at < ?',
+        [cutoff],
+      );
+      final count = countRows.isEmpty ? 0 : countRows.single.read<int>('cnt');
+      if (count > 0) {
+        await _db.run('DELETE FROM $table WHERE is_deleted = 1 AND updated_at > 0 AND updated_at < ?', [cutoff]);
+        removed += count;
+      }
+    }
+    if (removed > 0) {
+      await _db.notifyAllTables();
+    }
+    return removed;
   }
 
   /// Exports and encrypts delta changes using [passphrase] with AES-256-GCM.

@@ -22,7 +22,8 @@ export 'src/local_first.dart'
         PrivateContentIdentities,
         PrivateContentIdentitiesLookup,
         generateUuidV7,
-        hybridLogicalClock;
+        hybridLogicalClock,
+        receiveHybridLogicalClock;
 export 'src/rooms.dart' show FollowAreaStore, FollowStore, HistoryStore, fillEmptyFields, isStorableRoom, uniqueRooms;
 export 'src/secrets.dart' show SecretCipher, SecretRefs, SecretStore, normalizeCookie;
 export 'src/settings/setting.dart'

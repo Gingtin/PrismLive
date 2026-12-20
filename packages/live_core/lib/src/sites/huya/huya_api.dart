@@ -828,21 +828,30 @@ abstract final class HuyaApi {
 
   /// `{base}/{streamName}.{flv|m3u8}?{mediaQuery}`. [hevc] asks an FLV line
   /// for HEVC; HLS always asks for H.264 (the web player's HEVC HLS is a
-  /// separate URL).
+  /// separate URL). Any `codec` captured in a playlist AntiCode is replaced
+  /// with the one this URL requests so AVC/HEVC siblings always differ.
   static Uri mediaUrl(HuyaLine line, {required String antiCode, required int bitRate, bool hevc = false}) {
     final base = line.base.endsWith('/') ? line.base.substring(0, line.base.length - 1) : line.base;
     final extension = line.format == StreamFormat.hls ? 'm3u8' : 'flv';
-    final query = mediaQuery(antiCode, bitRate: bitRate, hevc: hevc && line.format == StreamFormat.flv);
+    final codec = hevc && line.format == StreamFormat.flv ? '265' : '264';
+    final query = replaceQueryParameter(
+      mediaQuery(antiCode, bitRate: bitRate, hevc: hevc && line.format == StreamFormat.flv),
+      'codec',
+      codec,
+    );
     return Uri.parse('$base/${line.streamName}.$extension?$query');
   }
 
-  /// The video codec a media URL is known to deliver: `codec=264` is AVC.
-  /// `codec=265` only asks for HEVC (a room without an HEVC transcode
-  /// answers H.264), so it is unknown (null).
-  static String? codecOf(Uri url) => switch (_parseMap(url.query)['codec']) {
-    '264' => 'avc',
-    _ => null,
-  };
+  /// The video codec a line delivers: HLS is AVC-only here; FLV maps
+  /// `codec=264` to `avc` and `codec=265` to `hevc`.
+  static String? codecOf(Uri url, {StreamFormat? format}) {
+    if (format == StreamFormat.hls) return 'avc';
+    return switch (_parseMap(url.query)['codec']) {
+      '264' => 'avc',
+      '265' => 'hevc',
+      _ => null,
+    };
+  }
 
   /// Media request headers for [roomId], the same for playing and recording
   /// (3.x `PlaybackHeaderResolver`): [userAgent] (the HYSDK UA unless the

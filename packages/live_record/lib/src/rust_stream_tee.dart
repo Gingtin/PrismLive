@@ -277,6 +277,15 @@ final class StreamTeeCoordinator {
     }
   }
 
+  /// Applies updated proxy routing to the underlying Rust backend when supported.
+  void updateProxyConfig({String? defaultProxy, Map<String, String>? siteProxies}) {
+    if (_disposed) return;
+    final backend = _backend;
+    if (backend is RustStreamTeeBackend) {
+      backend.updateProxyConfig(defaultProxy: defaultProxy, siteProxies: siteProxies);
+    }
+  }
+
   /// Creates a native zero-copy HLS (MPEG-TS / fMP4) slice recorder, or null if unavailable.
   RustHlsRecorder? openHlsRecorder({
     required String outputDir,

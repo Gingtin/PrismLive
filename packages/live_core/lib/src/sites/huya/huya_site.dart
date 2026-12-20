@@ -469,7 +469,8 @@ final class HuyaSite extends LiveSite
   }
 
   /// Signs only line [lineIndex] (recording asks for one line at a time);
-  /// an index past the last line gives no URLs. A replay has one line.
+  /// an index past the last line gives no URLs. With "Prefer H.264" off each
+  /// FLV line counts twice (`265` then `264`), matching `resolvePlayUrlsRaw`.
   @override
   Future<LivePlayUrlResolution> resolvePlayUrlAtRaw({
     required LiveRoom detail,
@@ -478,15 +479,30 @@ final class HuyaSite extends LiveSite
   }) async {
     final data = await _roomData(detail);
     if (data.replay case final replay? when lineIndex == 0) return _replayLines(detail.roomId, replay, quality);
-    if (lineIndex < 0 || lineIndex >= data.lines.length) {
-      return LivePlayUrlResolution(urls: const [], appliedQualityData: quality.selectionId);
-    }
+    if (lineIndex < 0) return LivePlayUrlResolution(urls: const [], appliedQualityData: quality.selectionId);
     Future<int>? viewer;
-    final opened = await _open(data.lines[lineIndex], _bitRate(quality), detail.roomId, () => viewer ??= _viewerUid());
-    if (opened.line case final line?) {
-      return LivePlayUrlResolution.lines([line], appliedQualityData: quality.selectionId);
+    var index = lineIndex;
+    final preferH264 = _preferH264();
+    for (final line in data.lines) {
+      final count = line.format == StreamFormat.flv && !preferH264 ? 2 : 1;
+      if (index >= count) {
+        index -= count;
+        continue;
+      }
+      final opened = await _open(
+        line,
+        _bitRate(quality),
+        detail.roomId,
+        () => viewer ??= _viewerUid(),
+        preferH264: preferH264,
+      );
+      final chosen = index < opened.length ? opened[index] : opened.first;
+      if (chosen.line case final line?) {
+        return LivePlayUrlResolution.lines([line], appliedQualityData: quality.selectionId);
+      }
+      throw chosen.error!;
     }
-    throw opened.error!;
+    return LivePlayUrlResolution(urls: const [], appliedQualityData: quality.selectionId);
   }
 
   @override
@@ -582,7 +598,12 @@ final class HuyaSite extends LiveSite
     Future<int>? viewer;
     Future<int> viewerUid() => viewer ??= _viewerUid();
     final bitRate = _bitRate(quality);
-    final results = await Future.wait([for (final line in data.lines) _open(line, bitRate, roomId, viewerUid)]);
+    final preferH264 = _preferH264();
+    final opened = await Future.wait([
+      for (final line in data.lines) _open(line, bitRate, roomId, viewerUid, preferH264: preferH264),
+    ]);
+    final results = [for (final group in opened) ...group];
+    // Dedupe by full URL so one CDN's AVC and HEVC siblings stay distinct.
     final seen = <String>{};
     final lines = [
       for (final result in results)
@@ -598,38 +619,59 @@ final class HuyaSite extends LiveSite
         StreamUnavailable(_site, 'no line could be signed (${errors.map((error) => error.kind).toSet().join(', ')})');
   }
 
-  /// One line signed, with its URL, headers and lease. Failures stay with
-  /// the line (REG-HUYA-011); only cancellation escapes.
-  Future<_Opened> _open(HuyaLine line, int bitRate, String roomId, Future<int> Function() viewer) async {
+  /// One line signed, then its URLs: an FLV line with "Prefer H.264" off is
+  /// opened twice (`codec=265` and `codec=264`); HLS and default give `264`.
+  Future<List<_Opened>> _open(
+    HuyaLine line,
+    int bitRate,
+    String roomId,
+    Future<int> Function() viewer, {
+    required bool preferH264,
+  }) async {
     try {
       final signed = await _sign(line, viewer);
-      final url = HuyaApi.mediaUrl(line, antiCode: signed.antiCode, bitRate: bitRate, hevc: !_preferH264());
-      final lease = HuyaApi.lease(url, builtAt: _now(), token: signed.window);
-      final text = url.toString();
-      _rememberLease(text, lease);
-      return (
-        line: LivePlayLine(
-          text,
-          headers: HuyaApi.mediaHeaders(roomId, userAgent: playUserAgent, cookie: _login()),
-          format: line.format,
-          codec: HuyaApi.codecOf(url),
-          lineId: '${line.cdnType}|${line.format.name}|${HuyaApi.isNativeFlv(url) ? 'native' : 'web'}',
-          lease: lease,
-        ),
-        error: null,
-        expired: false,
-      );
+      final both = line.format == StreamFormat.flv && !preferH264;
+      return [
+        for (final hevc in both ? const [true, false] : const [false])
+          _opened(line, signed, bitRate, roomId, hevc: hevc),
+      ];
     } on HuyaSignException catch (failure) {
       final expired = failure.kind == HuyaSignFailure.expired;
       final detail = '$line: ${failure.reason}';
-      return (
-        line: null,
-        error: expired ? StreamUnavailable(_site, detail) : ApiChanged(_site, detail),
-        expired: expired,
-      );
+      return [
+        (line: null, error: expired ? StreamUnavailable(_site, detail) : ApiChanged(_site, detail), expired: expired),
+      ];
     } on SiteError catch (error) {
-      return (line: null, error: error, expired: false);
+      return [(line: null, error: error, expired: false)];
     }
+  }
+
+  _Opened _opened(
+    HuyaLine line,
+    ({String antiCode, HuyaTokenWindow? window}) signed,
+    int bitRate,
+    String roomId, {
+    required bool hevc,
+  }) {
+    final url = HuyaApi.mediaUrl(line, antiCode: signed.antiCode, bitRate: bitRate, hevc: hevc);
+    final lease = HuyaApi.lease(url, builtAt: _now(), token: signed.window);
+    final text = url.toString();
+    final codec = HuyaApi.codecOf(url, format: line.format);
+    _rememberLease(text, lease);
+    return (
+      line: LivePlayLine(
+        text,
+        headers: HuyaApi.mediaHeaders(roomId, userAgent: playUserAgent, cookie: _login()),
+        format: line.format,
+        codec: codec,
+        lineId:
+            '${line.cdnType}|${line.format.name}|${HuyaApi.isNativeFlv(url) ? 'native' : 'web'}'
+            '${codec == null ? '' : '|$codec'}',
+        lease: lease,
+      ),
+      error: null,
+      expired: false,
+    );
   }
 
   /// The signed query of [line] (3.x `getPlayUrl`):

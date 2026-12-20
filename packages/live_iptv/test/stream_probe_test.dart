@@ -336,5 +336,39 @@ void main() {
       final htmlResult = await StreamProbe.probe(httpHtml, Uri.parse('https://example.com/block.m3u8'));
       expect(htmlResult.health, StreamHealth.offline);
     });
+
+    test('parses HLS master bandwidth/resolution and follows variant when enabled', () async {
+      final http = _MockProbeHttp((req) async {
+        if (req.url.path.endsWith('master.m3u8')) {
+          const master =
+              '#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n'
+              '720p.m3u8\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n'
+              '1080p.m3u8\n';
+          return LiveResponse(status: 200, bytes: utf8.encode(master), url: req.url);
+        }
+        return LiveResponse(status: 404, bytes: const [], url: req.url);
+      });
+      final shallow = await StreamProbe.probe(http, Uri.parse('https://example.com/master.m3u8'));
+      expect(shallow.health, StreamHealth.live);
+      expect(shallow.bandwidth, 4500000);
+      expect(shallow.resolution, '1920x1080');
+
+      final deep = await StreamProbe.probe(http, Uri.parse('https://example.com/master.m3u8'), followHlsVariant: true);
+      expect(deep.health, StreamHealth.offline);
+      expect(deep.statusCode, 404);
+      expect(deep.bandwidth, 4500000);
+      expect(deep.resolution, '1920x1080');
+    });
+
+    test('reports offline for HLS master playlist missing variant URI', () async {
+      final http = _MockProbeHttp((req) async {
+        const broken = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n';
+        return LiveResponse(status: 200, bytes: utf8.encode(broken), url: req.url);
+      });
+      final result = await StreamProbe.probe(http, Uri.parse('https://example.com/broken.m3u8'));
+      expect(result.health, StreamHealth.offline);
+    });
   });
 }

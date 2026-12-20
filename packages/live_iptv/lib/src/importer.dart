@@ -719,10 +719,11 @@ final class IptvImporter {
         final parsed = parsePlaylist(text, format, baseUri: uri.hasScheme ? uri : null);
         for (final entry in parsed.entries) {
           totalChannels++;
-          final logoAttr = entry.tvgLogo != null ? ' tvg-logo="${entry.tvgLogo}"' : '';
-          final idAttr = entry.tvgId != null ? ' tvg-id="${entry.tvgId}"' : '';
-          final groupAttr = ' group-title="${src.name}"';
-          final nameAttr = ' tvg-name="${entry.name}"';
+          String esc(String s) => s.replaceAll('"', "'");
+          final logoAttr = entry.tvgLogo != null ? ' tvg-logo="${esc(entry.tvgLogo!)}"' : '';
+          final idAttr = entry.tvgId != null ? ' tvg-id="${esc(entry.tvgId!)}"' : '';
+          final groupAttr = ' group-title="${esc(src.name)}"';
+          final nameAttr = ' tvg-name="${esc(entry.name)}"';
           buffer.writeln('#EXTINF:-1$groupAttr$idAttr$nameAttr$logoAttr,${entry.name}');
           if (entry.httpHeaders.isNotEmpty) {
             buffer.writeln('#EXTHTTP:${jsonEncode(entry.httpHeaders)}');

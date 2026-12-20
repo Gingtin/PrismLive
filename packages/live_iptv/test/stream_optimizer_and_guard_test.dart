@@ -228,5 +228,28 @@ void main() {
       );
       expect(dualStack.map((c) => c.id).toList(), ['2', '3', '1']);
     });
+
+    test('sticky preferred line avoids flapping when latency difference is small', () async {
+      ChannelLineOptimizer.clearPreferredLines();
+      const channel = AggregatedChannel(
+        normalizedKey: 'cctv1',
+        displayName: 'CCTV-1',
+        group: '央视',
+        lines: [
+          AggregatedStreamLine(url: 'https://a.example.com/1.m3u8'),
+          AggregatedStreamLine(url: 'https://b.example.com/1.m3u8'),
+        ],
+      );
+      ChannelLineOptimizer.recordPreferredLine('cctv1', 'https://b.example.com/1.m3u8');
+      final ranked = await ChannelLineOptimizer.rankChannelLines(
+        channel,
+        ipv6Available: false,
+        prober: (line) async => line.url.contains('a.')
+            ? const StreamProbeResult(health: StreamHealth.live, latency: Duration(milliseconds: 90))
+            : const StreamProbeResult(health: StreamHealth.live, latency: Duration(milliseconds: 140)),
+      );
+      expect(ranked.channel.lines.first.url, 'https://b.example.com/1.m3u8');
+      ChannelLineOptimizer.clearPreferredLines();
+    });
   });
 }

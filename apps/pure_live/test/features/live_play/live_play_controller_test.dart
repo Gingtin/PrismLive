@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_danmaku/live_danmaku.dart';
 import 'package:live_media/live_media.dart';
+import 'package:live_net/live_net.dart';
 import 'package:live_net/testing.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
@@ -71,24 +72,46 @@ ReplaySample _onlyOriginalListed() {
   );
 }
 
+final class _EmptyGatewayHttp implements LiveHttp {
+  new(this.inner);
+
+  final ReplayHttp inner;
+
+  @override
+  Future<LiveResponse> send(LiveRequest request) async {
+    if (request.url.path == '/xlive/play-gateway/master/url') {
+      return LiveResponse(status: 200, bytes: const [], url: request.url);
+    }
+    return await inner.send(request);
+  }
+
+  @override
+  Future<LiveStreamedResponse> open(LiveRequest request) => inner.open(request);
+
+  @override
+  void close() => inner.close();
+}
+
 /// Bilibili over the recorded guest answers of room 42062, listing 原画
 /// only; a request at 10000 is served 250 (`S07-guest-qn10000`).
 BilibiliSite _bilibiliGuestOriginalOnly() => BilibiliSite(
-  ReplayHttp(
-    [
-      _onlyOriginalListed(),
-      for (final name in [
-        'S06-live',
-        'S07-guest-qn0',
-        'S07-guest-qn10000',
-        'S09-guest',
-        'S10-guest',
-        'S11-guest',
-        'S12-guest',
-      ])
-        ReplaySample.load('$_bilibili/$name'),
-    ],
-    ignoredQuery: const {'wts', 'w_rid', 'w_webid'},
+  _EmptyGatewayHttp(
+    ReplayHttp(
+      [
+        _onlyOriginalListed(),
+        for (final name in [
+          'S06-live',
+          'S07-guest-qn0',
+          'S07-guest-qn10000',
+          'S09-guest',
+          'S10-guest',
+          'S11-guest',
+          'S12-guest',
+        ])
+          ReplaySample.load('$_bilibili/$name'),
+      ],
+      ignoredQuery: const {'wts', 'w_rid', 'w_webid', 'codec'},
+    ),
   ),
   now: () => DateTime.utc(2026, 9, 27, 10, 16, 23),
   sleep: (_) async {},

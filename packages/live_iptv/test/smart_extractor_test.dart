@@ -79,5 +79,19 @@ void main() {
       expect(parseResult.entries.single.name, 'Test');
       expect(parseResult.entries.single.streamUrl, 'http://f/live.flv');
     });
+
+    test('extracts rtmps/rtsps/srt links and trims trailing markdown/bracket punctuation', () {
+      const input = '''
+[央视1套](https://example.com/cctv1.m3u8)
+（备份源：srt://ingest.example.com:9000/live）
+安全推流::rtmps://live.example.com/app/stream,
+''';
+      final sources = IptvSmartExtractor.extract(input);
+      expect(sources.map((s) => s.url).toList(), [
+        'https://example.com/cctv1.m3u8',
+        'srt://ingest.example.com:9000/live',
+        'rtmps://live.example.com/app/stream',
+      ]);
+    });
   });
 }
