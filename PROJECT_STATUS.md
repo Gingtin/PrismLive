@@ -1,8 +1,8 @@
 # 棱镜直播 (PrismLive) 软件运行与架构状态报告 (PROJECT_STATUS.md)
 
 > **文档性质**：本项目全局动态状态白皮书。每次进行功能演进、架构重构、缺陷修复或质量巡检时，均需**实时同步更新此文件**，记录最新软件运行状态、模块健康度与工程门禁数据。  
-> **更新时间**：2026-11-30
-> **当前变更**：L01.5 私密模式与用户添加内容（开发中，待真机验证；未提交）
+> **更新时间**：2026-12-20
+> **当前变更**：`ai/audit-optimize` 巡检加固（Rust 原生底座、OWNERS 归属、CI/发版脚本）与上游 `wzgrx/PureLive` 分叉审计（待推送 PR 验证 Dart/Flutter 门禁）
 > **当前软件名称**：**棱镜直播 (PrismLive)**（全库已彻底统一，零历史遗留旧名）  
 > **当前版本基线**：5.6.5+ / 4.x NextGen Master Spec 2.0 对齐  
 > **代码仓库**：`https://github.com/Gingtin/PrismLive.git` (`master` 分支)
@@ -206,6 +206,7 @@ PrismLive/
 
 | 时间戳 | 对应提交 | 任务概要与改动明细 | 验证状态 |
 | :--- | :--- | :--- | :--- |
+| **2026-12-20** | `ai/audit-optimize` | **全面巡检、Rust 原生底座与 CI/脚本加固、上游分叉审计**：<br>1. **Rust 核心 (`purelive_core_rs`)**：移除未使用 `lazy_static`；拆分 API/直播流超时修复 30 秒必断；修复 FLV 半包重复发字节、非 FLV `buffer` 无限增长 OOM、写盘错误无限空转；去掉回环中继 `*` CORS 并透传上游错误码与响应 `shutdown_token`；`BufWriter` 64KiB 缓冲与 `file_prefix` 清洗；`simhash` 改为栈 `[u8; 8]` 零堆分配；FFI 接口标为 `pub unsafe extern "C" fn` 并补齐 `# Safety` 文档。<br>2. **归属与工程脚本/CI**：补齐 `OWNERS.toml` 覆盖 20 个未登记文件并重生成 `OWNERS.md`；`justfile` 改用 `python3` 并补充 `build-armv8-sh`；`build_armv8.sh`/`build_armv8.ps1` 对齐 NDK API 26 并消除静默吞错；`site-probe.yml` 移除 `\|\| true`；`android.yml` 增加 PR 仅跑 `verify`、最小权限并补齐 `check_fixtures`/`docs`/`owners`/`cargo clippy`。<br>3. **待办（需 Dart/Flutter SDK 或专项决策）**：`plugin_sandbox.dart` 信任自声明 `manifest.publicKey`、`plugin_installer.dart` `allowUntrusted` 绕过与文件名碰撞、`plugin_security.dart` `*` SSRF、`private_mode_manager.dart` 主线程 PBKDF2 与控制器泄漏、`live_bridge` 未缓存加载失败与 `BigInt` SimHash、62 条 UI 结构门禁违规、127/129 条 i18n 缺键、上游 222 个提交（225 个重叠文件）同步评估。 | ✅ `cargo test` 17/17<br>✅ `cargo clippy -D warnings` 0 告警<br>✅ Python 全部门禁 + 133/133 单测通过<br>⏳ Dart/Flutter 构建待 CI/SDK 验证 |
 | **2026-11-30** | *本轮 (L01.5，未提交)* | **私密模式与用户添加内容**：删除内置私密平台、插件和 IPTV 预设；统一中性文案；私密 IPTV 标记持久化；锁定过滤播放、录制、搜索、备份、同步、多画面和外部入口；恢复保留本地私密数据。 | 🚧 自动回归收尾中<br>⏳ 待真机验证 |
 | **2026-11-24** | *本轮 (ARMv8 纯 64 位全栈构建)* | **ARMv8 (arm64-v8a) 原生版本全栈编译构建与自动化工具链落地**：<br>1. **Rust 核心交叉编译**：使用 Android NDK 30.0.16248370 LLVM Clang 编译 `purelive_core_rs` 产出 `libpurelive_core_rs.so` (2.51MB)。<br>2. **打包与 ABI 验证**：成功生成 `app-arm64-v8a-release.apk` (94.45MB)，经 Zip 深度自检内部 13 个 `.so` 均纯正属于 `lib/arm64-v8a/`，自动归档至 `build/release/`。<br>3. **全自动发版脚本**：落地 `tools/release/build_armv8.ps1`、`tools/release/build_armv8.sh` 并集成 `justfile` (`just build-armv8`)。<br>4. **环境防腐**：在 `.gitignore` 补充 `jniLibs/` 避免二进制直接落盘污染仓库。 | ✅ Rust aarch64 编译通过<br>✅ Release APK 构建成功 (94.45MB)<br>✅ 仅含 arm64-v8a 纯 64 位符号<br>✅ build_armv8.ps1 验证通过 |
 | **2026-11-24** | `66c9046d` | **Android CI 修复升级、13 个 NSFW 源扩充、IPTV 隐私分流与 18🈲 徽标防窥闭环**：<br>1. **CI 修复与现代化**：根治 `build.gradle.kts` 手写 splits 冲突，实测本地 `--split-per-abi` 成功打出 3 架构 APK；工作流全线升级 Node 24 原生 Action（checkout@v6, setup-java@v5, upload-artifact@v7）并引入 Gradle 缓存、构建失败堆栈输出与 release arm64-v8a 体积门禁。<br>2. **13 个 NSFW 源与可用性状态机**：扩充 8 个成人平台至 13 个，全部标注 `categories: {SourceCategory.adult}`、`networkMode: NetworkMode.proxyRequired`、`isNsfw: true` 与 `supportStatus`，杜绝空壳报错。<br>3. **官方 NSFW IPTV 预设与隐私导入**：`live_iptv` 引入 `curatedNsfwPresets` (`xxx.m3u`, `index.nsfw.m3u`)，支持「导入隐私 M3U 源 (18+)」并在未解锁时 100% 隔离。<br>4. **18🈲 徽标与 UI 联动**：实现 `NsfwBadge`（深红 `#B91C1C`，白字 `18🈲`，对比度 7.2:1），在卡片、底栏 Dock、抽屉与命令面板联动；设置页提供 18 岁确认与老板键即时锁定。<br>5. **零暴露单测与全库门禁**：`nsfw_privacy_test.dart` (7/7) 全绿，全库 `dart analyze` 0 告警，`check_architecture.py` 0 违规，`live_ui` (250/250) 全绿。 | ✅ split APK 编译全部成功<br>✅ nsfw_privacy 7/7 绿灯<br>✅ live_ui 250/250 绿灯<br>✅ live_core 3758/3758 绿灯<br>✅ live_iptv 75/75 绿灯<br>✅ Arch Lint 0 违规<br>✅ Dart Analyze 0 告警 |

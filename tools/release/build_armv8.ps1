@@ -28,6 +28,9 @@ if (Test-Path $sdkNdkBase) {
 if (-not $ndkDir -and $env:ANDROID_NDK_HOME) {
     $ndkDir = $env:ANDROID_NDK_HOME
 }
+if (-not $ndkDir -and $env:ANDROID_NDK_ROOT) {
+    $ndkDir = $env:ANDROID_NDK_ROOT
+}
 
 $rustCoreDir = "$root\rust\purelive_core_rs"
 $jniLibsArm64 = "$root\apps\pure_live\android\app\src\main\jniLibs\arm64-v8a"
@@ -36,7 +39,13 @@ New-Item -ItemType Directory -Force -Path $jniLibsArm64 | Out-Null
 if ($ndkDir -and (Test-Path "$ndkDir\toolchains\llvm\prebuilt\windows-x86_64\bin")) {
     Write-Host "[1/3] Compiling purelive_core_rs for aarch64-linux-android..." -ForegroundColor Green
     $llvmBin = "$ndkDir\toolchains\llvm\prebuilt\windows-x86_64\bin"
-    $clangCmd = Get-ChildItem -Path $llvmBin -Filter "aarch64-linux-android*-clang.cmd" | Sort-Object Name | Select-Object -First 1
+    # Match minSdk = 26 and android.yml; fall back to the highest API <= 26 or first available.
+    $preferredClang = Join-Path $llvmBin "aarch64-linux-android26-clang.cmd"
+    $clangCmd = if (Test-Path $preferredClang) {
+        Get-Item $preferredClang
+    } else {
+        Get-ChildItem -Path $llvmBin -Filter "aarch64-linux-android*-clang.cmd" | Sort-Object Name -Descending | Select-Object -First 1
+    }
     $llvmAr = "$llvmBin\llvm-ar.exe"
 
     if ($clangCmd -and (Test-Path $llvmAr)) {
@@ -53,15 +62,15 @@ if ($ndkDir -and (Test-Path "$ndkDir\toolchains\llvm\prebuilt\windows-x86_64\bin
             $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clangCmd.FullName
 
             cargo build --release --target aarch64-linux-android
-            if ($LASTEXITCODE -eq 0) {
-                $builtSo = "$rustCoreDir\target\aarch64-linux-android\release\libpurelive_core_rs.so"
-                if (Test-Path $builtSo) {
-                    Copy-Item -Path $builtSo -Destination "$jniLibsArm64\libpurelive_core_rs.so" -Force
-                    Write-Host "      Installed libpurelive_core_rs.so to $jniLibsArm64" -ForegroundColor Gray
-                }
-            } else {
-                Write-Warning "Rust compilation exited with code $LASTEXITCODE; using existing so if available."
+            if ($LASTEXITCODE -ne 0) {
+                throw "Rust compilation failed with exit code $LASTEXITCODE"
             }
+            $builtSo = "$rustCoreDir\target\aarch64-linux-android\release\libpurelive_core_rs.so"
+            if (-not (Test-Path $builtSo)) {
+                throw "Expected Rust artifact not found: $builtSo"
+            }
+            Copy-Item -Path $builtSo -Destination "$jniLibsArm64\libpurelive_core_rs.so" -Force
+            Write-Host "      Installed libpurelive_core_rs.so to $jniLibsArm64" -ForegroundColor Gray
         } finally {
             $env:PATH = $prevPath
             $env:CC_aarch64_linux_android = $prevCC
