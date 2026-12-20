@@ -35,7 +35,10 @@ abstract final class HttpHeaderPolicy {
     name = switch (name) {
       'http-user-agent' => 'user-agent',
       'http-referrer' || 'http-referer' || 'referrer' => 'referer',
-      'cookies' => 'cookie',
+      'http-origin' => 'origin',
+      'http-cookie' || 'http-cookies' || 'cookies' => 'cookie',
+      'http-authorization' => 'authorization',
+      'http-accept-language' => 'accept-language',
       _ => name,
     };
     return name.isNotEmpty && _validName.hasMatch(name) ? name : null;

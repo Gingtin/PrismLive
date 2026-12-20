@@ -4,7 +4,7 @@ import 'package:live_core/live_core.dart';
 import 'package:live_media/live_media.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// Room reservations shared by the cells of one multi-view.
 final class AutoRoomSwitchGroup {

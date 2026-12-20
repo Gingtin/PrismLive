@@ -101,8 +101,13 @@ final Map<String, PlatformWebLogin> platformWebLogins = {
     signals: const {'auth-token'},
   ),
   SiteIds.soop: PlatformWebLogin(
-    page: Uri.https('login.sooplive.co.kr', '/afreeca/login.php'),
-    domains: [Uri.https('login.sooplive.co.kr'), Uri.https('www.sooplive.co.kr')],
+    page: Uri.https('login.sooplive.com', '/afreeca/login.php'),
+    domains: [
+      Uri.https('login.sooplive.com'),
+      Uri.https('www.sooplive.com'),
+      Uri.https('login.sooplive.co.kr'),
+      Uri.https('www.sooplive.co.kr'),
+    ],
     signals: const {'AuthTicket'},
   ),
 };

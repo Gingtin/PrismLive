@@ -20,11 +20,11 @@ import 'package:pure_live/app/desktop/tray.dart';
 import 'package:pure_live/app/desktop/uninstall_shutdown.dart';
 import 'package:pure_live/app/launch_args.dart';
 import 'package:pure_live/app/recording.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_observer.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 import 'package:window_manager/window_manager.dart';
 
 export 'package:pure_live/app/desktop/mini_window.dart' show MiniWindowHost;

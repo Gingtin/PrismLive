@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Modal bottom sheet or side panel for selecting among 55+ platforms and IPTV
 /// sources with multi-dimensional filtering, proxy badges, and instant search.

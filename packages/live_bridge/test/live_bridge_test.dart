@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:live_bridge/live_bridge.dart';
 import 'package:live_core/live_core.dart';
@@ -96,5 +97,57 @@ void main() {
       expect(custom.isDuplicate('唯一弹幕alpha'), isTrue);
       custom.dispose();
     });
+
+    test('native Argon2id derivation produces deterministic 32-byte keys', () {
+      final bridge = PureLiveCoreBridge.instance!;
+      final salt = Uint8List.fromList('0123456789abcdef'.codeUnits);
+      final k1 = bridge.deriveArgon2id(
+        passphrase: 'correct-horse-battery',
+        salt: salt,
+        memoryKiB: 8192,
+        iterations: 2,
+      );
+      final k2 = bridge.deriveArgon2id(
+        passphrase: 'correct-horse-battery',
+        salt: salt,
+        memoryKiB: 8192,
+        iterations: 2,
+      );
+      expect(k1, isNotNull);
+      expect(k1!.length, 32);
+      expect(k1, equals(k2));
+    });
+
+    test(
+      'native HLS container detection and zero-copy TS slicer work via FFI',
+      () {
+        final bridge = PureLiveCoreBridge.instance!;
+        final tsPkt = Uint8List(188);
+        tsPkt[0] = 0x47;
+        tsPkt[1] = 0x40;
+        tsPkt[3] = 0x10;
+        expect(bridge.detectHlsContainer(tsPkt), NativeHlsContainer.mpegTs);
+
+        final dir = Directory.systemTemp.createTempSync('live_bridge_hls_');
+        try {
+          final recorder = bridge.createHlsRecorder(
+            outputDir: dir.path,
+            filePrefix: 'demo',
+            maxSliceDurationMs: 60000,
+          );
+          expect(recorder, isNotNull);
+          expect(recorder!.pushSegment(tsPkt, durationMs: 2000), isTrue);
+          expect(recorder.finish(), isTrue);
+          recorder.dispose();
+          expect(
+            File('${dir.path}${Platform.pathSeparator}demo_part001.ts')
+                .existsSync(),
+            isTrue,
+          );
+        } finally {
+          dir.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }

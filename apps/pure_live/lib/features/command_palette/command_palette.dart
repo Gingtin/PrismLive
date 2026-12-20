@@ -7,10 +7,10 @@ import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/features/home/home_menu.dart';
 import 'package:pure_live/features/popular/popular_catalog.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Item in the command palette.
 class CommandItem {
@@ -67,11 +67,7 @@ class CommandPalette extends ConsumerStatefulWidget {
 
   /// Shows the command palette in a dialog.
   static Future<void> show(BuildContext context) {
-    return showDialog<void>(
-      context: context,
-      barrierColor: Colors.black54,
-      builder: (ctx) => const CommandPalette(),
-    );
+    return showDialog<void>(context: context, barrierColor: Colors.black54, builder: (ctx) => const CommandPalette());
   }
 
   @override
@@ -340,12 +336,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                   decoration: BoxDecoration(
-                    border: Border(
-                      bottom: BorderSide(
-                        color: scheme.outlineVariant.withValues(alpha: 0.4),
-                        width: 0.8,
-                      ),
-                    ),
+                    border: Border(bottom: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.4), width: 0.8)),
                   ),
                   child: Row(
                     children: [
@@ -357,19 +348,12 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                           autofocus: true,
                           decoration: InputDecoration(
                             hintText: '搜索直播源、频道号、链接或指令 (↑↓ 选择，Enter 执行)...',
-                            hintStyle: TextStyle(
-                              fontSize: 14,
-                              color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
-                            ),
+                            hintStyle: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant.withValues(alpha: 0.6)),
                             border: InputBorder.none,
                             isDense: true,
                             contentPadding: EdgeInsets.zero,
                           ),
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w500,
-                            color: scheme.onSurface,
-                          ),
+                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: scheme.onSurface),
                         ),
                       ),
                       if (_query.isNotEmpty)
@@ -385,17 +369,11 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                         decoration: BoxDecoration(
                           color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
                           borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: scheme.outlineVariant.withValues(alpha: 0.3),
-                          ),
+                          border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.3)),
                         ),
                         child: Text(
                           'ESC',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            color: scheme.onSurfaceVariant,
-                          ),
+                          style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: scheme.onSurfaceVariant),
                         ),
                       ),
                     ],
@@ -409,19 +387,9 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
-                                Icons.search_off_rounded,
-                                size: 40,
-                                color: scheme.outlineVariant,
-                              ),
+                              Icon(Icons.search_off_rounded, size: 40, color: scheme.outlineVariant),
                               const SizedBox(height: 12),
-                              Text(
-                                '未找到相关直播源或指令',
-                                style: TextStyle(
-                                  color: scheme.onSurfaceVariant,
-                                  fontSize: 13,
-                                ),
-                              ),
+                              Text('未找到相关直播源或指令', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13)),
                             ],
                           ),
                         )
@@ -438,9 +406,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                               child: Container(
                                 height: 56,
                                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                                color: isSelected
-                                    ? scheme.primary.withValues(alpha: 0.12)
-                                    : Colors.transparent,
+                                color: isSelected ? scheme.primary.withValues(alpha: 0.12) : Colors.transparent,
                                 child: Row(
                                   children: [
                                     if (item.platformId != null)
@@ -517,13 +483,7 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                                         ),
                                       )
                                     else
-                                      Text(
-                                        item.category,
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: scheme.outline,
-                                        ),
-                                      ),
+                                      Text(item.category, style: TextStyle(fontSize: 11, color: scheme.outline)),
                                   ],
                                 ),
                               ),
@@ -537,21 +497,13 @@ class _CommandPaletteState extends ConsumerState<CommandPalette> {
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                   decoration: BoxDecoration(
                     color: scheme.surfaceContainerHighest.withValues(alpha: 0.25),
-                    border: Border(
-                      top: BorderSide(
-                        color: scheme.outlineVariant.withValues(alpha: 0.3),
-                        width: 0.8,
-                      ),
-                    ),
+                    border: Border(top: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.3), width: 0.8)),
                   ),
                   child: Row(
                     children: [
                       Text(
                         '按 Enter 执行 · ↑↓ 移动 · Esc 退出 · 快速搜索 55+ 平台与频道',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
-                        ),
+                        style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant.withValues(alpha: 0.7)),
                       ),
                       const Spacer(),
                       Text(

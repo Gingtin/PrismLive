@@ -6,8 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/features/iptv/iptv_data.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// What is imported.
 enum IptvImportKind {

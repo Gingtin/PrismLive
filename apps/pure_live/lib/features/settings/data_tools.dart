@@ -11,8 +11,6 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pure_live/app/downloads.dart';
 import 'package:pure_live/app/image_cache.dart';
 import 'package:pure_live/app/services.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/settings/settings_dialogs.dart';
 import 'package:pure_live/features/settings/settings_model.dart';
 import 'package:pure_live/features/settings/settings_tiles.dart';
@@ -21,6 +19,8 @@ import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_path.dart';
 import 'package:pure_live/shared/backup/backup_data.dart';
 import 'package:pure_live/shared/images.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// The cover and avatar cache (3.x `CacheController`): its size on disk and
 /// clearing it.

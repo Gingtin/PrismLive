@@ -6,7 +6,7 @@
 
 路径规则按 OWNERS.toml 里的顺序第一条匹配的生效，所以一条目录规则只管前面的规则没拿走的文件。本页只随归属表、设置、来源和通道变化，加删代码文件不用重新生成。
 
-路径规则 254 条；设置 334 个（分节默认 24 条、单独指定 117 个）；来源 35 个；通道 24 个。
+路径规则 255 条；设置 334 个（分节默认 24 条、单独指定 117 个）；来源 35 个；通道 24 个。
 
 | 子分类 | 路径规则 | 设置 | 播放 | 弹幕 | 通道 |
 |---|---:|---:|---:|---:|---:|
@@ -61,7 +61,7 @@
 | I06 观看历史 | 2 | 1 |  |  |  |
 | I08 小页面 | 1 | 1 |  |  |  |
 | J01 设置 | 4 | 8 |  |  |  |
-| J02 存储和加密 | 3 |  |  |  | 1 |
+| J02 存储和加密 | 4 |  |  |  | 1 |
 | J03 备份恢复 | 2 | 1 |  |  |  |
 | J04 WebDAV | 5 | 6 |  |  |  |
 | J05 设备同步 | 5 | 1 |  |  |  |
@@ -346,7 +346,7 @@
 
 ## J02 存储和加密
 
-- 代码：`apps/pure_live/lib/platform/secret_cipher.dart`、`apps/pure_live/lib/features/privacy/`、`packages/live_store/`
+- 代码：`apps/pure_live/lib/shared/privacy/`、`apps/pure_live/lib/platform/secret_cipher.dart`、`apps/pure_live/lib/features/privacy/`、`packages/live_store/`
 - 通道：`pure_live/secret_cipher`
 
 ## J03 备份恢复

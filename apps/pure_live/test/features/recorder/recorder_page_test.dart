@@ -12,12 +12,12 @@ import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/live_play/buttons/record_button.dart';
 import 'package:pure_live/features/live_play/player/recording_badge.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/recorder/logic/recorder_view.dart';
 import 'package:pure_live/features/recorder/recorder_page.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 import 'package:pure_live/shared/record/record_look.dart';
 import 'package:pure_live/shared/record/record_state.dart';
 

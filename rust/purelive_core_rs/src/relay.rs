@@ -185,13 +185,21 @@ impl LoopbackRelayEngine {
     }
 
     async fn handle_client(&self, mut stream: TcpStream, _peer: SocketAddr) -> Result<(), std::io::Error> {
-        let mut buf = [0u8; 2048];
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(());
+        let mut req_buf = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 2048];
+        const MAX_HEADER_BYTES: usize = 16 * 1024;
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            req_buf.extend_from_slice(&tmp[..n]);
+            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= MAX_HEADER_BYTES {
+                break;
+            }
         }
 
-        let request_str = String::from_utf8_lossy(&buf[..n]);
+        let request_str = String::from_utf8_lossy(&req_buf);
         let mut lines = request_str.lines();
         let request_line = match lines.next() {
             Some(l) => l,
@@ -199,9 +207,10 @@ impl LoopbackRelayEngine {
         };
 
         let mut parts = request_line.split_whitespace();
-        let _method = parts.next().unwrap_or("GET");
+        let method = parts.next().unwrap_or("GET");
         let raw_path = parts.next().unwrap_or("/");
         let path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+        let is_head = method.eq_ignore_ascii_case("HEAD");
 
         // Match /stream/<session_id>
         if let Some(session_id) = path.strip_prefix("/stream/") {
@@ -211,7 +220,7 @@ impl LoopbackRelayEngine {
             };
 
             if let Some((config, tee)) = session_info {
-                self.proxy_stream_response(&mut stream, &config, &tee).await?;
+                self.proxy_stream_response(&mut stream, &config, &tee, is_head).await?;
                 return Ok(());
             }
         }
@@ -227,6 +236,7 @@ impl LoopbackRelayEngine {
         stream: &mut TcpStream,
         config: &StreamSessionConfig,
         tee: &Arc<StreamTee>,
+        is_head: bool,
     ) -> Result<(), std::io::Error> {
         let log_url = config
             .upstream_url
@@ -269,11 +279,34 @@ impl LoopbackRelayEngine {
             return Ok(());
         }
 
-        let content_type = if config.is_flv {
+        let fallback_content_type = if config.is_flv {
             "video/x-flv"
         } else {
             "application/vnd.apple.mpegurl"
         };
+        let content_type = upstream_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+            .filter(|ct| {
+                let lower = ct.to_ascii_lowercase();
+                lower.starts_with("video/")
+                    || lower.starts_with("audio/")
+                    || lower == "application/vnd.apple.mpegurl"
+                    || lower == "application/x-mpegurl"
+                    || lower == "application/octet-stream"
+            })
+            .unwrap_or_else(|| fallback_content_type.to_string());
+
+        if is_head {
+            let head_headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nConnection: close\r\n\r\n",
+                content_type
+            );
+            stream.write_all(head_headers.as_bytes()).await?;
+            return Ok(());
+        }
 
         // Send HTTP 200 OK chunked response headers to the local player (no wildcard CORS,
         // since this relay may attach site-specific cookies/headers).

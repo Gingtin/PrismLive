@@ -34,6 +34,7 @@ path = [
   { glob = "tools/i18n/", sub = "Z05" },
   { glob = "apps/pure_live/lib/tv/", sub = "A17" },
   { glob = "apps/pure_live/lib/shared/phone_bridge.dart", sub = "A17" },
+  { glob = "apps/pure_live/lib/shared/privacy/", sub = "J02" },
   { glob = "apps/pure_live/lib/shared/net/lan_address.dart", sub = "J05" },
   { glob = "apps/pure_live/lib/shared/net/mdns_peers.dart", sub = "J05" },
   { glob = "apps/pure_live/lib/shared/remote/screen_*.dart", sub = "N02" },

@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:live_store/live_store.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// One recent search and whether it was made with private mode unlocked.
 @immutable

@@ -10,13 +10,13 @@ import 'package:pure_live/app/desktop/desktop_window.dart';
 import 'package:pure_live/features/live_play/logic/background_playback.dart';
 import 'package:pure_live/features/live_play/logic/mini_window.dart';
 import 'package:pure_live/features/live_play/logic/room_controller.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/overlay_window.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_observer.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// The room page's mini window (U.2j): what the picture's mini window button
 /// does on this platform and the state the page lays itself out by.

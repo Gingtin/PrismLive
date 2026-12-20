@@ -11,8 +11,8 @@ import 'package:live_core/src/site_error.dart';
 import 'package:meta/meta.dart';
 
 const _site = 'soop';
-const _www = 'https://www.sooplive.co.kr';
-const _play = 'https://play.sooplive.co.kr';
+const _www = 'https://www.sooplive.com';
+const _play = 'https://play.sooplive.com';
 const _appScheme = 'sooplive';
 
 /// Korea Standard Time, the zone of every `broad_start` (no daylight saving).
@@ -41,7 +41,7 @@ final class SoopDanmakuArgs {
   final String chatNo;
 
   /// Handshake headers: 3.x's API headers ([SoopApi.apiHeaders]) with
-  /// `Origin: https://play.sooplive.co.kr`, the user's cookie included.
+  /// `Origin: https://play.sooplive.com`, the user's cookie included.
   final Map<String, String> headers;
 
   @override
@@ -98,7 +98,7 @@ final class SoopRoomData {
   String? codecOf(String name) => presets.where((preset) => preset.name == name).firstOrNull?.codec;
 }
 
-/// A streamer's station (`chapi.sooplive.co.kr/api/<id>/station`), read at
+/// A streamer's station (`chapi.sooplive.com/api/<id>/station`), read at
 /// room entry (7-5): the profile the player API lacks and, while one is on,
 /// the broadcast.
 @immutable
@@ -446,7 +446,7 @@ abstract final class SoopApi {
     );
   }
 
-  /// `chapi.sooplive.co.kr/api/<id>/station` (7-5). An unknown streamer
+  /// `chapi.sooplive.com/api/<id>/station` (7-5). An unknown streamer
   /// is `NotFound` (HTTP 515, `code` 9000, S05-station-missing); other
   /// failures as every answer's.
   static SoopStation station(String body, {int status = 200}) {

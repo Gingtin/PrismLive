@@ -29,6 +29,25 @@ ReplaySample _synthetic(String url, Object body, {int status = 200, String metho
   bytes: utf8.encode(body is String ? body : jsonEncode(body)),
 );
 
+/// Maps legacy `.sooplive.co.kr` host names on frozen fixtures to `.sooplive.com`
+/// so fixture payloads remain untouched while testing the migrated hosts.
+Uri _migratedUri(Uri uri) => uri.host.endsWith('.sooplive.co.kr')
+    ? uri.replace(host: uri.host.replaceFirst('.sooplive.co.kr', '.sooplive.com'))
+    : uri;
+
+ReplaySample _loadSample(String name) {
+  final sample = ReplaySample.load('$_root/$name');
+  return ReplaySample(
+    method: sample.method,
+    url: _migratedUri(sample.url),
+    status: sample.status,
+    headers: sample.headers,
+    bytes: sample.bytes,
+    form: sample.form,
+    json: sample.json,
+  );
+}
+
 Map<String, dynamic> _legacy(String name) => Fixture.load('soop', name).legacy as Map<String, dynamic>;
 
 /// 3.x's request of a sample (expected.json → `request`).
@@ -68,7 +87,7 @@ _Setup _setup(
   CookieVault? cookies,
   Map<String, List<Object>> script = const {},
 }) {
-  final http = ReplayHttp([...extra, for (final name in samples) ReplaySample.load('$_root/$name')]);
+  final http = ReplayHttp([...extra, for (final name in samples) _loadSample(name)]);
   final site = SoopSite(
     script.isEmpty
         ? http
@@ -91,10 +110,10 @@ List<String> _trace(ReplayHttp http) => [
 Map<String, String> _form(LiveRequest request) => Uri.splitQueryString(utf8.decode(request.body!));
 
 /// 3.x's headers of a sample's request, names in lower case, its empty
-/// cookie left out.
+/// cookie left out, legacy `.sooplive.co.kr` origins mapped to `.sooplive.com`.
 Map<String, String> _legacyHeaders(String name) => {
   for (final MapEntry(:key, :value) in (_legacyRequest(name)['headers'] as Map<String, dynamic>).entries)
-    if (key != 'Cookie') key.toLowerCase(): '$value',
+    if (key != 'Cookie') key.toLowerCase(): '$value'.replaceAll('.sooplive.co.kr', '.sooplive.com'),
 };
 
 void main() {
@@ -111,7 +130,7 @@ void main() {
       ]);
       expect(setup.http.requests, hasLength(5));
       for (final (index, request) in setup.http.requests.indexed) {
-        expect(request.url, Uri.parse(_legacyRequest(_catalog[index])['url'] as String));
+        expect(request.url, _migratedUri(Uri.parse(_legacyRequest(_catalog[index])['url'] as String)));
         expect(request.headers, _legacyHeaders(_catalog[index]));
         expect(request.site, 'soop');
       }
@@ -193,7 +212,7 @@ void main() {
         [],
         extra: [
           _synthetic(
-            'https://sch.sooplive.co.kr/api.php?l=DF&m=liveSearch&c=UTF-8&w=webk&isMobile=0&onlyParent=1&szType=json'
+            'https://sch.sooplive.com/api.php?l=DF&m=liveSearch&c=UTF-8&w=webk&isMobile=0&onlyParent=1&szType=json'
             '&szOrder=score&szKeyword=x&nPageNo=2&nListCnt=50&tab=live&location=total_search&isHashSearch=0&v=2.0',
             {'RESULT': '1', 'REAL_BROAD': <Object>[]},
           ),
@@ -227,7 +246,7 @@ void main() {
       final room = await setup.site.getRoomDetail(roomId: 'khm11903');
       final station = setup.http.requests.last;
       expect(station.method, 'GET');
-      expect(station.url, Uri.parse('https://chapi.sooplive.co.kr/api/khm11903/station'));
+      expect(station.url, Uri.parse('https://chapi.sooplive.com/api/khm11903/station'));
       expect(station.headers, SoopApi.apiHeaders());
       expect(station.site, 'soop');
       expect(room.avatar, 'https://profile.img.sooplive.co.kr/LOGO/kh/khm11903/khm11903.jpg');
@@ -239,8 +258,8 @@ void main() {
       for (final failure in <Object>[
         TransportReason.timeout,
         TransportReason.cancelled,
-        _synthetic('https://chapi.sooplive.co.kr/api/nsh100427/station', 'bad gateway', status: 502),
-        _synthetic('https://chapi.sooplive.co.kr/api/nsh100427/station', '<html></html>'),
+        _synthetic('https://chapi.sooplive.com/api/nsh100427/station', 'bad gateway', status: 502),
+        _synthetic('https://chapi.sooplive.com/api/nsh100427/station', '<html></html>'),
       ]) {
         final setup = _setup(
           ['S05-live-password'],
@@ -307,7 +326,7 @@ void main() {
       final setup = _setup(
         ['S05-station-offline'],
         extra: [
-          _synthetic('https://live.sooplive.co.kr$_player?bjid=phonics1', {
+          _synthetic('https://live.sooplive.com$_player?bjid=phonics1', {
             'CHANNEL': {'RESULT': -2},
           }, method: 'POST'),
         ],
@@ -400,7 +419,7 @@ void main() {
         expect(_trace(setup.http).sublist(before), ['GET $_assign', 'POST $_player aid']);
         expect(requests.first.url, Uri.parse(_legacyRequest('S06-assign-$name')['url'] as String));
         expect(_form(requests.last), _legacyRequest('S06-aid-$name')['form']);
-        expect(resolution.lines.single.headers['referer'], 'https://play.sooplive.co.kr/khm11903');
+        expect(resolution.lines.single.headers['referer'], 'https://play.sooplive.com/khm11903');
         expect(resolution.appliedQualityData, name);
       }
       expect(await setup.site.getPlayUrls(detail: room, quality: qualities.first), hasLength(1));
@@ -524,7 +543,7 @@ void main() {
         quality: const LivePlayQuality(quality: '原画', id: 'original'),
       );
       expect(setup.http.requests.map((request) => request.headers['cookie']).toSet(), {cookie});
-      expect(setup.http.requests.where((request) => request.url.host == 'chapi.sooplive.co.kr'), hasLength(1));
+      expect(setup.http.requests.where((request) => request.url.host == 'chapi.sooplive.com'), hasLength(1));
       expect(resolution.lines.single.headers['cookie'], cookie);
       expect((room.danmakuData! as SoopDanmakuArgs).headers['cookie'], cookie);
     });
@@ -643,7 +662,7 @@ void main() {
     final server = _setup(
       ['S05-station-live'],
       script: {
-        _player: [_synthetic('https://live.sooplive.co.kr$_player', 'bad gateway', status: 502, method: 'POST')],
+        _player: [_synthetic('https://live.sooplive.com$_player', 'bad gateway', status: 502, method: 'POST')],
       },
     );
     await expectLater(server.site.getRoomDetail(roomId: 'khm11903'), throwsA(isA<NetworkFailure>()));

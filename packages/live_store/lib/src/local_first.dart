@@ -142,11 +142,18 @@ Set<String> _privateAreaKeysInDelta(Map<String, Object?> delta) {
   return keys;
 }
 
-///
 /// Generates a monotonically non-decreasing timestamp in UTC.
 int hybridLogicalClock([int lastHlc = 0]) {
   final nowUs = DateTime.now().toUtc().microsecondsSinceEpoch;
   return nowUs > lastHlc ? nowUs : lastHlc + 1;
+}
+
+/// Advances the local Hybrid Logical Clock past a received [remoteHlc]
+/// so clock skew between devices cannot drop incoming updates.
+int receiveHybridLogicalClock(int remoteHlc, [int localHlc = 0]) {
+  final nowUs = DateTime.now().toUtc().microsecondsSinceEpoch;
+  final high = math.max(nowUs, math.max(remoteHlc, localHlc));
+  return high > math.max(remoteHlc, localHlc) ? high : high + 1;
 }
 
 /// Local-First incremental change-log synchronization manager for PureLive 4.x.
@@ -185,7 +192,12 @@ final class LocalFirstSyncManager {
     final follows = <Map<String, Object?>>[];
     for (final row in followRows) {
       final roomJsonStr = row.read<String>('room');
-      final roomMap = jsonDecode(roomJsonStr) as Map<String, Object?>;
+      final Map<String, Object?> roomMap;
+      try {
+        roomMap = jsonDecode(roomJsonStr) as Map<String, Object?>;
+      } on Object {
+        continue;
+      }
       final room = LiveRoom.fromJson(roomMap);
       final identity = row.read<String>('identity');
       if (isPrivateLiveRoom(room) ||
@@ -211,7 +223,12 @@ final class LocalFirstSyncManager {
     final history = <Map<String, Object?>>[];
     for (final row in historyRows) {
       final roomJsonStr = row.read<String>('room');
-      final roomMap = jsonDecode(roomJsonStr) as Map<String, Object?>;
+      final Map<String, Object?> roomMap;
+      try {
+        roomMap = jsonDecode(roomJsonStr) as Map<String, Object?>;
+      } on Object {
+        continue;
+      }
       final room = LiveRoom.fromJson(roomMap);
       final identity = row.read<String>('identity');
       if (isPrivateLiveRoom(room) ||

@@ -7,8 +7,8 @@ import 'package:live_iptv/live_iptv.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Import mode for batch extracted sources.
 enum IptvBatchMode {

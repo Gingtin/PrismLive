@@ -102,6 +102,17 @@ class DecoderBudgetManager {
     return (Platform.isAndroid || Platform.isIOS) ? 4 : 8;
   }
 
+  /// Computes a safer hardware decoder ceiling for low-RAM devices or TV boxes.
+  static int recommendedMaxDecoders({bool lowMemory = false, bool isTv = false}) {
+    if (kIsWeb) return lowMemory ? 2 : 4;
+    if (Platform.isAndroid || Platform.isIOS) {
+      if (lowMemory) return 2;
+      if (isTv) return 3;
+      return 4;
+    }
+    return lowMemory ? 4 : 8;
+  }
+
   final Set<int> _activeHardwareCells = {};
 
   /// Currently allocated hardware-decoded cell IDs (in LRU insertion order).
@@ -111,39 +122,61 @@ class DecoderBudgetManager {
   int? focusedCellId;
 
   /// Determines whether [cellId] should use hardware decoding under budget constraints.
-  DecoderMode allocateDecoderForCell(int cellId, {bool isAudible = false}) {
+  DecoderMode allocateDecoderForCell(int cellId, {bool isAudible = false}) =>
+      allocateDecoderForCellWithEviction(cellId, isAudible: isAudible).mode;
+
+  /// Allocates a decoder for [cellId] and reports any evicted `demoted` cell IDs
+  /// so callers can immediately downgrade those players to software decoding.
+  ({DecoderMode mode, List<int> demoted}) allocateDecoderForCellWithEviction(int cellId, {bool isAudible = false}) {
     if (maxHardwareDecoders <= 0) {
       onBudgetNotice?.call('硬件解码器达到上限，次要分屏已切换为软解');
-      return DecoderMode.software;
+      return (mode: DecoderMode.software, demoted: const []);
     }
 
     if (_activeHardwareCells.contains(cellId)) {
       _activeHardwareCells
         ..remove(cellId)
         ..add(cellId);
-      return DecoderMode.hardware;
+      final demoted = <int>[];
+      while (_activeHardwareCells.length > maxHardwareDecoders) {
+        final victim = _activeHardwareCells.firstWhere(
+          (id) => id != focusedCellId && id != cellId,
+          orElse: () => _activeHardwareCells.first,
+        );
+        _activeHardwareCells.remove(victim);
+        demoted.add(victim);
+      }
+      if (demoted.isNotEmpty) {
+        onBudgetNotice?.call('硬件解码器达到上限，次要分屏已切换为软解');
+      }
+      return (mode: DecoderMode.hardware, demoted: demoted);
     }
 
     if (isAudible || cellId == focusedCellId) {
+      final demoted = <int>[];
       while (_activeHardwareCells.length >= maxHardwareDecoders && _activeHardwareCells.isNotEmpty) {
         final victim = _activeHardwareCells.firstWhere(
           (id) => id != focusedCellId,
           orElse: () => _activeHardwareCells.first,
         );
         _activeHardwareCells.remove(victim);
+        demoted.add(victim);
       }
       _activeHardwareCells.add(cellId);
-      return DecoderMode.hardware;
+      if (demoted.isNotEmpty) {
+        onBudgetNotice?.call('硬件解码器达到上限，次要分屏已切换为软解');
+      }
+      return (mode: DecoderMode.hardware, demoted: demoted);
     }
 
     if (_activeHardwareCells.length < maxHardwareDecoders) {
       _activeHardwareCells.add(cellId);
-      return DecoderMode.hardware;
+      return (mode: DecoderMode.hardware, demoted: const []);
     }
 
     // Budget exceeded: fallback secondary screen to software decoding
     onBudgetNotice?.call('硬件解码器达到上限，次要分屏已切换为软解');
-    return DecoderMode.software;
+    return (mode: DecoderMode.software, demoted: const []);
   }
 
   /// Rebalances hardware decoder slots when [cellId] gains focus.

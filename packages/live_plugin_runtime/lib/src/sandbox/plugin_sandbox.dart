@@ -12,7 +12,17 @@ import 'package:live_plugin_runtime/src/sandbox/plugin_security.dart';
 /// Sandboxed execution environment for a signed live plugin.
 class PluginSandbox implements PluginContract {
   /// Creates a [PluginSandbox] and verifies its signature if enabled.
-  new({required this.manifest, required this.script, required this.hostApi, this.verifySignature = true}) {
+  new({
+    required this.manifest,
+    required this.script,
+    required this.hostApi,
+    this.verifySignature = true,
+    Set<String>? trustedPublicKeys,
+    this.allowMockReturns = false,
+  }) : _trustedPublicKeys = (trustedPublicKeys ?? const {Ed25519.officialPublicKeyHex})
+           .map((k) => k.trim().toLowerCase())
+           .where((k) => k.isNotEmpty)
+           .toSet() {
     _initAndVerify();
   }
 
@@ -27,6 +37,11 @@ class PluginSandbox implements PluginContract {
 
   /// Whether to enforce Ed25519 cryptographic signature verification.
   final bool verifySignature;
+
+  /// Whether `__mock_return__` directives are honored (tests only).
+  final bool allowMockReturns;
+
+  final Set<String> _trustedPublicKeys;
 
   bool _isVerified = false;
   DeclarativeRuleEngine? _declarativeRules;
@@ -43,8 +58,14 @@ class PluginSandbox implements PluginContract {
         throw const PluginSecurityException('Missing Ed25519 signature in plugin manifest');
       }
 
-      final pubKeyHex = manifest.publicKey ?? Ed25519.officialPublicKeyHex;
-      final pubKeyBytes = Ed25519.hexToBytes(pubKeyHex);
+      // Pin verification to caller-supplied trust anchors; never blindly trust
+      // an unverified manifest's self-declared publicKey.
+      final candidateKey = (manifest.publicKey ?? Ed25519.officialPublicKeyHex).trim().toLowerCase();
+      if (!_trustedPublicKeys.contains(candidateKey)) {
+        throw PluginSecurityException('Untrusted Ed25519 public key in plugin "${manifest.id}" (v${manifest.version})');
+      }
+
+      final pubKeyBytes = Ed25519.hexToBytes(candidateKey);
       final sigBytes = Ed25519.hexToBytes(manifest.signature);
       final scriptBytes = Uint8List.fromList(utf8.encode(script));
 
@@ -155,7 +176,7 @@ class PluginSandbox implements PluginContract {
   /// Internal dispatcher: dispatches to handler or interprets JS structure.
   Future<dynamic> _executeFunction(String funcName, List<dynamic> args) async {
     final cleanScript = script.trim();
-    if (cleanScript.contains('__mock_return__:$funcName')) {
+    if (allowMockReturns && cleanScript.contains('__mock_return__:$funcName')) {
       final match = RegExp('__mock_return__:$funcName\\((.*?)\\);', dotAll: true).firstMatch(cleanScript);
       if (match != null) {
         return jsonDecode(match.group(1)!);

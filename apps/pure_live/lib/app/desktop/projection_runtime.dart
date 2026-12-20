@@ -9,11 +9,11 @@ import 'package:pure_live/app/desktop/display_geometry.dart';
 import 'package:pure_live/app/desktop/projection_channel.dart';
 import 'package:pure_live/app/intake/system_intake.dart';
 import 'package:pure_live/app/services.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
 import 'package:pure_live/routes/route_path.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 import 'package:window_manager/window_manager.dart';
 
 /// Opens a wall selection in the receiver's existing window.

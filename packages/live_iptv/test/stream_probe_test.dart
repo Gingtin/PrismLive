@@ -310,5 +310,31 @@ void main() {
         expect(sorted, [line3, line4, line1, line2]);
       },
     );
+
+    test('retries without Range on HTTP 403/405 and rejects fake-200 HTML pages', () async {
+      StreamProbe.clearCache();
+      final httpRetry = _MockProbeHttp((req) async {
+        if (req.headers.containsKey('range')) {
+          return LiveResponse(status: 403, bytes: const [], url: req.url);
+        }
+        return LiveResponse(status: 200, bytes: utf8.encode('#EXTM3U\n#EXTINF:6,\nseg.ts\n'), url: req.url);
+      });
+      final retried = await StreamProbe.probe(httpRetry, Uri.parse('https://example.com/norange.m3u8'));
+      expect(retried.health, StreamHealth.live);
+      expect(httpRetry.requests, hasLength(2));
+
+      final httpHtml = _MockProbeHttp((req) async {
+        return LiveResponse(
+          status: 200,
+          headers: const {
+            'content-type': ['text/html; charset=utf-8'],
+          },
+          bytes: utf8.encode('<!DOCTYPE html><html><body>Access denied</body></html>'),
+          url: req.url,
+        );
+      });
+      final htmlResult = await StreamProbe.probe(httpHtml, Uri.parse('https://example.com/block.m3u8'));
+      expect(htmlResult.health, StreamHealth.offline);
+    });
   });
 }

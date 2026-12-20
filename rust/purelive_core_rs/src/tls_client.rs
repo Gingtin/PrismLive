@@ -89,25 +89,15 @@ impl StealthTlsClient {
             }
         }
 
-        // Modern Chrome/Windows JA3-aligned headers
+        // Default browser User-Agent/Accept-Language only; sec-ch-ua hints are
+        // attached per-request when the caller has not overridden User-Agent so
+        // IPTV players using okhttp/VLC UAs don't leak mismatched client hints.
         let mut default_headers = HeaderMap::new();
         default_headers.insert(
             USER_AGENT,
             HeaderValue::from_static(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             ),
-        );
-        default_headers.insert(
-            HeaderName::from_static("sec-ch-ua"),
-            HeaderValue::from_static("\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""),
-        );
-        default_headers.insert(
-            HeaderName::from_static("sec-ch-ua-mobile"),
-            HeaderValue::from_static("?0"),
-        );
-        default_headers.insert(
-            HeaderName::from_static("sec-ch-ua-platform"),
-            HeaderValue::from_static("\"Windows\""),
         );
         default_headers.insert(
             HeaderName::from_static("accept-language"),
@@ -118,6 +108,31 @@ impl StealthTlsClient {
 
         let client = builder.build()?;
         Ok(client)
+    }
+
+    fn apply_headers(mut req: reqwest::RequestBuilder, headers: &HashMap<String, String>) -> reqwest::RequestBuilder {
+        let mut has_custom_ua = false;
+        let mut has_sec_ch = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_custom_ua = true;
+            } else if k.to_ascii_lowercase().starts_with("sec-ch-ua") {
+                has_sec_ch = true;
+            }
+            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                req = req.header(name, val);
+            }
+        }
+        if !has_custom_ua && !has_sec_ch {
+            req = req
+                .header(
+                    HeaderName::from_static("sec-ch-ua"),
+                    HeaderValue::from_static("\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""),
+                )
+                .header(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"))
+                .header(HeaderName::from_static("sec-ch-ua-platform"), HeaderValue::from_static("\"Windows\""));
+        }
+        req
     }
 
     fn resolve_client(
@@ -185,13 +200,7 @@ impl StealthTlsClient {
         mode: NetworkMode,
     ) -> Result<Response, TlsClientError> {
         let client = self.get_stream_client_for_site(site, mode);
-        let mut req = client.get(url);
-
-        for (k, v) in headers {
-            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-                req = req.header(name, val);
-            }
-        }
+        let req = Self::apply_headers(client.get(url), headers);
 
         let resp = req.send().await?;
         Ok(resp)
@@ -207,13 +216,7 @@ impl StealthTlsClient {
         mode: NetworkMode,
     ) -> Result<(u16, HashMap<String, String>, Bytes), TlsClientError> {
         let client = self.get_client_for_site(site, mode);
-        let mut req = client.request(method, url);
-
-        for (k, v) in headers {
-            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-                req = req.header(name, val);
-            }
-        }
+        let mut req = Self::apply_headers(client.request(method, url), headers);
 
         if let Some(b) = body {
             req = req.body(b);

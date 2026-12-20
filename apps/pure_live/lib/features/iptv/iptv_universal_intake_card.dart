@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/features/iptv/iptv_import.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Callback triggered when the user confirms importing an analyzed [preview].
 typedef IptvUniversalIntakeSubmit = Future<void> Function(

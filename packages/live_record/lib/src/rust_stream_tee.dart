@@ -70,20 +70,37 @@ final class RustStreamTeeBackend implements StreamTeeBackend {
   new({this.defaultProxy, this.siteProxies});
 
   /// Optional default proxy URL (`http://...` or `socks5://...`).
-  final String? defaultProxy;
+  String? defaultProxy;
 
   /// Optional per-site proxy overrides.
-  final Map<String, String>? siteProxies;
+  Map<String, String>? siteProxies;
 
   RustRelayServer? _relay;
   bool _disposed = false;
-  bool _attemptedStart = false;
+
+  /// Applies updated proxy settings; restarts the relay lazily on next session registration.
+  void updateProxyConfig({String? defaultProxy, Map<String, String>? siteProxies}) {
+    if (this.defaultProxy == defaultProxy && _mapsEqual(this.siteProxies, siteProxies)) {
+      return;
+    }
+    this.defaultProxy = defaultProxy;
+    this.siteProxies = siteProxies == null ? null : Map<String, String>.from(siteProxies);
+    _relay?.dispose();
+    _relay = null;
+  }
+
+  static bool _mapsEqual(Map<String, String>? a, Map<String, String>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (b[entry.key] != entry.value) return false;
+    }
+    return true;
+  }
 
   RustRelayServer? _ensureRelay() {
     if (_disposed) return null;
     if (_relay != null && !_relay!.isClosed) return _relay;
-    if (_attemptedStart) return null;
-    _attemptedStart = true;
 
     final bridge = PureLiveCoreBridge.instance;
     if (bridge == null) return null;
@@ -181,6 +198,8 @@ final class StreamTeeCoordinator {
 
   /// Registers an upstream live stream on the Rust loopback relay.
   ///
+  /// Closes any pre-existing session with the same [sessionId] first to avoid
+  /// leaking recording workers or stale registrations.
   /// Returns a [StreamTeeSession] with the local loopback URL when available,
   /// or `null` when the native engine is absent or rejects registration so the
   /// caller can fall back transparently to Dart `LoopbackRelay` or direct playback.
@@ -193,6 +212,9 @@ final class StreamTeeCoordinator {
     bool isFlv = true,
   }) {
     if (_disposed || !_backend.isAvailable) return null;
+    if (_sessions.containsKey(sessionId)) {
+      closeSession(sessionId);
+    }
     final resolvedMode = networkMode ?? SiteIds.descriptorOf(site).networkMode;
     final loopbackUrl = _backend.registerSession(
       sessionId: sessionId,
@@ -253,6 +275,24 @@ final class StreamTeeCoordinator {
       }
       _backend.unregisterSession(sessionId);
     }
+  }
+
+  /// Creates a native zero-copy HLS (MPEG-TS / fMP4) slice recorder, or null if unavailable.
+  RustHlsRecorder? openHlsRecorder({
+    required String outputDir,
+    required String filePrefix,
+    int maxSliceDurationMs = 3600000,
+    int maxSliceBytes = 0,
+  }) {
+    if (_disposed) return null;
+    final bridge = PureLiveCoreBridge.instance;
+    if (bridge == null) return null;
+    return bridge.createHlsRecorder(
+      outputDir: outputDir,
+      filePrefix: filePrefix,
+      maxSliceDurationMs: maxSliceDurationMs,
+      maxSliceBytes: maxSliceBytes,
+    );
   }
 
   /// Releases all sessions and shuts down the native Rust relay server.

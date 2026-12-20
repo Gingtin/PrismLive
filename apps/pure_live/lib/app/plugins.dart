@@ -7,8 +7,8 @@ import 'package:live_net/live_net.dart';
 import 'package:live_plugin_runtime/live_plugin_runtime.dart';
 import 'package:live_store/live_store.dart';
 import 'package:pure_live/app/app_log.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// Coordinates external plugins across [LivePluginManager], [SiteRegistry],
 /// isolated cookies, and [PrivateModeManager].

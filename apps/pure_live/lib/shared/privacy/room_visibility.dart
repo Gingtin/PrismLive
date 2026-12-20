@@ -1,6 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:live_core/live_core.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// The app-wide private-mode state, shared by room lists and streams.
 final privateModeProvider = Provider<PrivateModeManager>((ref) => PrivateModeManager.instance);

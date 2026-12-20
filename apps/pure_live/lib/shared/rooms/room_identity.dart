@@ -1,8 +1,8 @@
 import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_store/live_store.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// Resolves an externally supplied room against local privacy metadata.
 typedef RoomPrivacyResolver = Future<LiveRoom?> Function(LiveRoom room);

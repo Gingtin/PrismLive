@@ -74,10 +74,12 @@ final class DeclarativeRuleEngine {
       for (var i = 0; i < args.length; i++) 'arg$i': args[i].toString(),
     };
 
+    const maxSteps = 8;
     final rawSteps = rule['steps'];
     Object? lastPayload;
     if (rawSteps is List) {
-      for (final step in rawSteps.whereType<Map<String, dynamic>>()) {
+      final steps = rawSteps.whereType<Map<String, dynamic>>().take(maxSteps);
+      for (final step in steps) {
         lastPayload = await _runRequestAndExtract(step, context, hostApi);
       }
     }
@@ -114,7 +116,7 @@ final class DeclarativeRuleEngine {
     if (req is! Map<String, dynamic>) return null;
 
     final method = (req['method']?.toString() ?? 'GET').toUpperCase();
-    final url = _interpolate(req['url']?.toString() ?? '', context, hostApi);
+    final url = _interpolate(req['url']?.toString() ?? '', context, hostApi, urlEncodeVars: true);
     final headers = <String, String>{
       ...defaultHeaders,
       for (final entry in _stringMap(req['headers']).entries) entry.key: _interpolate(entry.value, context, hostApi),
@@ -127,6 +129,16 @@ final class DeclarativeRuleEngine {
       response = await hostApi.httpPost(url, headers: headers, body: renderedBody);
     } else {
       response = await hostApi.httpGet(url, headers: headers);
+    }
+
+    final statusCode = (response['statusCode'] as num?)?.toInt() ?? 200;
+    if (statusCode >= 400) {
+      final category = switch (statusCode) {
+        401 || 403 => 'auth/anti-bot refused',
+        429 => 'rate limited',
+        _ => 'HTTP error',
+      };
+      throw FormatException('Declarative plugin request failed ($category, HTTP $statusCode): $url');
     }
 
     final bodyText = response['body']?.toString() ?? '';
@@ -143,6 +155,8 @@ final class DeclarativeRuleEngine {
     final extract = step['extract'];
     if (extract is Map<String, dynamic>) {
       for (final entry in extract.entries) {
+        // Prevent untrusted extracted payloads from clobbering `roomId` or static `vars`.
+        if (entry.key == 'roomId' || vars.containsKey(entry.key)) continue;
         final val = _evaluateExtractor(parsed, entry.value, context, hostApi);
         if (val != null) {
           context[entry.key] = val.toString();
@@ -214,6 +228,12 @@ final class DeclarativeRuleEngine {
   Object? _applyTransform(Object? value, String transform) {
     if (value == null) return null;
     if (transform == 'trim') return value.toString().trim();
+    if (transform == 'lowercase') return value.toString().toLowerCase();
+    if (transform == 'urlDecode') {
+      final raw = value.toString();
+      if (RegExp('%(?![0-9a-fA-F]{2})').hasMatch(raw)) return raw;
+      return Uri.decodeComponent(raw);
+    }
     if (transform == 'toInt') return int.tryParse(value.toString().trim());
     if (transform == 'toString') return value.toString();
     if (transform == 'toBool') {
@@ -301,7 +321,12 @@ final class DeclarativeRuleEngine {
     return segments;
   }
 
-  String _interpolate(String template, Map<String, String> context, PluginHostApi hostApi) {
+  String _interpolate(
+    String template,
+    Map<String, String> context,
+    PluginHostApi hostApi, {
+    bool urlEncodeVars = false,
+  }) {
     return template.replaceAllMapped(RegExp(r'\{\{([^}]+)\}\}'), (match) {
       final key = match.group(1)!.trim();
       if (key == 'host.timestamp') {
@@ -315,7 +340,13 @@ final class DeclarativeRuleEngine {
         final inner = _interpolateSimple(key.substring(12, key.length - 1), context);
         return hostApi.sha256(inner);
       }
-      return context[key] ?? '';
+      final raw = context[key] ?? '';
+      if (!urlEncodeVars || raw.isEmpty) return raw;
+      // Preserve full base URLs (e.g. `{{cdn}}/path`) while encoding query/path values.
+      if (match.start == 0 || raw.startsWith('http://') || raw.startsWith('https://')) {
+        return raw;
+      }
+      return Uri.encodeQueryComponent(raw);
     });
   }
 

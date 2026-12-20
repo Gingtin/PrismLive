@@ -7,7 +7,7 @@ import 'package:live_core/live_core.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/desktop/projection_channel.dart';
 import 'package:pure_live/app/launch_args.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 void main() {
   setUp(PrivateModeManager.instance.lock);

@@ -4,6 +4,7 @@ import 'dart:developer';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
+import 'package:live_bridge/live_bridge.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_media/live_media.dart';
@@ -20,7 +21,6 @@ import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/app/startup.dart';
 import 'package:pure_live/app/ui_mode.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/platform/native_http.dart';
 import 'package:pure_live/platform/overlay_window.dart';
@@ -31,6 +31,7 @@ import 'package:pure_live/platform/system_permissions.dart';
 import 'package:pure_live/platform/twitch_webview_http.dart';
 import 'package:pure_live/platform/xiaohongshu_guest.dart';
 import 'package:pure_live/shared/permission_prompts.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Keeps decoded covers and avatars bounded apart from the HTTP cache (3.x
 /// `configureDecodedImageCache`), sized by [decodedImageBudget] for a device
@@ -318,6 +319,33 @@ abstract final class AppBootstrap {
         http ?? LoggingHttp(IoLiveHttp(proxy: proxy), onFailure: (summary) => AppLog.instance.warning('http', summary));
     final cookies = StoreCookieVault(store.secrets);
     final settings = store.settings;
+    // Register native Rust Argon2id KDF when libpurelive_core_rs is available.
+    if (!SyncCipher.hasArgon2idDeriver) {
+      final nativeBridge = PureLiveCoreBridge.instance;
+      if (nativeBridge != null) {
+        SyncCipher.registerArgon2idDeriver(({
+          required passphrase,
+          required salt,
+          required memoryKiB,
+          required iterations,
+          required parallelism,
+          required keyLength,
+        }) {
+          final derived = nativeBridge.deriveArgon2id(
+            passphrase: passphrase,
+            salt: salt,
+            memoryKiB: memoryKiB,
+            iterations: iterations,
+            parallelism: parallelism,
+            keyLength: keyLength,
+          );
+          if (derived == null) {
+            throw StateError('Native Argon2id key derivation failed');
+          }
+          return derived;
+        });
+      }
+    }
     unawaited(
       PrivateModeManager.instance.attachVaultFile(File('${dataRoot.path}${Platform.pathSeparator}.private_vault.json')),
     );
@@ -343,10 +371,11 @@ abstract final class AppBootstrap {
         if (TwitchWebViewHttp.isAvailable) TwitchWebViewHttp(proxy: proxy),
       ],
       xiaohongshuGuest: WebViewXiaohongshuGuest.isAvailable ? WebViewXiaohongshuGuest(proxy: proxy) : null,
-      // Kick's API refuses HTTP/1.1 since 2026-10 (S02.4): HTTP/2 from Dart.
-      // Android and Windows share the same HTTP/2 implementation; it does
-      // not depend on Android's native HTTP channel.
-      kickApi: native != null || Platform.isWindows ? Http2LiveHttp(proxy: proxy) : null,
+      // Kick's API refuses HTTP/1.1 since 2026-10 (S02.4): HTTP/2 from Dart on
+      // all desktop platforms as well as Android.
+      kickApi: native != null || Platform.isWindows || Platform.isLinux || Platform.isMacOS
+          ? Http2LiveHttp(proxy: proxy)
+          : null,
       iptv: IptvSite(
         library: library,
         importer: importer,

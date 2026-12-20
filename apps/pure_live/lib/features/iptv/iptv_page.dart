@@ -16,10 +16,10 @@ import 'package:pure_live/features/iptv/iptv_import.dart';
 import 'package:pure_live/features/iptv/iptv_settings.dart';
 import 'package:pure_live/features/iptv/iptv_speed_test_dialog.dart';
 import 'package:pure_live/features/iptv/iptv_universal_intake_card.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// IPTV: playlists, programme guides and their syncs (3.x
 /// `lib/modules/iptv`: `IptvPage` "IPTV 设置" and `IptvManagePage`
@@ -369,8 +369,11 @@ class _IptvPageState extends ConsumerState<IptvPage> {
     final importer = _importer;
     if (importer == null) return;
     final result = await _guarded(
-      () =>
-          importer.importGuideFromUrl(chosen.url, name: chosen.name, confirmReplace: _confirmFor(IptvImportKind.guide)),
+      () => importer.importGuideWithFallback(
+        [chosen.url, ...?IptvImporter.curatedEpgMirrors[chosen.url]],
+        name: chosen.name,
+        confirmReplace: _confirmFor(IptvImportKind.guide),
+      ),
     );
     await _announce(IptvImportKind.guide, result);
   }

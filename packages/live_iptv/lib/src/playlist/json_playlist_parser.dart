@@ -20,16 +20,20 @@ final class JsonPlaylistParser {
 
   /// Default group for channels without a specified category.
   static const String defaultGroup = 'Uncategorized';
+  static final RegExp _noticeTag = RegExp(r'^\[[^\]]+\]$');
 
   /// URL schemes accepted in playlists.
   static const Set<String> schemes = {
     'http',
     'https',
     'rtmp',
+    'rtmps',
     'rtsp',
+    'rtsps',
     'rtp',
     'udp',
     'mms',
+    'srt',
     'p2p',
   };
 
@@ -40,52 +44,34 @@ final class JsonPlaylistParser {
       raw = raw.substring(1).trim();
     }
     if (raw.isEmpty) {
-      return PlaylistParseResult(
-        entries: const [],
-        issues: const [PlaylistIssue(0, 'Playlist content is empty')],
-      );
+      return PlaylistParseResult(entries: const [], issues: const [PlaylistIssue(0, 'Playlist content is empty')]);
     }
 
     final Object? decoded;
     try {
       decoded = jsonDecode(raw);
     } on FormatException catch (e) {
-      return PlaylistParseResult(
-        entries: const [],
-        issues: [PlaylistIssue(0, 'Malformed JSON: ${e.message}')],
-      );
+      return PlaylistParseResult(entries: const [], issues: [PlaylistIssue(0, 'Malformed JSON: ${e.message}')]);
     }
 
     final entries = <IptvEntry>[];
     final issues = <PlaylistIssue>[];
 
     void processChannel(Map<String, Object?> item, {String? group}) {
-      final name = _text(item, const [
-        'name',
-        'channel_name',
-        'channel',
-        'title',
-        'tvg-name',
-        'tvgName',
-        'tvg_name',
-      ]);
+      final name = _text(item, const ['name', 'channel_name', 'channel', 'title', 'tvg-name', 'tvgName', 'tvg_name']);
       if (name == null ||
           name.isEmpty ||
           name.startsWith('—') ||
-          name.startsWith('[') ||
+          _noticeTag.hasMatch(name) ||
           name.contains('更新时间') ||
           name.contains('提示')) {
         return;
       }
 
-      final channelGroup = _text(item, const [
-        'group',
-        'group_name',
-        'group_title',
-        'groupTitle',
-        'category',
-        'genre',
-      ]) ?? group ?? defaultGroup;
+      final channelGroup =
+          _text(item, const ['group', 'group_name', 'group_title', 'groupTitle', 'category', 'genre']) ??
+          group ??
+          defaultGroup;
 
       final logo = _text(item, const [
         'logo',
@@ -119,20 +105,32 @@ final class JsonPlaylistParser {
         }
       }
 
-      // Collect raw url candidates
-      final rawUrls = <String>[];
+      // Collect raw url candidates along with optional per-line headers/labels.
+      final rawUrls = <({String raw, Map<String, String> headers})>[];
       final urlsField = item['urls'];
       if (urlsField is List) {
         for (final u in urlsField) {
           if (u is String) {
-            rawUrls.add(u);
+            rawUrls.add((raw: u, headers: const {}));
           } else if (u is Map<String, Object?>) {
             final subUrl = _text(u, const ['url', 'link', 'source', 'playUrl', 'streamUrl', 'address', 'play_url']);
-            if (subUrl != null) rawUrls.add(subUrl);
+            if (subUrl != null) {
+              final lineHeaders = <String, String>{};
+              final subHdrs = u['headers'] ?? u['httpHeaders'] ?? u['header'];
+              if (subHdrs is Map) {
+                for (final entry in subHdrs.entries) {
+                  if (entry.key != null && entry.value != null) {
+                    lineHeaders[entry.key.toString()] = entry.value.toString();
+                  }
+                }
+              }
+              rawUrls.add((raw: subUrl, headers: lineHeaders));
+            }
           }
         }
       }
-      final singleUrl = item['url'] ??
+      final singleUrl =
+          item['url'] ??
           item['link'] ??
           item['source'] ??
           item['playUrl'] ??
@@ -141,32 +139,36 @@ final class JsonPlaylistParser {
           item['play_url'] ??
           item['live_url'];
       if (singleUrl is String) {
-        rawUrls.add(singleUrl);
+        rawUrls.add((raw: singleUrl, headers: const {}));
       } else if (singleUrl is List) {
         for (final u in singleUrl) {
-          if (u is String) rawUrls.add(u);
+          if (u is String) rawUrls.add((raw: u, headers: const {}));
         }
       }
 
-      // Split '#' and validate schemes
-      final validStreams = <({String url, Map<String, String> headers})>[];
-      for (final rawUrl in rawUrls) {
-        for (final part in rawUrl.split('#')) {
+      // Split '#' and validate schemes, preserving optional TVBox `$label` suffixes.
+      final validStreams = <({String url, String? label, Map<String, String> headers})>[];
+      for (final candidate in rawUrls) {
+        for (final part in candidate.raw.split('#')) {
           final trimmed = part.trim();
           if (trimmed.isEmpty) continue;
           final parsedStream = _parseStreamUrl(trimmed);
-          if (!isSupportedStreamUrl(parsedStream.url, schemes)) continue;
+          final stripped = stripTvboxLineLabel(parsedStream.url);
+          if (!isSupportedStreamUrl(stripped.url, schemes)) continue;
           final mergedHeaders = HttpHeaderPolicy.normalize({
             ...channelHeaders,
+            ...candidate.headers,
             ...parsedStream.headers,
           });
-          validStreams.add((url: parsedStream.url, headers: mergedHeaders));
+          validStreams.add((url: stripped.url, label: stripped.label, headers: mergedHeaders));
         }
       }
 
       var index = 1;
       for (final stream in validStreams) {
-        final entryName = validStreams.length > 1 ? '$name (线路$index)' : name;
+        final entryName = validStreams.length > 1
+            ? (stream.label != null ? '$name (${stream.label})' : '$name (线路$index)')
+            : name;
         entries.add(
           IptvEntry(
             name: entryName,
@@ -205,14 +207,14 @@ final class JsonPlaylistParser {
     if (decoded is Map<String, Object?>) {
       // Check for embedded text playlists
       final embeddedText = _text(decoded, const ['data', 'content', 'urls', 'channels_text']);
-      if (embeddedText != null &&
-          (embeddedText.startsWith('#EXTM3U') || embeddedText.contains(',#genre#'))) {
+      if (embeddedText != null && (embeddedText.startsWith('#EXTM3U') || embeddedText.contains(',#genre#'))) {
         return embeddedText.startsWith('#EXTM3U')
             ? const M3uParser().parse(embeddedText)
             : const TxtParser().parse(embeddedText);
       }
 
-      final rootList = decoded['lives'] ??
+      final rootList =
+          decoded['lives'] ??
           decoded['channels'] ??
           decoded['channel'] ??
           decoded['list'] ??
@@ -225,7 +227,8 @@ final class JsonPlaylistParser {
       if (rootList is List) {
         for (final item in rootList) {
           if (item is Map<String, Object?>) {
-            final hasSubList = item.containsKey('channels') ||
+            final hasSubList =
+                item.containsKey('channels') ||
                 item.containsKey('channel') ||
                 item.containsKey('list') ||
                 item.containsKey('items');
@@ -263,7 +266,8 @@ final class JsonPlaylistParser {
     } else if (decoded is List) {
       for (final item in decoded) {
         if (item is Map<String, Object?>) {
-          final hasSubList = item.containsKey('channels') ||
+          final hasSubList =
+              item.containsKey('channels') ||
               item.containsKey('channel') ||
               item.containsKey('list') ||
               item.containsKey('items');

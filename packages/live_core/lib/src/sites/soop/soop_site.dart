@@ -13,13 +13,13 @@ import 'package:live_net/live_net.dart';
 const _site = 'soop';
 
 /// Where the catalog, area lists and search are answered.
-const _search = 'sch.sooplive.co.kr';
+const _search = 'sch.sooplive.com';
 
 /// Where the player API and the recommendations are answered.
-const _live = 'live.sooplive.co.kr';
+const _live = 'live.sooplive.com';
 
 /// Where streamers' stations are answered (7-5).
-const _station = 'chapi.sooplive.co.kr';
+const _station = 'chapi.sooplive.com';
 
 /// More catalog pages than the platform has ever had (5 of 120 in 2026-09),
 /// so a server that never says "no more" cannot loop the catalog.
@@ -33,7 +33,7 @@ final RegExp _roomIdPattern = RegExp(r'^[a-zA-Z0-9_-]+$');
 /// Hosts of SOOP pages: 3.x's two and the former `afreecatv.com`, which
 /// SOOP's own search answers still link to (`url`: `http://afreecatv.com/<id>`,
 /// S04; 7-7).
-const _hosts = ['sooplive.co.kr', 'sooplive.com', 'afreecatv.com'];
+const _hosts = ['sooplive.com', 'sooplive.co.kr', 'afreecatv.com'];
 
 /// SOOP app links in a share text (7-9): `sooplive://…` up to the first
 /// space, quote or bracket.

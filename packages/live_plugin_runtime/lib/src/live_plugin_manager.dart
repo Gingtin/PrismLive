@@ -17,19 +17,28 @@ typedef PluginCookieProvider = String? Function(String pluginId);
 /// Central manager for loading, verifying, installing, and maintaining live plugins.
 class LivePluginManager {
   /// Creates a [LivePluginManager].
-  new({LiveHttp? http, PluginStore? store, PluginCookieProvider? cookieProvider, void Function(String message)? onLog})
-    : _http = http ?? IoLiveHttp(),
-      // Public named parameter binds private field.
-      // ignore: prefer_initializing_formals
-      _store = store,
-      // Public named parameter binds private field.
-      // ignore: prefer_initializing_formals
-      _cookieProvider = cookieProvider,
-      _onLog = onLog ?? ((_) {});
+  new({
+    LiveHttp? http,
+    PluginStore? store,
+    PluginCookieProvider? cookieProvider,
+    Set<String>? trustedPublicKeys,
+    void Function(String message)? onLog,
+  }) : _http = http ?? IoLiveHttp(),
+       // Public named parameter binds private field.
+       // ignore: prefer_initializing_formals
+       _store = store,
+       // Public named parameter binds private field.
+       // ignore: prefer_initializing_formals
+       _cookieProvider = cookieProvider,
+       // Public named parameter binds private field.
+       // ignore: prefer_initializing_formals
+       _trustedPublicKeys = trustedPublicKeys,
+       _onLog = onLog ?? ((_) {});
 
   final LiveHttp _http;
   final PluginStore? _store;
   final PluginCookieProvider? _cookieProvider;
+  final Set<String>? _trustedPublicKeys;
   final void Function(String message) _onLog;
 
   final Map<String, LivePluginSite> _installedPlugins = {};
@@ -66,6 +75,7 @@ class LivePluginManager {
         script: script,
         hostApi: hostApi,
         verifySignature: verifySignature,
+        trustedPublicKeys: _trustedPublicKeys,
       );
 
       final site = LivePluginSite(sandbox);

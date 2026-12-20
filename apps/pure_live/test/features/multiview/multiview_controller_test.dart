@@ -8,7 +8,7 @@ import 'package:live_media/live_media.dart';
 import 'package:live_player/live_player.dart';
 import 'package:live_store/live_store.dart';
 import 'package:pure_live/features/multiview/logic/multiview_controller.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 import '../../support.dart';
 import '../live_play/live_play_support.dart';

@@ -6,7 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_store/live_store.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 import 'package:pure_live/shared/rooms/room_identity.dart';
 import 'package:pure_live/shared/rooms/room_prompt.dart';
 import 'package:pure_live/shared/rooms/share_code.dart';

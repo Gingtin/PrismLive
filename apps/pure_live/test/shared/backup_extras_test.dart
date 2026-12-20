@@ -9,10 +9,10 @@ import 'package:live_store/live_store.dart';
 import 'package:pure_live/app/iptv_library.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/multiview/logic/multiview_session.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/search/search_history.dart';
 import 'package:pure_live/shared/backup/backup_data.dart';
 import 'package:pure_live/shared/backup/backup_iptv.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 import '../support.dart';
 

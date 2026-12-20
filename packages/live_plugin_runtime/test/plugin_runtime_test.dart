@@ -105,7 +105,7 @@ export default {
         publicKey: pubKeyHex,
       );
 
-      final manager = LivePluginManager();
+      final manager = LivePluginManager(trustedPublicKeys: {pubKeyHex});
       final site = manager.loadPlugin(manifest: manifest, script: scriptCode);
 
       expect(site.id, equals('huajiao'));
@@ -150,11 +150,27 @@ function hack() {
         publicKey: Ed25519.bytesToHex(testKeys.publicKey),
       );
 
-      final manager = LivePluginManager();
+      final manager = LivePluginManager(trustedPublicKeys: {Ed25519.bytesToHex(testKeys.publicKey)});
       expect(
         () => manager.loadPlugin(manifest: manifest, script: maliciousScript),
         throwsA(isA<PluginSecurityException>()),
       );
+    });
+
+    test('PluginSandbox rejects self-signed manifest using an untrusted publicKey', () {
+      const script = 'const safe = 1;';
+      final signature = LivePluginManager.signScript(script, testKeys.secretKey);
+      final manifest = PluginManifest(
+        id: 'forged',
+        name: 'Forged Plugin',
+        version: '1.0.0',
+        author: 'Attacker',
+        signature: signature,
+        publicKey: Ed25519.bytesToHex(testKeys.publicKey),
+      );
+
+      final manager = LivePluginManager(); // Default trust anchor = officialPublicKeyHex only
+      expect(() => manager.loadPlugin(manifest: manifest, script: script), throwsA(isA<PluginSecurityException>()));
     });
 
     test('PluginSandbox rejects tampered script or invalid signature', () {
@@ -171,7 +187,7 @@ function hack() {
         publicKey: Ed25519.bytesToHex(testKeys.publicKey),
       );
 
-      final manager = LivePluginManager();
+      final manager = LivePluginManager(trustedPublicKeys: {Ed25519.bytesToHex(testKeys.publicKey)});
       expect(
         () => manager.loadPlugin(manifest: manifest, script: tamperedScript),
         throwsA(isA<PluginSecurityException>()),
@@ -190,7 +206,7 @@ function hack() {
         publicKey: Ed25519.bytesToHex(testKeys.publicKey),
       );
 
-      final manager = LivePluginManager();
+      final manager = LivePluginManager(trustedPublicKeys: {Ed25519.bytesToHex(testKeys.publicKey)});
       final siteV1 = manager.loadPlugin(manifest: manifestV1, script: v1Script);
       expect(siteV1.manifest.version, equals('1.0.0'));
 

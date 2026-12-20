@@ -100,6 +100,9 @@ abstract final class StreamProbe {
 
   static final Map<String, ({StreamProbeResult result, DateTime timestamp})> _cache = {};
 
+  /// Upper bound on cached probe entries to prevent unbounded memory growth.
+  static const int maxCacheEntries = 2000;
+
   /// Default cache time-to-live for stream probe results.
   static const Duration defaultCacheTtl = Duration(minutes: 5);
 
@@ -114,6 +117,9 @@ abstract final class StreamProbe {
 
   /// Records a result in the probe cache.
   static void cacheResult(String url, StreamProbeResult result) {
+    if (_cache.length >= maxCacheEntries && !_cache.containsKey(url)) {
+      _cache.remove(_cache.keys.first);
+    }
     _cache[url] = (result: result, timestamp: DateTime.now());
   }
 
@@ -249,7 +255,12 @@ abstract final class StreamProbe {
         stopwatch,
         timeout,
       );
-      if (response.status == 416 && !callerSpecifiedRange) {
+      if ((response.status == 400 ||
+              response.status == 403 ||
+              response.status == 405 ||
+              response.status == 416 ||
+              response.status == 501) &&
+          !callerSpecifiedRange) {
         final remaining = timeout - stopwatch.elapsed;
         if (remaining > const Duration(milliseconds: 50)) {
           response = await _fetchPrefix(
@@ -270,7 +281,25 @@ abstract final class StreamProbe {
       final status = response.status;
 
       if (status >= 200 && status < 300) {
+        final contentType =
+            response.headers.entries
+                .where((e) => e.key.toLowerCase() == 'content-type')
+                .expand((e) => e.value)
+                .firstOrNull
+                ?.toLowerCase() ??
+            '';
         final bodyPrefix = utf8.decode(response.bytes.take(4096).toList(), allowMalformed: true);
+        final trimmedLower = bodyPrefix.trimLeft().toLowerCase();
+        if (contentType.contains('text/html') ||
+            trimmedLower.startsWith('<!doctype html') ||
+            trimmedLower.startsWith('<html')) {
+          return StreamProbeResult(
+            health: StreamHealth.offline,
+            statusCode: status,
+            latency: stopwatch.elapsed,
+            message: 'HTTP 200 returned HTML page instead of media stream',
+          );
+        }
         if (bodyPrefix.contains('#EXTM3U')) {
           if (bodyPrefix.contains('#EXTINF:') || bodyPrefix.contains('#EXT-X-STREAM-INF:')) {
             return StreamProbeResult(
@@ -404,7 +433,7 @@ abstract final class StreamProbe {
             result = await probe(http, uri, headers: channel.entry.httpHeaders, timeout: timeout, cancel: cancel);
           } on Object catch (e) {
             if (cancel?.isCancelled == true) break;
-            result = StreamProbeResult(health: StreamHealth.dead, message: e.toString());
+            result = StreamProbeResult(health: StreamHealth.unknown, message: e.toString());
           }
         }
         if (cancel?.isCancelled == true) break;

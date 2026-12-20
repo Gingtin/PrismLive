@@ -646,8 +646,7 @@ void main() {
       expect(chat(_text(seqId: 'x1'))?.messageId, '');
       // Levels: digits.
       expect(chat(_text(grade: 25))?.userLevel, '25');
-      expect(chat(_text(grade: '0'))?.userLevel, '0');
-      for (final grade in [null, '', '-1', 'x', 2.5]) {
+      for (final grade in ['0', 0, null, '', '-1', 'x', 2.5]) {
         expect(chat(_text(grade: grade))?.userLevel, '', reason: '$grade');
       }
       // A payload that is not an object.

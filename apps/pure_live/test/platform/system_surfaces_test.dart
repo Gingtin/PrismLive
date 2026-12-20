@@ -9,9 +9,9 @@ import 'package:live_record/live_record.dart';
 import 'package:pure_live/app/recording.dart';
 import 'package:pure_live/app/recording_notice.dart';
 import 'package:pure_live/features/live_play/logic/background_playback.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/platform/live_alert_channel.dart';
 import 'package:pure_live/platform/recording_platform.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 import '../support.dart';
 

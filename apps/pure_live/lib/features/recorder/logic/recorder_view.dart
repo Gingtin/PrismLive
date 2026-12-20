@@ -1,5 +1,5 @@
 import 'package:live_record/live_record.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 import 'package:pure_live/shared/record/record_state.dart';
 
 /// The recording centre's filters (docs/A-界面设计/A10-录制界面/A10.1-录制中心, c6, choice U1 A):

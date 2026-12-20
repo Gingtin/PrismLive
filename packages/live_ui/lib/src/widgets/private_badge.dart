@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:live_ui/src/icons/app_icons.dart';
 
 /// Badge for user-added content that is visible only in private mode.
 class PrivateBadge extends StatelessWidget {
@@ -24,16 +25,12 @@ class PrivateBadge extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.lock_outline, size: compact ? 10 : 12, color: scheme.onPrimary),
+          Icon(AppIcons.privateContent, size: compact ? 10 : 12, color: scheme.onPrimary),
           const SizedBox(width: 2),
           Text(
             label,
-            style: TextStyle(
-              color: scheme.onPrimary,
-              fontSize: compact ? 8.5 : 10,
-              fontWeight: FontWeight.bold,
-              letterSpacing: 0.2,
-            ),
+            style: Theme.of(context).textTheme.labelSmall
+                ?.copyWith(color: scheme.onPrimary, fontWeight: FontWeight.w600, letterSpacing: 0.2),
           ),
         ],
       ),

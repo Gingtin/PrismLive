@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
@@ -80,6 +81,9 @@ class PrivateModeManager extends ChangeNotifier {
       _hashedPin = decoded['hash'] as String?;
       _autoLockOnBackground = decoded['autoLockOnBackground'] as bool? ?? true;
       _stealthMode = decoded['stealthMode'] as bool? ?? false;
+      _failedAttempts = (decoded['failedAttempts'] as num?)?.toInt() ?? 0;
+      final lockedUntilMs = (decoded['lockedUntilMs'] as num?)?.toInt();
+      _lockedUntil = lockedUntilMs != null ? DateTime.fromMillisecondsSinceEpoch(lockedUntilMs) : null;
       notifyListeners();
     } on Object catch (_) {}
   }
@@ -89,15 +93,19 @@ class PrivateModeManager extends ChangeNotifier {
     if (file == null) return;
     try {
       await file.parent.create(recursive: true);
-      await file.writeAsString(
+      final tmp = File('${file.path}.tmp');
+      await tmp.writeAsString(
         jsonEncode({
           if (_pinSalt != null) 'salt': _pinSalt,
           if (_hashedPin != null) 'hash': _hashedPin,
           'autoLockOnBackground': _autoLockOnBackground,
           'stealthMode': _stealthMode,
+          'failedAttempts': _failedAttempts,
+          if (_lockedUntil != null) 'lockedUntilMs': _lockedUntil!.millisecondsSinceEpoch,
         }),
         flush: true,
       );
+      await tmp.rename(file.path);
     } on Object catch (_) {}
   }
 
@@ -176,6 +184,28 @@ class PrivateModeManager extends ChangeNotifier {
     if (_failedAttempts >= _maxFailedAttempts) {
       _lockedUntil = DateTime.now().add(_lockoutDuration);
     }
+    unawaited(_persistVault());
+    return false;
+  }
+
+  /// Verifies a candidate PIN off the UI isolate to prevent 100k PBKDF2 jank.
+  Future<bool> verifyPinAsync(String pin) async {
+    final storedHash = _hashedPin;
+    final storedSalt = _pinSalt;
+    if (storedHash == null || storedSalt == null) return false;
+    if (remainingLockout != null) return false;
+    final candidateHash = await Isolate.run(() => _derivePinHash(pin, storedSalt));
+    if (_constantTimeEquals(candidateHash, storedHash)) {
+      _failedAttempts = 0;
+      _lockedUntil = null;
+      unawaited(_persistVault());
+      return true;
+    }
+    _failedAttempts++;
+    if (_failedAttempts >= _maxFailedAttempts) {
+      _lockedUntil = DateTime.now().add(_lockoutDuration);
+    }
+    unawaited(_persistVault());
     return false;
   }
 
@@ -257,71 +287,91 @@ class PrivateModeManager extends ChangeNotifier {
     return true;
   }
 
-  Future<bool?> _promptPinDialog(BuildContext context) {
+  Future<bool?> _promptPinDialog(BuildContext context) async {
     final pinController = TextEditingController();
     String? errorMessage;
+    var verifying = false;
 
-    return showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setState) {
-          final theme = Theme.of(context);
-          void submit() {
-            final pin = pinController.text.trim();
-            if (verifyPin(pin)) {
-              Navigator.of(ctx).pop(true);
-            } else {
-              setState(() => errorMessage = i18n('private_mode_pin_error'));
+    try {
+      return await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (context, setState) {
+            final theme = Theme.of(context);
+            Future<void> submit() async {
+              if (verifying) return;
+              final pin = pinController.text.trim();
+              setState(() => verifying = true);
+              final ok = await verifyPinAsync(pin);
+              if (!ctx.mounted) return;
+              if (ok) {
+                Navigator.of(ctx).pop(true);
+              } else {
+                setState(() {
+                  verifying = false;
+                  errorMessage = i18n('private_mode_pin_error');
+                });
+              }
             }
-          }
 
-          return AlertDialog(
-            icon: Icon(Icons.lock_outline, size: 36, color: theme.colorScheme.primary),
-            title: Text(i18n('private_mode_pin_title')),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(i18n('private_mode_pin_desc'), style: const TextStyle(fontSize: 13)),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: pinController,
-                  autofocus: true,
-                  obscureText: true,
-                  maxLength: 6,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  decoration: InputDecoration(
-                    hintText: i18n('private_mode_pin_hint'),
-                    errorText: errorMessage,
-                    border: const OutlineInputBorder(),
-                    counterText: '',
+            return AlertDialog(
+              icon: Icon(Icons.lock_outline, size: 36, color: theme.colorScheme.primary),
+              title: Text(i18n('private_mode_pin_title')),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(i18n('private_mode_pin_desc'), style: theme.textTheme.bodyMedium),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: pinController,
+                    autofocus: true,
+                    obscureText: true,
+                    enabled: !verifying,
+                    maxLength: 6,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: InputDecoration(
+                      hintText: i18n('private_mode_pin_hint'),
+                      errorText: errorMessage,
+                      border: const OutlineInputBorder(),
+                      counterText: '',
+                    ),
+                    onSubmitted: (_) => unawaited(submit()),
                   ),
-                  onSubmitted: (_) => submit(),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: verifying ? null : () => Navigator.of(ctx).pop(false),
+                  child: Text(i18n('cancel')),
+                ),
+                FilledButton(
+                  onPressed: verifying ? null : () => unawaited(submit()),
+                  child: Text(i18n('private_mode_unlock_action')),
                 ),
               ],
-            ),
-            actions: [
-              TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text(i18n('cancel'))),
-              FilledButton(onPressed: submit, child: Text(i18n('private_mode_unlock_action'))),
-            ],
-          );
-        },
-      ),
-    );
+            );
+          },
+        ),
+      );
+    } finally {
+      pinController.dispose();
+    }
   }
 
   Future<bool?> _promptPrivateModeDialog(BuildContext context) => showDialog<bool>(
     context: context,
     barrierDismissible: false,
     builder: (ctx) {
-      final scheme = Theme.of(ctx).colorScheme;
+      final theme = Theme.of(ctx);
+      final scheme = theme.colorScheme;
       Widget detail(IconData icon, String text) => Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Icon(icon, size: 16, color: scheme.primary),
           const SizedBox(width: 8),
-          Expanded(child: Text(text, style: const TextStyle(fontSize: 12))),
+          Expanded(child: Text(text, style: theme.textTheme.bodySmall)),
         ],
       );
 
@@ -332,7 +382,10 @@ class PrivateModeManager extends ChangeNotifier {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(i18n('private_mode_unlock_desc'), style: TextStyle(fontSize: 13, color: scheme.onSurface)),
+            Text(
+              i18n('private_mode_unlock_desc'),
+              style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurface),
+            ),
             const SizedBox(height: 12),
             detail(Icons.lock_outline, i18n('private_mode_user_added_desc')),
             const SizedBox(height: 6),

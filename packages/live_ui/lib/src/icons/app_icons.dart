@@ -1727,4 +1727,16 @@ abstract final class AppIcons {
   /// The status page after an error (offline has [networkError], a
   /// restricted room [restricted]).
   static const IconData statusError = Icons.error_outline_rounded;
+
+  /// Badge icon for user-added private content (`PrivateBadge`).
+  static const IconData privateContent = Icons.lock_outline;
+
+  /// Network indicator for direct connections (`ProxyBadge`).
+  static const IconData proxyDirect = Remix.flashlight_line;
+
+  /// Network indicator when a proxy is recommended (`ProxyBadge`).
+  static const IconData proxyRecommended = Remix.global_line;
+
+  /// Network indicator when a proxy is required (`ProxyBadge`).
+  static const IconData proxyRequired = Remix.shield_keyhole_line;
 }

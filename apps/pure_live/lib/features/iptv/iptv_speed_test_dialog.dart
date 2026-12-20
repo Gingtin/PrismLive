@@ -4,9 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:live_iptv/live_iptv.dart';
 import 'package:live_net/live_net.dart';
 import 'package:live_ui/live_ui.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Shows the speed test & stream health probe dialog for [playlist].
 Future<void> showIptvSpeedTestDialog(

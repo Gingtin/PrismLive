@@ -6,7 +6,7 @@ import 'dart:math';
 import 'package:live_core/live_core.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_live/app/launch_args.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// A random identifier for a window or a local control capability.
 String projectionNonce() {

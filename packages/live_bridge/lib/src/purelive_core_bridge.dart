@@ -1,8 +1,21 @@
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:typed_data';
 
 import 'package:live_core/live_core.dart';
 import 'package:live_bridge/src/bridge_bindings.dart';
+
+/// Detected HLS media container format returned by native core.
+enum NativeHlsContainer {
+  /// Unrecognized or empty payload.
+  unknown,
+
+  /// MPEG-TS (188-byte sync `0x47`).
+  mpegTs,
+
+  /// Fragmented MP4 / CMAF (`ftyp`/`moov`/`moof`).
+  fmp4,
+}
 
 /// PureLive Core Native Engine Bridge Singleton
 final class PureLiveCoreBridge {
@@ -56,6 +69,57 @@ final class PureLiveCoreBridge {
     }
     return DanmakuFilter._native(_bindings, handle, cap, thr);
   }
+
+  /// Derives a key with native RFC 9106 Argon2id.
+  ///
+  /// Matches `SyncCipher.registerArgon2idDeriver`'s callback contract.
+  Uint8List? deriveArgon2id({
+    required String passphrase,
+    required Uint8List salt,
+    int memoryKiB = 65536,
+    int iterations = 3,
+    int parallelism = 1,
+    int keyLength = 32,
+  }) {
+    final passBytes = Uint8List.fromList(utf8.encode(passphrase));
+    try {
+      return _bindings.argon2idDerive(
+        passphrase: passBytes,
+        salt: salt,
+        memoryKiB: memoryKiB,
+        iterations: iterations,
+        parallelism: parallelism,
+        keyLength: keyLength,
+      );
+    } finally {
+      passBytes.fillRange(0, passBytes.length, 0);
+    }
+  }
+
+  /// Detects whether [segment] is MPEG-TS or fMP4/CMAF using native core.
+  NativeHlsContainer detectHlsContainer(Uint8List segment) =>
+      switch (_bindings.hlsDetectContainer(segment)) {
+        1 => NativeHlsContainer.mpegTs,
+        2 => NativeHlsContainer.fmp4,
+        _ => NativeHlsContainer.unknown,
+      };
+
+  /// Creates a zero-copy native HLS (MPEG-TS / fMP4) slice recorder.
+  RustHlsRecorder? createHlsRecorder({
+    required String outputDir,
+    required String filePrefix,
+    int maxSliceDurationMs = 3600000,
+    int maxSliceBytes = 0,
+  }) {
+    final handle = _bindings.hlsRecorderCreate(
+      outputDir,
+      filePrefix,
+      maxSliceDurationMs: maxSliceDurationMs,
+      maxSliceBytes: maxSliceBytes,
+    );
+    if (handle == nullptr) return null;
+    return RustHlsRecorder._(_bindings, handle);
+  }
 }
 
 /// Computes 64-bit SimHash of [text] using native Rust or Dart fallback.
@@ -67,12 +131,7 @@ int computeSimHash64(String text) {
   return _dartSimHash64(text);
 }
 
-/// Computes Hamming distance between two 64-bit fingerprints.
-int hammingDistance(int h1, int h2) {
-  final bridge = PureLiveCoreBridge.instance;
-  if (bridge != null) {
-    return bridge._bindings.hammingDistance(h1, h2);
-  }
+int _hammingDistanceDart(int h1, int h2) {
   var x = h1 ^ h2;
   var count = 0;
   while (x != 0) {
@@ -80,6 +139,15 @@ int hammingDistance(int h1, int h2) {
     x = x >>> 1;
   }
   return count;
+}
+
+/// Computes Hamming distance between two 64-bit fingerprints.
+int hammingDistance(int h1, int h2) {
+  final bridge = PureLiveCoreBridge.instance;
+  if (bridge != null) {
+    return bridge._bindings.hammingDistance(h1, h2);
+  }
+  return _hammingDistanceDart(h1, h2);
 }
 
 /// Real-time danmaku deduplication filter
@@ -105,9 +173,12 @@ final class DanmakuFilter {
     return DanmakuFilter._fallbackOnly(cap, thr);
   }
 
-  /// Creates a fallback pure Dart filter
-  factory DanmakuFilter.fallback({int capacity = 256, int threshold = 3}) =>
-      DanmakuFilter(capacity: capacity, threshold: threshold);
+  /// Creates a fallback pure Dart filter without touching native FFI.
+  factory DanmakuFilter.fallback({int capacity = 256, int threshold = 3}) {
+    final cap = capacity < 1 ? 1 : capacity;
+    final thr = threshold < 0 ? 0 : threshold;
+    return DanmakuFilter._fallbackOnly(cap, thr);
+  }
 
   DanmakuFilter._fallbackOnly(this._capacity, this._threshold)
     : _bindings = null,
@@ -154,7 +225,7 @@ final class DanmakuFilter {
     }
     final hash = _dartSimHash64(text);
     for (final existing in _fallbackWindow) {
-      if (hammingDistance(hash, existing) <= _threshold) {
+      if (_hammingDistanceDart(hash, existing) <= _threshold) {
         return true;
       }
     }
@@ -182,14 +253,15 @@ int _dartSimHash64(String text) {
   final clean = text.trim();
   if (clean.isEmpty) return 0;
   final runes = clean.runes.toList();
-  if (runes.length == 1) return runes.first;
+  // Match Rust `simhash.rs`: single code point hashes its UTF-8 bytes with FNV-1a.
+  if (runes.length == 1) return _fnv1a64(utf8.encode(clean));
 
   final v = List<int>.filled(64, 0);
   for (var i = 0; i < runes.length - 1; i++) {
-    final s = String.fromCharCodes([runes[i], runes[i + 1]]);
-    final h = _fnv1a64(utf8.encode(s));
+    final pair = String.fromCharCodes([runes[i], runes[i + 1]]);
+    final h = _fnv1a64(utf8.encode(pair));
     for (var bit = 0; bit < 64; bit++) {
-      if (((h >> bit) & 1) == 1) {
+      if (((h >>> bit) & 1) == 1) {
         v[bit]++;
       } else {
         v[bit]--;
@@ -206,20 +278,90 @@ int _dartSimHash64(String text) {
   return fingerprint;
 }
 
+// Native 64-bit two's-complement FNV-1a (identical wrap-around to Rust `wrapping_mul` on Dart VM).
 int _fnv1a64(List<int> bytes) {
-  var hash = BigInt.parse('14695981039346656037');
-  final prime = BigInt.parse('1099511628211');
-  final mask64 = (BigInt.one << 64) - BigInt.one;
+  var hash = -0x340d631b7bdddcdb; // 0xcbf29ce484222325 as signed 64-bit int
+  const prime = 0x100000001b3;
   for (final b in bytes) {
-    hash = (hash ^ BigInt.from(b)) & mask64;
-    hash = (hash * prime) & mask64;
+    hash ^= b;
+    hash *= prime;
   }
-  return hash.toSigned(64).toInt();
+  return hash;
+}
+
+/// Active Rust Native Zero-Copy HLS (MPEG-TS / fMP4) Slice Recorder Instance.
+final class RustHlsRecorder {
+  RustHlsRecorder._(this._bindings, Pointer<Void> handle) : _handle = handle {
+    _finalizer.attach(this, (_bindings, handle), detach: this);
+  }
+
+  static final Finalizer<(PureLiveCoreBindings, Pointer<Void>)> _finalizer =
+      Finalizer((resource) {
+        final (bindings, handle) = resource;
+        if (handle != nullptr) {
+          bindings.hlsRecorderFree(handle);
+        }
+      });
+
+  final PureLiveCoreBindings _bindings;
+  Pointer<Void> _handle;
+  bool _isClosed = false;
+
+  /// Whether this recorder handle has been released.
+  bool get isClosed => _isClosed;
+
+  /// Caches an explicit fMP4 `#EXT-X-MAP` initialization segment (`ftyp` + `moov`).
+  bool setInitSegment(Uint8List initBytes) {
+    if (_isClosed) return false;
+    return _bindings.hlsRecorderSetInit(_handle, initBytes);
+  }
+
+  /// Pushes one MPEG-TS or fMP4 segment into the monotonic zero-copy slicer.
+  bool pushSegment(
+    Uint8List segment, {
+    required int durationMs,
+    bool discontinuity = false,
+  }) {
+    if (_isClosed) return false;
+    return _bindings.hlsRecorderPush(
+      _handle,
+      segment,
+      durationMs: durationMs,
+      discontinuity: discontinuity,
+    );
+  }
+
+  /// Flushes and finalizes the active recording slice.
+  bool finish() {
+    if (_isClosed) return false;
+    return _bindings.hlsRecorderFinish(_handle);
+  }
+
+  /// Flushes and frees the native recorder handle.
+  void dispose() {
+    if (_isClosed) return;
+    _isClosed = true;
+    _finalizer.detach(this);
+    _bindings.hlsRecorderFinish(_handle);
+    _bindings.hlsRecorderFree(_handle);
+    _handle = nullptr;
+  }
 }
 
 /// Active Rust Native Loopback Relay Server Instance
 final class RustRelayServer {
-  RustRelayServer._(this._bindings, this._handle, this.port);
+  RustRelayServer._(this._bindings, Pointer<Void> handle, this.port)
+    : _handle = handle {
+    _finalizer.attach(this, (_bindings, handle), detach: this);
+  }
+
+  static final Finalizer<(PureLiveCoreBindings, Pointer<Void>)> _finalizer =
+      Finalizer((resource) {
+        final (bindings, handle) = resource;
+        if (handle != nullptr) {
+          bindings.relayDestroy(handle);
+        }
+      });
 
   final PureLiveCoreBindings _bindings;
   Pointer<Void> _handle;
@@ -292,6 +434,7 @@ final class RustRelayServer {
   void dispose() {
     if (_isClosed) return;
     _isClosed = true;
+    _finalizer.detach(this);
     _bindings.relayDestroy(_handle);
     _handle = nullptr;
   }

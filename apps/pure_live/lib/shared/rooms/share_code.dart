@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:live_core/live_core.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// The system share sheet (3.x `share_plus` on phones), or null where the
 /// app has none yet: then a share copies the text (M12.3 adds the plugin

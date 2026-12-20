@@ -26,22 +26,35 @@ pub struct FlvTag {
 }
 
 impl FlvTag {
-    /// Whether this tag is an IDR keyframe (safe for splitting / slicing)
+    /// Whether this tag uses Enhanced FLV (HEVC/AV1/VP9 `IsExHeader` bit 7).
+    pub fn is_enhanced_video(&self) -> bool {
+        self.header.tag_type == TAG_TYPE_VIDEO && !self.data.is_empty() && (self.data[0] & 0x80) != 0
+    }
+
+    /// Whether this tag is an IDR keyframe (safe for splitting / slicing),
+    /// supporting both legacy FLV and Enhanced FLV (HEVC/AV1/VP9).
     pub fn is_keyframe(&self) -> bool {
         if self.header.tag_type != TAG_TYPE_VIDEO || self.data.is_empty() {
             return false;
         }
-        let frame_type = (self.data[0] >> 4) & 0x0F;
+        let frame_type = if self.is_enhanced_video() {
+            (self.data[0] >> 4) & 0x07
+        } else {
+            (self.data[0] >> 4) & 0x0F
+        };
         frame_type == FRAME_TYPE_KEYFRAME
     }
 
-    /// Whether this tag is an AVC/HEVC sequence header (SPS/PPS)
+    /// Whether this tag is a codec sequence header (legacy AVC/HEVC or Enhanced FLV SequenceStart).
     pub fn is_sequence_header(&self) -> bool {
-        if self.header.tag_type != TAG_TYPE_VIDEO || self.data.len() < 2 {
+        if self.header.tag_type != TAG_TYPE_VIDEO || self.data.is_empty() {
             return false;
         }
-        let packet_type = self.data[1];
-        packet_type == 0 // AVC/HEVC sequence header
+        if self.is_enhanced_video() {
+            let packet_type = self.data[0] & 0x0F;
+            return packet_type == 0; // Enhanced FLV PacketTypeSequenceStart
+        }
+        self.data.len() >= 2 && self.data[1] == 0
     }
 }
 
@@ -234,5 +247,36 @@ mod tests {
         assert!(hdr.is_some());
         assert_eq!(&hdr.as_ref().unwrap()[0..3], b"FLV");
         assert_eq!(hdr.unwrap().len(), 13);
+    }
+
+    #[test]
+    fn test_enhanced_flv_hevc_av1_keyframe_and_sequence_start() {
+        // Enhanced FLV PacketTypeSequenceStart (0) + KeyFrame (1) + IsExHeader (1) => 0x90, FourCC "hvc1"
+        let seq_tag = FlvTag {
+            header: FlvTagHeader {
+                tag_type: TAG_TYPE_VIDEO,
+                data_size: 5,
+                timestamp: 0,
+                stream_id: 0,
+            },
+            data: Bytes::from_static(&[0x90, b'h', b'v', b'c', b'1']),
+        };
+        assert!(seq_tag.is_enhanced_video());
+        assert!(seq_tag.is_keyframe());
+        assert!(seq_tag.is_sequence_header());
+
+        // Enhanced FLV PacketTypeCodedFrames (1) + InterFrame (2) + IsExHeader (1) => 0xA1, FourCC "av01"
+        let inter_tag = FlvTag {
+            header: FlvTagHeader {
+                tag_type: TAG_TYPE_VIDEO,
+                data_size: 5,
+                timestamp: 33,
+                stream_id: 0,
+            },
+            data: Bytes::from_static(&[0xA1, b'a', b'v', b'0', b'1']),
+        };
+        assert!(inter_tag.is_enhanced_video());
+        assert!(!inter_tag.is_keyframe());
+        assert!(!inter_tag.is_sequence_header());
     }
 }

@@ -48,10 +48,37 @@ final class RankedChannelResult {
 /// Probes and ranks multi-line channel backups by health, first-frame latency,
 /// and dual-stack IPv4/IPv6 reachability.
 abstract final class ChannelLineOptimizer {
-  /// Lightweight local check for global IPv6 connectivity (non-loopback, non-link-local).
+  static int _consecutiveIpv6Failures = 0;
+  static DateTime? _ipv6CooldownUntil;
+
+  /// Records a real IPv6 probe outcome to demote unrouted public IPv6 interfaces.
+  static void recordIpv6ProbeOutcome({required bool succeeded}) {
+    if (succeeded) {
+      _consecutiveIpv6Failures = 0;
+      _ipv6CooldownUntil = null;
+      return;
+    }
+    _consecutiveIpv6Failures++;
+    if (_consecutiveIpv6Failures >= 3) {
+      _ipv6CooldownUntil = DateTime.now().add(const Duration(minutes: 10));
+    }
+  }
+
+  /// Clears recorded IPv6 failure cooldown state.
+  static void resetIpv6Health() {
+    _consecutiveIpv6Failures = 0;
+    _ipv6CooldownUntil = null;
+  }
+
+  /// Lightweight local check for global IPv6 connectivity (non-loopback, non-link-local),
+  /// honoring the circuit breaker when recent IPv6 probes failed repeatedly.
   ///
   /// Uses local network interface inspection only (zero external traffic).
   static Future<bool> hasGlobalIpv6() async {
+    final cooldown = _ipv6CooldownUntil;
+    if (cooldown != null && DateTime.now().isBefore(cooldown)) {
+      return false;
+    }
     try {
       final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv6);
       for (final iface in interfaces) {
@@ -138,6 +165,12 @@ abstract final class ChannelLineOptimizer {
 
     final workers = [for (var i = 0; i < concurrency && i < channel.lines.length; i++) worker()];
     await Future.wait(workers);
+
+    for (final entry in ranked.nonNulls) {
+      if (entry.line.isIpv6 && (ipv6Available || probeDemotedIpv6)) {
+        recordIpv6ProbeOutcome(succeeded: entry.probe.isPlayable);
+      }
+    }
 
     var ordered = ranked.nonNulls.toList()..sort((a, b) => a.score.compareTo(b.score));
     if (dropPermanentlyDead && ordered.length > 1) {

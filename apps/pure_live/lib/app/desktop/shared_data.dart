@@ -6,7 +6,7 @@ import 'dart:math' show Random;
 
 import 'package:live_store/live_store.dart';
 import 'package:path/path.dart' as p;
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Keeps this window's view of the shared data current
 /// (docs/A-界面设计/A16-桌面界面/A16.1-桌面窗口): every desktop window opens the same database, and when

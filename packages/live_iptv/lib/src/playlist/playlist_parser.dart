@@ -4,9 +4,9 @@ import 'package:live_iptv/src/playlist/m3u_parser.dart';
 import 'package:live_iptv/src/playlist/playlist_parse_result.dart';
 import 'package:live_iptv/src/playlist/txt_parser.dart';
 
-/// Parses [content] as [format].
-PlaylistParseResult parsePlaylist(String content, IptvPlaylistFormat format) => switch (format) {
-  IptvPlaylistFormat.m3u => const M3uParser().parse(content),
+/// Parses [content] as [format]. When [baseUri] is supplied, relative M3U URLs are resolved against it.
+PlaylistParseResult parsePlaylist(String content, IptvPlaylistFormat format, {Uri? baseUri}) => switch (format) {
+  IptvPlaylistFormat.m3u => const M3uParser().parse(content, baseUri: baseUri),
   IptvPlaylistFormat.txt => const TxtParser().parse(content),
   IptvPlaylistFormat.json => const JsonPlaylistParser().parse(content),
 };

@@ -210,16 +210,33 @@ final class IptvImporter {
 
   /// Ordered fallback mirror URLs for curated playlist presets.
   static const Map<String, List<String>> curatedPresetMirrors = {
+    'https://fastly.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_all.m3u8': [
+      'https://gcore.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_all.m3u8',
+      'https://raw.githubusercontent.com/best-fan/iptv-sources/main/cn_all.m3u8',
+      'https://fastly.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u',
+    ],
+    'https://fastly.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_cctv.m3u8': [
+      'https://gcore.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_cctv.m3u8',
+      'https://raw.githubusercontent.com/best-fan/iptv-sources/main/cn_cctv.m3u8',
+    ],
+    'https://fastly.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_province.m3u8': [
+      'https://gcore.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_province.m3u8',
+      'https://raw.githubusercontent.com/best-fan/iptv-sources/main/cn_province.m3u8',
+    ],
     'https://fastly.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u': [
+      'https://gcore.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u',
       'https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u',
     ],
     'https://fastly.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u': [
+      'https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u',
       'https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u',
     ],
     'https://fastly.jsdelivr.net/gh/Free-TV/IPTV@master/playlist.m3u8': [
+      'https://gcore.jsdelivr.net/gh/Free-TV/IPTV@master/playlist.m3u8',
       'https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8',
     ],
     'https://fastly.jsdelivr.net/gh/YanG-1989/m3u@main/Gather.m3u': [
+      'https://gcore.jsdelivr.net/gh/YanG-1989/m3u@main/Gather.m3u',
       'https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u',
     ],
   };
@@ -240,6 +257,18 @@ final class IptvImporter {
     (name: 'fanmingming EPG (备用纯净源)', url: 'https://live.fanmingming.cn/e.xml', desc: '包含央视、卫视、数字电台等节目预告单'),
     (name: 'YanG-1989 EPG (赛事与轮播专用)', url: 'https://iptv.yang-1989.xyz/epg.xml.gz', desc: '适配咪咕体育、赛事与轮播源节目预告'),
   ];
+
+  /// Automatic fallback mirrors for curated EPG presets.
+  static const Map<String, List<String>> curatedEpgMirrors = {
+    'https://epg.zsdc.eu.org/t.xml.gz': [
+      'https://epg.112114.xyz/pp.xml.gz',
+      'https://live.fanmingming.cn/e.xml',
+      'https://live.fanmingming.com/e.xml',
+    ],
+    'https://epg.112114.xyz/pp.xml.gz': ['https://epg.zsdc.eu.org/t.xml.gz', 'https://live.fanmingming.cn/e.xml'],
+    'https://live.fanmingming.cn/e.xml': ['https://live.fanmingming.com/e.xml', 'https://epg.112114.xyz/pp.xml.gz'],
+    'https://iptv.yang-1989.xyz/epg.xml.gz': ['https://epg.112114.xyz/pp.xml.gz', 'https://epg.zsdc.eu.org/t.xml.gz'],
+  };
 
   /// The default programme guide (3.x `AutoSyncScheduler`).
   static const String defaultGuideUrl = 'https://epg.zsdc.eu.org/t.xml.gz';
@@ -404,7 +433,8 @@ final class IptvImporter {
         error: const SubscriptionPoisoningException('Rejected HTML error or anti-bot page payload'),
       );
     }
-    final parsed = parsePlaylist(text, format);
+    final baseUri = url.trim().isNotEmpty ? Uri.tryParse(url.trim()) : null;
+    final parsed = parsePlaylist(text, format, baseUri: baseUri != null && baseUri.hasScheme ? baseUri : null);
     if (parsed.truncated) return IptvImportResult(IptvImportStatus.invalid, issues: parsed.issues);
     if (parsed.entries.isEmpty) return IptvImportResult(IptvImportStatus.unsupportedFormat, issues: parsed.issues);
     return await _serial(() async {
@@ -686,15 +716,18 @@ final class IptvImporter {
         final text = await decodePlaylistBytes(Uint8List.fromList(bytes), legacy: legacyDecoder);
         final format = detectPlaylistFormat(text, path: uri.path);
         if (format == null) continue;
-        final parsed = parsePlaylist(text, format);
+        final parsed = parsePlaylist(text, format, baseUri: uri.hasScheme ? uri : null);
         for (final entry in parsed.entries) {
           totalChannels++;
           final logoAttr = entry.tvgLogo != null ? ' tvg-logo="${entry.tvgLogo}"' : '';
+          final idAttr = entry.tvgId != null ? ' tvg-id="${entry.tvgId}"' : '';
           final groupAttr = ' group-title="${src.name}"';
           final nameAttr = ' tvg-name="${entry.name}"';
-          buffer
-            ..writeln('#EXTINF:-1$groupAttr$nameAttr$logoAttr,${entry.name}')
-            ..writeln(entry.streamUrl);
+          buffer.writeln('#EXTINF:-1$groupAttr$idAttr$nameAttr$logoAttr,${entry.name}');
+          if (entry.httpHeaders.isNotEmpty) {
+            buffer.writeln('#EXTHTTP:${jsonEncode(entry.httpHeaders)}');
+          }
+          buffer.writeln(entry.streamUrl);
         }
       } on Object catch (_) {
         // Skip individual failed sources during aggregation.

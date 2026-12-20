@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:live_core/live_core.dart';
 import 'package:live_ui/live_ui.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/shared/app_prompts.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 
 /// The user's answer to [showRoomPrompt].

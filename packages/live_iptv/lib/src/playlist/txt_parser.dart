@@ -19,7 +19,19 @@ final class TxtParser {
   static const String defaultGroup = 'Uncategorized';
 
   /// URL schemes accepted in TXT playlists.
-  static const Set<String> schemes = {'http', 'https', 'rtmp', 'rtsp', 'rtp', 'udp', 'mms', 'p2p'};
+  static const Set<String> schemes = {
+    'http',
+    'https',
+    'rtmp',
+    'rtmps',
+    'rtsp',
+    'rtsps',
+    'rtp',
+    'udp',
+    'mms',
+    'srt',
+    'p2p',
+  };
 
   static final RegExp _genre = RegExp(r',\s*#genre#\s*$', caseSensitive: false);
 
@@ -40,13 +52,18 @@ final class TxtParser {
       final name = line.substring(0, comma).trim();
       final urls = line.substring(comma + 1).trim();
       if (name.isEmpty || urls.isEmpty || name.startsWith('—') || name.startsWith('[')) continue;
-      final sources = urls.split('#');
-      var index = 1;
-      for (final source in sources) {
-        final url = source.trim();
-        if (url.isEmpty || !isSupportedStreamUrl(url, schemes)) continue;
-        entries.add(IptvEntry(name: sources.length > 1 ? '$name (线路$index)' : name, streamUrl: url, groupTitle: group));
-        index++;
+      final valid = <({String url, String? label, Map<String, String> headers})>[];
+      for (final source in urls.split('#')) {
+        final parsed = parseAnnotatedStreamUrl(source);
+        if (parsed.url.isEmpty || !isSupportedStreamUrl(parsed.url, schemes)) continue;
+        valid.add(parsed);
+      }
+      for (var i = 0; i < valid.length; i++) {
+        final item = valid[i];
+        final entryName = valid.length > 1
+            ? (item.label != null ? '$name (${item.label})' : '$name (线路${i + 1})')
+            : name;
+        entries.add(IptvEntry(name: entryName, streamUrl: item.url, groupTitle: group, httpHeaders: item.headers));
       }
     }
     return PlaylistParseResult(entries: entries);

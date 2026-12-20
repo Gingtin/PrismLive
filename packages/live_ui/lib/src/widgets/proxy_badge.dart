@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:remixicon/remixicon.dart';
+import 'package:live_ui/src/icons/app_icons.dart';
 
 /// Network proxy requirement mode for UI rendering.
 enum ProxyBadgeMode {
@@ -44,13 +44,7 @@ enum ProxyBadgeMode {
 /// - [ProxyBadgeMode.proxyRequired]: cobalt blue shield/VPN badge ("需代理").
 class ProxyBadge extends StatelessWidget {
   /// Creates a [ProxyBadge].
-  const new({
-    required this.mode,
-    super.key,
-    this.compact = false,
-    this.showDirect = false,
-    this.onTap,
-  });
+  const new({required this.mode, super.key, this.compact = false, this.showDirect = false, this.onTap});
 
   /// The proxy requirement mode.
   final ProxyBadgeMode mode;
@@ -71,36 +65,26 @@ class ProxyBadge extends StatelessWidget {
     }
 
     final (color, icon, label) = switch (mode) {
-      ProxyBadgeMode.direct => (
-        const Color(0xFF10B981),
-        Remix.flashlight_line,
-        '直连',
-      ),
+      ProxyBadgeMode.direct => (const Color(0xFF10B981), AppIcons.proxyDirect, '直连'),
       ProxyBadgeMode.proxyRecommended => (
         const Color(0xFFF59E0B), // Amber
-        Remix.global_line,
+        AppIcons.proxyRecommended,
         '建议代理',
       ),
       ProxyBadgeMode.proxyRequired => (
         const Color(0xFF2563EB), // Cobalt Blue
-        Remix.shield_keyhole_line,
+        AppIcons.proxyRequired,
         '需代理',
       ),
     };
 
     final content = AnimatedContainer(
       duration: const Duration(milliseconds: 200),
-      padding: EdgeInsets.symmetric(
-        horizontal: compact ? 4 : 6,
-        vertical: compact ? 2 : 3,
-      ),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 4 : 6, vertical: compact ? 2 : 3),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.15),
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(
-          color: color.withValues(alpha: 0.4),
-          width: 0.8,
-        ),
+        border: Border.all(color: color.withValues(alpha: 0.4), width: 0.8),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -110,12 +94,8 @@ class ProxyBadge extends StatelessWidget {
             const SizedBox(width: 3),
             Text(
               label,
-              style: TextStyle(
-                color: color,
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.2,
-              ),
+              style: Theme.of(context).textTheme.labelSmall
+                  ?.copyWith(color: color, fontWeight: FontWeight.w600, letterSpacing: 0.2),
             ),
           ],
         ],
@@ -128,21 +108,13 @@ class ProxyBadge extends StatelessWidget {
       ProxyBadgeMode.proxyRequired => '该平台国内网络受限，必须通过代理节点访问',
     };
 
-    final badge = Tooltip(
-      message: tooltip,
-      waitDuration: const Duration(milliseconds: 300),
-      child: content,
-    );
+    final badge = Tooltip(message: tooltip, waitDuration: const Duration(milliseconds: 300), child: content);
 
     if (onTap == null) return badge;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: onTap,
-        behavior: HitTestBehavior.opaque,
-        child: badge,
-      ),
+      child: GestureDetector(onTap: onTap, behavior: HitTestBehavior.opaque, child: badge),
     );
   }
 }

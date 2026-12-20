@@ -11,8 +11,8 @@ import 'package:live_record/live_record.dart';
 import 'package:live_store/live_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/recorder/logic/recorder_view.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// Where the recording centre's tasks are kept (3.x `recorder_tasks`; the
 /// import left 3.x's list in `legacy_values`).

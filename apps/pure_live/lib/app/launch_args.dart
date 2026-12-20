@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:live_core/live_core.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// The command line of a desktop window (3.x `WindowsMultiInstanceLauncher`).
 ///

@@ -7,7 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:pure_live/app/data_root.dart';
 import 'package:pure_live/app/launch_args.dart';
 import 'package:pure_live/app/recording.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 import 'support.dart';
 

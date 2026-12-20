@@ -4,8 +4,8 @@ import 'package:live_iptv/live_iptv.dart';
 import 'package:pure_live/app/iptv_library.dart';
 import 'package:pure_live/app/iptv_playlists.dart';
 import 'package:pure_live/app/services.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/i18n/i18n.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 
 /// The importer of the page (tests replace it); null when IPTV is not set
 /// up.

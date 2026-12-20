@@ -8,12 +8,12 @@ import 'package:live_core/live_core.dart';
 import 'package:live_store/live_store.dart';
 import 'package:live_ui/live_ui.dart';
 import 'package:pure_live/app/services.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/tags/tag_editor_dialog.dart';
 import 'package:pure_live/features/tags/tag_tile.dart';
 import 'package:pure_live/i18n/i18n.dart';
 import 'package:pure_live/routes/app_navigator.dart';
 import 'package:pure_live/routes/route_args.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// The tags, in order, again after every change.
 final StreamProvider<List<StoreTag>> tagListProvider = StreamProvider.autoDispose<List<StoreTag>>((ref) {

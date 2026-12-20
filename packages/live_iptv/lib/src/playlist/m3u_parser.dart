@@ -34,7 +34,7 @@ final class M3uParser {
   static const String _kodiProp = '#KODIPROP:';
 
   /// URL schemes accepted in M3U playlists.
-  static const Set<String> schemes = {'http', 'https', 'rtmp', 'rtsp', 'rtp', 'udp', 'mms'};
+  static const Set<String> schemes = {'http', 'https', 'rtmp', 'rtmps', 'rtsp', 'rtsps', 'rtp', 'udp', 'mms', 'srt'};
 
   static const Set<String> _transportOptions = {
     'seekable',
@@ -49,8 +49,8 @@ final class M3uParser {
   static final RegExp _header = RegExp(r'^#EXTM3U(?:\s|$)');
   static final RegExp _badPercent = RegExp('%(?![0-9a-fA-F]{2})');
 
-  /// Parses [content].
-  PlaylistParseResult parse(String content) {
+  /// Parses [content]. When [baseUri] is supplied, relative stream URLs are resolved against it.
+  PlaylistParseResult parse(String content, {Uri? baseUri}) {
     final lines = content.split(RegExp(r'\r\n?|\n'));
     final entries = <IptvEntry>[];
     final issues = <PlaylistIssue>[];
@@ -134,7 +134,7 @@ final class M3uParser {
       if (line.startsWith('#')) continue;
       if (pending != null) {
         try {
-          entries.add(_entry(pending, line, directiveGroup, headerAttributes, pendingHeaders));
+          entries.add(_entry(pending, line, directiveGroup, headerAttributes, pendingHeaders, baseUri: baseUri));
         } on FormatException catch (e) {
           issues.add(PlaylistIssue(number, e.message));
         }
@@ -156,10 +156,18 @@ final class M3uParser {
     String url,
     String? directiveGroup,
     Map<String, String> headerAttributes,
-    Map<String, String> directiveHeaders,
-  ) {
+    Map<String, String> directiveHeaders, {
+    Uri? baseUri,
+  }) {
     final stream = _parseStreamUrl(url);
-    if (!isSupportedStreamUrl(stream.url, schemes)) throw const FormatException('Invalid or unsupported stream URL');
+    var resolvedUrl = stream.url;
+    if (baseUri != null) {
+      final parsed = Uri.tryParse(resolvedUrl);
+      if (parsed != null && !parsed.hasScheme) {
+        resolvedUrl = baseUri.resolveUri(parsed).toString();
+      }
+    }
+    if (!isSupportedStreamUrl(resolvedUrl, schemes)) throw const FormatException('Invalid or unsupported stream URL');
     final attrs = {...metadata.attributes};
     if (!attrs.containsKey('group-title') && directiveGroup != null) attrs['group-title'] = directiveGroup;
     final name = metadata.displayName.isNotEmpty ? metadata.displayName : attrs['tvg-name'];
@@ -184,13 +192,13 @@ final class M3uParser {
     }
     return IptvEntry(
       name: name,
-      streamUrl: stream.url,
+      streamUrl: resolvedUrl,
       tvgId: _emptyToNull(attrs['tvg-id']),
       tvgName: _emptyToNull(attrs['tvg-name']),
       tvgLogo: _emptyToNull(attrs['tvg-logo']),
       groupTitle: _emptyToNull(attrs['group-title']),
       channelNumber: int.tryParse(attrs['tvg-chno'] ?? ''),
-      streamType: _streamType(attrs['group-title'], stream.url),
+      streamType: _streamType(attrs['group-title'], resolvedUrl),
       catchupMode: catchupMode,
       catchupSource: catchupSource,
       catchupDays: catchupDays,
@@ -225,7 +233,16 @@ final class M3uParser {
     final separator = content.indexOf('=');
     final rawName = separator < 0 ? content.trim() : content.substring(0, separator).trim();
     final canonical = HttpHeaderPolicy.canonicalName(rawName);
-    if (canonical != 'user-agent' && canonical != 'referer') return;
+    if (canonical == null) return;
+    final supported =
+        canonical == 'user-agent' ||
+        canonical == 'referer' ||
+        canonical == 'origin' ||
+        canonical == 'cookie' ||
+        canonical == 'authorization' ||
+        canonical == 'accept-language' ||
+        canonical.startsWith('x-');
+    if (!supported) return;
     if (separator <= 0 || separator == content.length - 1) {
       throw const FormatException('Invalid stream header directive');
     }
@@ -271,8 +288,8 @@ final class M3uParser {
 
   static ({String url, Map<String, String> headers}) _parseStreamUrl(String raw) {
     final separator = raw.indexOf('|');
-    if (separator < 0) return (url: raw.trim(), headers: const {});
-    final url = raw.substring(0, separator).trim();
+    if (separator < 0) return (url: stripTvboxLineLabel(raw).url, headers: const {});
+    final url = stripTvboxLineLabel(raw.substring(0, separator)).url;
     final options = raw.substring(separator + 1);
     if (url.isEmpty || options.trim().isEmpty) throw const FormatException('Invalid stream header option');
     return (url: url, headers: _parseHeaderOptions(options, ignoreTransportOptions: true));
@@ -379,6 +396,56 @@ const Set<String> disabledCatchupModes = {'0', 'false', 'off', 'none', 'disabled
 bool isSupportedStreamUrl(String url, Set<String> schemes) {
   final uri = Uri.tryParse(url);
   return uri != null && uri.hasScheme && schemes.contains(uri.scheme.toLowerCase());
+}
+
+/// Splits an optional TVBox line label suffix (`https://.../live.m3u8$超清`)
+/// without disturbing `$` characters inside URL query strings or paths.
+({String url, String? label}) stripTvboxLineLabel(String raw) {
+  final trimmed = raw.trim();
+  final dollar = trimmed.lastIndexOf(r'$');
+  final lastSlash = trimmed.lastIndexOf('/');
+  if (dollar > lastSlash && dollar > 0 && dollar < trimmed.length - 1) {
+    final after = trimmed.substring(dollar + 1).trim();
+    final before = trimmed.substring(0, dollar).trim();
+    final hasQueryBefore = before.contains('?');
+    final looksLikeQuery = after.contains('=') || after.contains('&');
+    if (!looksLikeQuery && (!hasQueryBefore || !after.contains('/')) && after.isNotEmpty) {
+      return (url: before, label: after);
+    }
+  }
+  return (url: trimmed, label: null);
+}
+
+/// Splits optional `url|header=value&...` pipe headers and TVBox `$label` suffixes.
+({String url, String? label, Map<String, String> headers}) parseAnnotatedStreamUrl(String raw) {
+  final trimmed = raw.trim();
+  final pipe = trimmed.indexOf('|');
+  if (pipe < 0) {
+    final stripped = stripTvboxLineLabel(trimmed);
+    return (url: stripped.url, label: stripped.label, headers: const {});
+  }
+  final left = stripTvboxLineLabel(trimmed.substring(0, pipe));
+  final options = trimmed.substring(pipe + 1);
+  final headers = <String, String>{};
+  for (final option in options.split('&')) {
+    final equals = option.indexOf('=');
+    if (equals <= 0 || equals == option.length - 1) continue;
+    String decode(String s) {
+      final trimmedPart = s.trim();
+      if (RegExp('%(?![0-9a-fA-F]{2})').hasMatch(trimmedPart)) return trimmedPart;
+      try {
+        return Uri.decodeQueryComponent(trimmedPart);
+      } on FormatException {
+        return trimmedPart;
+      }
+    }
+
+    final normalized = HttpHeaderPolicy.normalize({
+      decode(option.substring(0, equals)): decode(option.substring(equals + 1)),
+    });
+    headers.addAll(normalized);
+  }
+  return (url: left.url, label: left.label, headers: HttpHeaderPolicy.normalize(headers));
 }
 
 final class _Metadata {

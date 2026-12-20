@@ -3,9 +3,9 @@ import 'dart:developer';
 
 import 'package:flutter/widgets.dart';
 import 'package:live_record/live_record.dart';
-import 'package:pure_live/features/privacy/private_mode_manager.dart';
 import 'package:pure_live/features/recorder/logic/recorder_view.dart';
 import 'package:pure_live/i18n/i18n.dart';
+import 'package:pure_live/shared/privacy/private_mode_manager.dart';
 import 'package:pure_live/shared/record/record_state.dart';
 import 'package:pure_live/shared/rooms/room_texts.dart';
 

@@ -206,23 +206,11 @@ P2P,p2p://f/p2p
                 'name': 'CCTV-1 综合',
                 'logo': 'http://f/cctv1.png',
                 'tvg-id': 'cctv1',
-                'urls': [
-                  'http://f/cctv1_1.m3u8',
-                  'http://f/cctv1_2.m3u8|user-agent=PrismLive&referer=http://f/',
-                ],
+                'urls': ['http://f/cctv1_1.m3u8', 'http://f/cctv1_2.m3u8|user-agent=PrismLive&referer=http://f/'],
               },
-              {
-                'name': 'CCTV-2',
-                'url': 'http://f/cctv2_a.m3u8#rtmp://f/cctv2_b#bad_url',
-              },
-              {
-                'name': '提示：请勿传播',
-                'url': 'http://f/ignore.m3u8',
-              },
-              {
-                'name': '[公告]',
-                'url': 'http://f/ignore2.m3u8',
-              },
+              {'name': 'CCTV-2', 'url': 'http://f/cctv2_a.m3u8#rtmp://f/cctv2_b#bad_url'},
+              {'name': '提示：请勿传播', 'url': 'http://f/ignore.m3u8'},
+              {'name': '[公告]', 'url': 'http://f/ignore2.m3u8'},
             ],
           },
         ],
@@ -235,10 +223,7 @@ P2P,p2p://f/p2p
         ('CCTV-2 (线路1)', 'http://f/cctv2_a.m3u8', '央视频道', null, null),
         ('CCTV-2 (线路2)', 'rtmp://f/cctv2_b', '央视频道', null, null),
       ]);
-      expect(result.entries[1].httpHeaders, {
-        'referer': 'http://f/',
-        'user-agent': 'PrismLive',
-      });
+      expect(result.entries[1].httpHeaders, {'referer': 'http://f/', 'user-agent': 'PrismLive'});
     });
 
     test('flat array and group dictionary formats', () {
@@ -270,5 +255,62 @@ P2P,p2p://f/p2p
     final gbk = Uint8List.fromList([0xd6, 0xd0, 0xce, 0xc4]);
     expect(() => decodePlaylistBytes(gbk), throwsFormatException);
     expect(await decodePlaylistBytes(gbk, legacy: (bytes) => '中文'), '中文');
+  });
+
+  group('source compatibility upgrades', () {
+    test('M3U preserves origin/cookie/auth in EXTVLCOPT, strips TVBox label, and resolves baseUri', () {
+      final result = const M3uParser().parse(
+        '#EXTM3U\n'
+        '#EXTINF:-1,CCTV-1\n'
+        '#EXTVLCOPT:http-origin=https://live.example.com\n'
+        '#EXTVLCOPT:http-cookie=sid=42\n'
+        r'channels/cctv1.m3u8$超清'
+        '\n',
+        baseUri: Uri.parse('https://sub.example.com/lists/tv.m3u'),
+      );
+      expect(result.issues, isEmpty);
+      expect(result.entries.single.streamUrl, 'https://sub.example.com/lists/channels/cctv1.m3u8');
+      expect(result.entries.single.httpHeaders, {'cookie': 'sid=42', 'origin': 'https://live.example.com'});
+    });
+
+    test('TXT parses pipe headers, TVBox labels, and numbers only valid lines', () {
+      final result = const TxtParser().parse(
+        '央视,#genre#\n'
+        r'CCTV-1,https://a.example.com/1.m3u8$超清|user-agent=okhttp/3.15#https://b.example.com/2.m3u8$备用'
+        '\n'
+        'CCTV-2,https://c.example.com/only.m3u8#\n',
+      );
+      expect(result.entries.map((e) => (e.name, e.streamUrl)), [
+        ('CCTV-1 (超清)', 'https://a.example.com/1.m3u8'),
+        ('CCTV-1 (备用)', 'https://b.example.com/2.m3u8'),
+        ('CCTV-2', 'https://c.example.com/only.m3u8'),
+      ]);
+      expect(result.entries[0].httpHeaders, {'user-agent': 'okhttp/3.15'});
+      expect(result.entries[1].httpHeaders, isEmpty);
+      expect(result.entries[2].httpHeaders, isEmpty);
+    });
+
+    test('JSON keeps [HD] channel names, per-line headers, and TVBox labels', () {
+      final raw = jsonEncode([
+        {
+          'name': '[HD] CCTV-1',
+          'urls': [
+            {
+              'url': r'https://a.example.com/1.m3u8$线路A',
+              'headers': {'Origin': 'https://a.example.com'},
+            },
+            r'https://b.example.com/2.m3u8$线路B',
+          ],
+        },
+        {'name': '[公告]', 'url': 'https://skip.example.com/n.m3u8'},
+      ]);
+      final result = const JsonPlaylistParser().parse(raw);
+      expect(result.entries.map((e) => (e.name, e.streamUrl)), [
+        ('[HD] CCTV-1 (线路A)', 'https://a.example.com/1.m3u8'),
+        ('[HD] CCTV-1 (线路B)', 'https://b.example.com/2.m3u8'),
+      ]);
+      expect(result.entries[0].httpHeaders, {'origin': 'https://a.example.com'});
+      expect(result.entries[1].httpHeaders, isEmpty);
+    });
   });
 }

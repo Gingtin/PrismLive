@@ -136,7 +136,7 @@ final List<AccountPlatform> accountPlatforms = [
     overseas: true,
     hintKey: 'soop_cookie_hint',
     tipKey: 'soop_cookie_tip',
-    website: Uri.https('www.sooplive.co.kr', '/'),
+    website: Uri.https('www.sooplive.com', '/'),
   ),
 ];
 

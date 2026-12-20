@@ -7,9 +7,9 @@ import 'package:live_store/live_store.dart';
 import 'package:pure_live/app/iptv_library.dart';
 import 'package:pure_live/app/services.dart';
 import 'package:pure_live/features/multiview/logic/multiview_session.dart';
-import 'package:pure_live/features/privacy/room_visibility.dart';
 import 'package:pure_live/features/search/search_history.dart';
 import 'package:pure_live/shared/backup/backup_iptv.dart';
+import 'package:pure_live/shared/privacy/room_visibility.dart';
 
 /// The one backup service of the pages (local files and WebDAV share it, so
 /// its "one restore at a time" lock covers both).

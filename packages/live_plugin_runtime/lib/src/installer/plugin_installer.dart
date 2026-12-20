@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:live_net/live_net.dart';
 import 'package:live_plugin_runtime/src/manifest/plugin_manifest.dart';
 import 'package:live_plugin_runtime/src/sandbox/plugin_security.dart';
@@ -15,7 +16,16 @@ final class PluginBundle {
 
   /// Parses a bundle from a raw JSON string (`{"manifest": {...}, "rules": {...}}`
   /// or `{"manifest": {...}, "script": "..."}`).
-  factory fromJsonString(String rawJson, {bool? userMarkedPrivate, bool allowUntrusted = false}) {
+  ///
+  /// External callers MUST leave [trustStoredAllowUntrusted] as `false` so an
+  /// untrusted bundle cannot self-declare `"allowUntrusted": true` to bypass
+  /// Ed25519 signature verification.
+  factory fromJsonString(
+    String rawJson, {
+    bool? userMarkedPrivate,
+    bool allowUntrusted = false,
+    bool trustStoredAllowUntrusted = false,
+  }) {
     final decoded = jsonDecode(rawJson);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Plugin bundle must be a JSON object');
@@ -38,11 +48,12 @@ final class PluginBundle {
       throw const FormatException('Plugin bundle must include "rules" object or "script" string');
     }
 
+    final storedUntrusted = trustStoredAllowUntrusted && (decoded['allowUntrusted'] as bool? ?? false);
     return PluginBundle(
       manifest: manifest,
       script: script,
       userMarkedPrivate: userMarkedPrivate ?? (decoded['userMarkedPrivate'] as bool?),
-      allowUntrusted: allowUntrusted || (decoded['allowUntrusted'] as bool? ?? false),
+      allowUntrusted: allowUntrusted || storedUntrusted,
     );
   }
 
@@ -115,6 +126,14 @@ final class DirectoryPluginStore implements PluginStore {
   final Directory directory;
 
   File _fileFor(String id) {
+    final normalized = id.trim().toLowerCase();
+    final safePrefix = normalized.replaceAll(RegExp(r'[^a-z0-9_\-]'), '_');
+    // Append a short SHA-256 suffix so IDs like `foo.bar` and `foo_bar` never collide.
+    final digest = crypto.sha256.convert(utf8.encode(normalized)).toString().substring(0, 12);
+    return File('${directory.path}${Platform.pathSeparator}${safePrefix}_$digest.prismplugin.json');
+  }
+
+  File _legacyFileFor(String id) {
     final safeId = id.trim().toLowerCase().replaceAll(RegExp(r'[^a-z0-9_\-]'), '_');
     return File('${directory.path}${Platform.pathSeparator}$safeId.prismplugin.json');
   }
@@ -122,7 +141,10 @@ final class DirectoryPluginStore implements PluginStore {
   @override
   Future<void> saveBundle(PluginBundle bundle) async {
     await directory.create(recursive: true);
-    await _fileFor(bundle.manifest.id).writeAsString(bundle.toJsonString(), flush: true);
+    final file = _fileFor(bundle.manifest.id);
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(bundle.toJsonString(), flush: true);
+    await tmp.rename(file.path);
   }
 
   @override
@@ -133,7 +155,7 @@ final class DirectoryPluginStore implements PluginStore {
       if (entity is! File || !entity.path.endsWith('.prismplugin.json')) continue;
       try {
         final raw = await entity.readAsString();
-        out.add(PluginBundle.fromJsonString(raw));
+        out.add(PluginBundle.fromJsonString(raw, trustStoredAllowUntrusted: true));
       } on Object {
         // Ignore corrupted plugin files rather than crashing startup.
       }
@@ -143,10 +165,14 @@ final class DirectoryPluginStore implements PluginStore {
 
   @override
   Future<bool> deleteBundle(String pluginId) async {
-    final file = _fileFor(pluginId);
-    if (!file.existsSync()) return false;
-    await file.delete();
-    return true;
+    var deleted = false;
+    for (final file in [_fileFor(pluginId), _legacyFileFor(pluginId)]) {
+      if (file.existsSync()) {
+        await file.delete();
+        deleted = true;
+      }
+    }
+    return deleted;
   }
 }
 
