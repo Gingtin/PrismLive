@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "xtask",
+    "crates/prism-core-types",
+    "crates/prism-net",
+    "crates/prism-core",
+    "crates/prism-danmaku",
+    "crates/prism-record",
+    "crates/prism-plugin",
+    "crates/prism-store",
+    "crates/prism-iptv",
+    "crates/prism-ffi",
+    "crates/prism-cli",
+]
+
+[workspace.package]
+version = "6.0.0-alpha.1"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+prism-core-types = { path = "crates/prism-core-types" }
+prism-core = { path = "crates/prism-core" }
+prism-danmaku = { path = "crates/prism-danmaku" }
+prism-net = { path = "crates/prism-net" }
+prism-plugin = { path = "crates/prism-plugin" }
+prism-record = { path = "crates/prism-record" }
+prism-store = { path = "crates/prism-store" }
+prism-iptv = { path = "crates/prism-iptv" }
+prism-ffi = { path = "crates/prism-ffi" }
+
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+bytes = "1.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+url = "2.5"
+flate2 = "1.0"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+sha2 = "0.10"
+hex = "0.4"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

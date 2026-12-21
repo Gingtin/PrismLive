@@ -1,0 +1,21 @@
+[package]
+name = "prism-record"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prism-core-types.workspace = true
+prism-net.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "prism-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prism-core-types.workspace = true
+prism-core.workspace = true
+prism-iptv.workspace = true
+prism-store.workspace = true
+prism-ffi.workspace = true
+serde_json.workspace = true

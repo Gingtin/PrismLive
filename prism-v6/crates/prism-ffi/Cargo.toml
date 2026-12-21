@@ -1,0 +1,25 @@
+[package]
+name = "prism-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+prism-core-types.workspace = true
+prism-core.workspace = true
+prism-danmaku.workspace = true
+prism-iptv.workspace = true
+prism-net.workspace = true
+prism-plugin.workspace = true
+prism-record.workspace = true
+prism-store.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

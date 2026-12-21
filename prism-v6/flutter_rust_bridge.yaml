@@ -1,0 +1,6 @@
+rust_input: crate::*
+rust_root: crates/prism-ffi
+dart_output: app/lib/bridge/generated
+c_output: app/ios/Runner/bridge_generated.h
+full_dep: true
+default_dart_async: true
