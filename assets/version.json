@@ -1,10 +1,10 @@
 {
-  "version": "5.6.6",
-  "build_number": 5145,
-  "version_num": 506065145,
-  "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
+  "version": "5.6.7",
+  "build_number": 5146,
+  "version_num": 506075146,
+  "version_desc": "- 合入 PrismLive v6 Rust-First 重构工作空间（prism-v6/）：包含 11 个独立 Rust 核心 crate（多品类泛媒体领域模型、SafeDnsResolver SSRF 防护、6 个 Tier-1 站点适配器、弹幕协议与 SimHash 去重、带 Token 回环中继与零拷贝录制、IPTV M3U/XMLTV、Ed25519 插件沙盒、SQLite WAL 存储与 v5 关注单向导入）及轻量 Apple HIG Flutter UI 薄壳。\n- 原有 v5 主应用、packages/、rust/purelive_core_rs、assets/releases.json 与现有 CI 工作流完整保留不变。\n- 本地验证：prism-v6 已通过 cargo run -p xtask -- check（fmt + clippy -D warnings + workspace tests）。",
   "prerelease": false,
-  "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6",
+  "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.7",
   "android_abis": [
     "arm64-v8a",
     "armeabi-v7a",
@@ -12,12 +12,12 @@
   ],
   "platforms": {
     "android": {
-      "version": "5.6.6",
-      "build_number": 5145,
-      "version_num": 506065145,
-      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
+      "version": "5.6.7",
+      "build_number": 5146,
+      "version_num": 506075146,
+      "version_desc": "- 合入 PrismLive v6 Rust-First 重构工作空间（prism-v6/）：包含 11 个独立 Rust 核心 crate（多品类泛媒体领域模型、SafeDnsResolver SSRF 防护、6 个 Tier-1 站点适配器、弹幕协议与 SimHash 去重、带 Token 回环中继与零拷贝录制、IPTV M3U/XMLTV、Ed25519 插件沙盒、SQLite WAL 存储与 v5 关注单向导入）及轻量 Apple HIG Flutter UI 薄壳。\n- 原有 v5 主应用、packages/、rust/purelive_core_rs、assets/releases.json 与现有 CI 工作流完整保留不变。\n- 本地验证：prism-v6 已通过 cargo run -p xtask -- check（fmt + clippy -D warnings + workspace tests）。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6",
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.7",
       "android_abis": [
         "arm64-v8a",
         "armeabi-v7a",
@@ -25,37 +25,37 @@
       ]
     },
     "windows": {
-      "version": "5.6.6",
-      "build_number": 5145,
-      "version_num": 506065145,
-      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
+      "version": "5.6.7",
+      "build_number": 5146,
+      "version_num": 506075146,
+      "version_desc": "- 合入 PrismLive v6 Rust-First 重构工作空间（prism-v6/）：包含 11 个独立 Rust 核心 crate（多品类泛媒体领域模型、SafeDnsResolver SSRF 防护、6 个 Tier-1 站点适配器、弹幕协议与 SimHash 去重、带 Token 回环中继与零拷贝录制、IPTV M3U/XMLTV、Ed25519 插件沙盒、SQLite WAL 存储与 v5 关注单向导入）及轻量 Apple HIG Flutter UI 薄壳。\n- 原有 v5 主应用、packages/、rust/purelive_core_rs、assets/releases.json 与现有 CI 工作流完整保留不变。\n- 本地验证：prism-v6 已通过 cargo run -p xtask -- check（fmt + clippy -D warnings + workspace tests）。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6",
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.7",
       "windows_msix_available": false
     },
     "linux": {
-      "version": "5.6.6",
-      "build_number": 5145,
-      "version_num": 506065145,
-      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
+      "version": "5.6.7",
+      "build_number": 5146,
+      "version_num": 506075146,
+      "version_desc": "- 合入 PrismLive v6 Rust-First 重构工作空间（prism-v6/）：包含 11 个独立 Rust 核心 crate（多品类泛媒体领域模型、SafeDnsResolver SSRF 防护、6 个 Tier-1 站点适配器、弹幕协议与 SimHash 去重、带 Token 回环中继与零拷贝录制、IPTV M3U/XMLTV、Ed25519 插件沙盒、SQLite WAL 存储与 v5 关注单向导入）及轻量 Apple HIG Flutter UI 薄壳。\n- 原有 v5 主应用、packages/、rust/purelive_core_rs、assets/releases.json 与现有 CI 工作流完整保留不变。\n- 本地验证：prism-v6 已通过 cargo run -p xtask -- check（fmt + clippy -D warnings + workspace tests）。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6"
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.7"
     },
     "macos": {
-      "version": "5.6.6",
-      "build_number": 5145,
-      "version_num": 506065145,
-      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
+      "version": "5.6.7",
+      "build_number": 5146,
+      "version_num": 506075146,
+      "version_desc": "- 合入 PrismLive v6 Rust-First 重构工作空间（prism-v6/）：包含 11 个独立 Rust 核心 crate（多品类泛媒体领域模型、SafeDnsResolver SSRF 防护、6 个 Tier-1 站点适配器、弹幕协议与 SimHash 去重、带 Token 回环中继与零拷贝录制、IPTV M3U/XMLTV、Ed25519 插件沙盒、SQLite WAL 存储与 v5 关注单向导入）及轻量 Apple HIG Flutter UI 薄壳。\n- 原有 v5 主应用、packages/、rust/purelive_core_rs、assets/releases.json 与现有 CI 工作流完整保留不变。\n- 本地验证：prism-v6 已通过 cargo run -p xtask -- check（fmt + clippy -D warnings + workspace tests）。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6"
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.7"
     },
     "ios": {
-      "version": "5.6.6",
-      "build_number": 5145,
-      "version_num": 506065145,
-      "version_desc": "- 源兼容性升级：IPTV 支持 rtmps/rtsps/srt、相对路径解析、#EXTHTTP 与管线全请求头保留、TVBox BOM 与注释剥离、CCTV-4K/8K 独立键保护、多协议 # 线路拆分、HLS Master 带宽/分辨率与深探、无 Range 重试、假 200 HTML 拦截、IPv6 熔断降级及粘性最近可用线路记忆。\n- 主流平台兼容：同步 SOOP .sooplive.com（保留 .co.kr 回退）；虎牙 FLV 支持 AVC/HEVC 双编码拆分；B 站访客蓝光及以上支持 play-gateway/master/url 有界尝试与回退；对齐 PR #331 弹幕等级规则。\n- Rust 原生底座与安全性能：修复直播流 30s 超时、FLV 半包与非 FLV 缓冲 OOM、写盘空转与中继 CORS；新增 Argon2id 与 HLS 切片器 C-ABI 导出；加固插件 Ed25519 信任锚、allowUntrusted 与 SSRF 防护；私密模式 PIN 异步校验与失败锁定落盘。\n- 稳定性与多语言：多画面接入硬解预算与淘汰降级；本地同步容错损坏行并支持墓碑清理；同步繁中与 12 个语言包缺键（3,874 键对齐），UI 门禁由 62 行降至 12 行。",
+      "version": "5.6.7",
+      "build_number": 5146,
+      "version_num": 506075146,
+      "version_desc": "- 合入 PrismLive v6 Rust-First 重构工作空间（prism-v6/）：包含 11 个独立 Rust 核心 crate（多品类泛媒体领域模型、SafeDnsResolver SSRF 防护、6 个 Tier-1 站点适配器、弹幕协议与 SimHash 去重、带 Token 回环中继与零拷贝录制、IPTV M3U/XMLTV、Ed25519 插件沙盒、SQLite WAL 存储与 v5 关注单向导入）及轻量 Apple HIG Flutter UI 薄壳。\n- 原有 v5 主应用、packages/、rust/purelive_core_rs、assets/releases.json 与现有 CI 工作流完整保留不变。\n- 本地验证：prism-v6 已通过 cargo run -p xtask -- check（fmt + clippy -D warnings + workspace tests）。",
       "prerelease": false,
-      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.6"
+      "download_url": "https://github.com/Gingtin/PrismLive/releases/tag/v5.6.7"
     }
   },
   "windows_msix_available": false
