@@ -1,8 +1,8 @@
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import '../models/prism_models.dart';
-import '../theme/apple_hig_theme.dart';
+import '../theme/prism_spring.dart';
+import '../theme/prism_theme.dart';
 
 class ChannelEpgItem {
   const ChannelEpgItem({
@@ -24,7 +24,7 @@ class ChannelEpgItem {
   final ContentRating contentRating;
 }
 
-/// Apple HIG IPTV & EPG Channel Guide respecting NSFW and TV safe-lock policy.
+/// Optical IPTV & XMLTV EPG guide honoring private-space & TV safe-lock policy.
 class ChannelsScreen extends StatefulWidget {
   const ChannelsScreen({
     super.key,
@@ -46,7 +46,7 @@ class ChannelsScreen extends StatefulWidget {
 class _ChannelsScreenState extends State<ChannelsScreen> {
   String _selectedGroup = '全部';
 
-  static const _groups = ['全部', '央视', '4K 超高清', '纪录与慢直播', '自定义外部源'];
+  static const _groups = ['全部', '央视', '4K 超高清', '纪录与慢直播', '自定义私密源'];
 
   static const _channels = [
     ChannelEpgItem(
@@ -67,18 +67,18 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
     ),
     ChannelEpgItem(
       id: 'scenic_alps',
-      name: 'Alps Rail 24/7 Live',
+      name: '阿尔卑斯慢直播 24/7',
       group: '纪录与慢直播',
       nowTitle: '伯尔尼纳快车实时车头视角',
-      nextTitle: '全天候慢直播',
+      nextTitle: '全天候风景流',
       progress: 0.80,
     ),
     ChannelEpgItem(
       id: 'private_ext_1',
-      name: 'External Adult Test Feed',
-      group: '自定义外部源',
-      nowTitle: 'Private M3U Test Channel',
-      nextTitle: 'Loop Test',
+      name: '自用加密订阅频道',
+      group: '自定义私密源',
+      nowTitle: '私密 M3U 测试源',
+      nextTitle: '加密循环流',
       progress: 0.50,
       contentRating: ContentRating.nsfw,
     ),
@@ -96,136 +96,178 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
     final channels = _visibleChannels;
-    return Align(
-      alignment: Alignment.topCenter,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 880),
-        child: ListView(
-          key: const PageStorageKey<String>('channels_scroll'),
-          padding: const EdgeInsets.all(20),
-          children: [
-            Text('电视频道 · EPG', style: Theme.of(context).textTheme.headlineMedium),
-            const SizedBox(height: 12),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: _groups.map((g) {
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: Text(g),
-                      selected: g == _selectedGroup,
-                      selectedColor:
-                          AppleHigTheme.accentBlue.withValues(alpha: 0.16),
-                      onSelected: (_) => setState(() => _selectedGroup = g),
+
+    return ListView(
+      key: const PageStorageKey<String>('channels_v3_scroll'),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 140),
+      children: [
+        Text('电视频道 · EPG', style: Theme.of(context).textTheme.headlineMedium),
+        const SizedBox(height: 14),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (final g in _groups) ...[
+                ExpressivePressable(
+                  pressedScale: 0.94,
+                  onTap: () => setState(() => _selectedGroup = g),
+                  child: Container(
+                    height: 32,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: g == _selectedGroup
+                          ? p.pillActiveBg
+                          : p.pillIdleBg,
+                      borderRadius:
+                          BorderRadius.circular(PrismTheme.pillRadius),
                     ),
-                  );
-                }).toList(),
-              ),
-            ),
-            const SizedBox(height: 16),
-            if (channels.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 48),
-                child: Column(
-                  children: [
-                    Icon(
-                      widget.isTvMode
-                          ? CupertinoIcons.lock_shield_fill
-                          : CupertinoIcons.eye_slash,
-                      size: 38,
-                      color: AppleHigTheme.warmAmber,
+                    child: Text(
+                      g,
+                      style: TextStyle(
+                        color: g == _selectedGroup
+                            ? p.pillActiveFg
+                            : p.pillIdleFg,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
-                    const SizedBox(height: 12),
-                    Text(
-                      widget.isTvMode
-                          ? '客厅 TV 安全锁已隐藏受限外部源'
-                          : '当前分组内容受 NSFW 策略隐藏',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      widget.isTvMode
-                          ? '如需测试自用源，请在非 TV 环境下关闭安全锁预览'
-                          : '可在「设置 → 内容与隐私」中按需开启自用 NSFW 外部源显示',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                    const SizedBox(height: 16),
-                    FilledButton.tonalIcon(
-                      onPressed: widget.onOpenSettings,
-                      icon: const Icon(CupertinoIcons.settings, size: 16),
-                      label: const Text('前往隐私设置'),
-                    ),
-                  ],
+                  ),
                 ),
-              )
-            else
-              ...channels.map((ch) {
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: Card(
-                    child: ListTile(
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 10,
+                const SizedBox(width: 8),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (channels.isEmpty)
+          PrismOpticalSurface(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              children: [
+                Icon(Icons.lock_outline_rounded, size: 34, color: p.warnAmber),
+                const SizedBox(height: 10),
+                Text(
+                  widget.isTvMode ? '客厅电视安全锁已隐藏私密订阅' : '当前分组受私密空间策略隐藏',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '可在「片库 → 私密空间」中解锁后查看，切后台自动隐身。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                ),
+                const SizedBox(height: 14),
+                ExpressivePressable(
+                  onTap: widget.onOpenSettings,
+                  child: Container(
+                    height: 38,
+                    padding: const EdgeInsets.symmetric(horizontal: 18),
+                    decoration: BoxDecoration(
+                      color: p.pillActiveBg,
+                      borderRadius:
+                          BorderRadius.circular(PrismTheme.pillRadius),
+                    ),
+                    child: Text(
+                      '前往片库设置',
+                      style: TextStyle(
+                        color: p.pillActiveFg,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
                       ),
-                      leading: Container(
-                        width: 44,
-                        height: 44,
-                        decoration: BoxDecoration(
-                          color:
-                              AppleHigTheme.accentBlue.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: const Icon(
-                          CupertinoIcons.tv,
-                          color: AppleHigTheme.accentBlue,
-                        ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          for (final ch in channels) ...[
+            ExpressivePressable(
+              onTap: () => widget.onOpenChannel(
+                LiveCardItem(
+                  platformId: 'iptv',
+                  roomId: ch.id,
+                  title: '${ch.name} · ${ch.nowTitle}',
+                  creatorName: ch.group,
+                  domain: ContentDomainKind.liveTv,
+                  aspect: AspectProfile.landscape16x9,
+                  contentRating: ch.contentRating,
+                  platformLabel: 'IPTV',
+                ),
+              ),
+              child: PrismOpticalSurface(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(14),
                       ),
-                      title: Text(
-                        ch.name,
-                        style: Theme.of(context).textTheme.titleMedium,
+                      child: Icon(
+                        Icons.live_tv_rounded,
+                        size: 20,
+                        color: p.textPrimary,
                       ),
-                      subtitle: Column(
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const SizedBox(height: 4),
-                          Text('正在播出：${ch.nowTitle}'),
-                          const SizedBox(height: 6),
+                          Text(
+                            ch.name,
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            '正在播出：${ch.nowTitle}',
+                            style: TextStyle(
+                              color: p.textMuted,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
                           ClipRRect(
-                            borderRadius: BorderRadius.circular(4),
+                            borderRadius: BorderRadius.circular(99),
                             child: LinearProgressIndicator(
                               value: ch.progress,
-                              minHeight: 4,
+                              minHeight: 3,
+                              backgroundColor: p.pillIdleBg,
+                              valueColor: AlwaysStoppedAnimation(
+                                p.pillActiveBg,
+                              ),
                             ),
                           ),
                           const SizedBox(height: 4),
                           Text(
                             '即将播出：${ch.nextTitle}',
-                            style: Theme.of(context).textTheme.bodySmall,
+                            style: TextStyle(color: p.textMuted, fontSize: 12),
                           ),
                         ],
                       ),
-                      onTap: () => widget.onOpenChannel(
-                        LiveCardItem(
-                          platformId: 'iptv',
-                          roomId: ch.id,
-                          title: '${ch.name} · ${ch.nowTitle}',
-                          creatorName: ch.group,
-                          domain: ContentDomainKind.liveTv,
-                          aspect: AspectProfile.landscape16x9,
-                          contentRating: ch.contentRating,
-                        ),
-                      ),
                     ),
-                  ),
-                );
-              }),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
           ],
-        ),
-      ),
+      ],
     );
   }
 }

@@ -23,7 +23,17 @@ enum ContentRating {
   nsfw,
 }
 
-/// Persisted user privacy/content filter policy (default: NSFW off, TV safe lock on).
+/// Visual artwork preset rendered procedurally until live thumbnails load.
+enum ArtworkScene {
+  auroraMountain,
+  verticalSilk,
+  vinylSpotlight,
+  esportsArena,
+  alpineRail,
+  privateVault,
+}
+
+/// Persisted user privacy/content filter policy (default: private space off, TV safe lock on).
 class ContentFilterPolicy {
   const ContentFilterPolicy({
     this.allowMature = true,
@@ -96,6 +106,12 @@ class LiveCardItem {
     this.contentRating = ContentRating.general,
     this.isLive = true,
     this.viewerLabel = '',
+    this.platformLabel = '',
+    this.specBadge = '原画 60fps',
+    this.accentColorValue = 0xFF38BDF8,
+    this.streamUrl,
+    this.isFollowed = true,
+    this.scene,
   });
 
   final String platformId;
@@ -107,4 +123,72 @@ class LiveCardItem {
   final ContentRating contentRating;
   final bool isLive;
   final String viewerLabel;
+  final String platformLabel;
+  final String specBadge;
+  final int accentColorValue;
+  final String? streamUrl;
+  final bool isFollowed;
+  final ArtworkScene? scene;
+
+  String get displayPlatform =>
+      platformLabel.isNotEmpty ? platformLabel : platformId.toUpperCase();
+
+  ArtworkScene get resolvedScene {
+    if (scene != null) return scene!;
+    if (contentRating == ContentRating.nsfw) return ArtworkScene.privateVault;
+    switch (domain) {
+      case ContentDomainKind.travelOutdoor:
+        return ArtworkScene.auroraMountain;
+      case ContentDomainKind.danceStage:
+        return ArtworkScene.verticalSilk;
+      case ContentDomainKind.musicPerformance:
+      case ContentDomainKind.talkPodcast:
+        return ArtworkScene.vinylSpotlight;
+      case ContentDomainKind.gamingEsports:
+        return ArtworkScene.esportsArena;
+      case ContentDomainKind.slowLive:
+      case ContentDomainKind.liveTv:
+        return ArtworkScene.alpineRail;
+      case ContentDomainKind.custom:
+        return aspect == AspectProfile.portrait9x16
+            ? ArtworkScene.verticalSilk
+            : ArtworkScene.auroraMountain;
+    }
+  }
+
+  LiveCardItem copyWith({
+    String? platformId,
+    String? roomId,
+    String? title,
+    String? creatorName,
+    ContentDomainKind? domain,
+    AspectProfile? aspect,
+    ContentRating? contentRating,
+    bool? isLive,
+    String? viewerLabel,
+    String? platformLabel,
+    String? specBadge,
+    int? accentColorValue,
+    String? streamUrl,
+    bool? isFollowed,
+    ArtworkScene? scene,
+  }) {
+    return LiveCardItem(
+      platformId: platformId ?? this.platformId,
+      roomId: roomId ?? this.roomId,
+      title: title ?? this.title,
+      creatorName: creatorName ?? this.creatorName,
+      domain: domain ?? this.domain,
+      aspect: aspect ?? this.aspect,
+      contentRating: contentRating ?? this.contentRating,
+      isLive: isLive ?? this.isLive,
+      viewerLabel: viewerLabel ?? this.viewerLabel,
+      platformLabel: platformLabel ?? this.platformLabel,
+      specBadge: specBadge ?? this.specBadge,
+      accentColorValue: accentColorValue ?? this.accentColorValue,
+      streamUrl: streamUrl ?? this.streamUrl,
+      isFollowed: isFollowed ?? this.isFollowed,
+      scene: scene ?? this.scene,
+    );
+  }
 }

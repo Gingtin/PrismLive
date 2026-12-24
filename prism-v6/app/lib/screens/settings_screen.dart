@@ -1,9 +1,12 @@
 import 'dart:convert';
-import 'package:flutter/cupertino.dart';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/prism_models.dart';
-import '../theme/apple_hig_theme.dart';
+import '../theme/prism_spring.dart';
+import '../theme/prism_theme.dart';
+import 'channels_screen.dart';
 
 enum NetworkProxyPreset {
   transparent('透明网关兼容', '自动放行 198.18.0.0/15 Fake-IP，同时拦截内网 SSRF'),
@@ -20,19 +23,22 @@ class IptvSubscription {
     required this.name,
     required this.m3uUrl,
     this.epgUrl = '',
-    this.isNsfw = false,
+    this.isPrivate = false,
   });
 
   final String name;
   final String m3uUrl;
   final String epgUrl;
-  final bool isNsfw;
+  final bool isPrivate;
 }
 
-/// Modern Apple HIG Inset Grouped Settings screen.
-/// Centered max-width reading measure on desktop/macOS, theme mode control,
-/// optional NSFW controls, TV safe lock, interactive network proxy, IPTV M3U/XMLTV
-/// subscription manager, and validated v5 JSON backup import sheet.
+/// Studio & Vault screen ("片库与中继"):
+/// - Zero-copy recording telemetry card (FLV / fMP4 / MPEG-TS)
+/// - Encrypted site passports & official HTTPS WebView verification sheet
+/// - IPTV EPG guide shortcut & subscription manager
+/// - 3-way flagship aesthetic switcher (暗曜棱镜 / 流光莫奈 / 极昼钛白)
+/// - Network SSRF/proxy presets & v5 streaming backup import
+/// - Stealth Private Space unlock toggle with TV safe lock & pixel lattice veil
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -42,6 +48,13 @@ class SettingsScreen extends StatefulWidget {
     required this.onThemeModeChanged,
     required this.onPolicyChanged,
     required this.onTvModePreviewChanged,
+    this.aesthetic = PrismAesthetic.obsidianCinema,
+    this.onAestheticChanged,
+    this.activeRecordings = const [],
+    this.onOpenChannel,
+    this.onTriggerBackupImport,
+    this.onNotify,
+    this.onProxyPresetChanged,
   });
 
   final ContentFilterPolicy policy;
@@ -50,6 +63,13 @@ class SettingsScreen extends StatefulWidget {
   final ValueChanged<ThemeMode> onThemeModeChanged;
   final ValueChanged<ContentFilterPolicy> onPolicyChanged;
   final ValueChanged<bool> onTvModePreviewChanged;
+  final PrismAesthetic aesthetic;
+  final ValueChanged<PrismAesthetic>? onAestheticChanged;
+  final List<String> activeRecordings;
+  final ValueChanged<LiveCardItem>? onOpenChannel;
+  final VoidCallback? onTriggerBackupImport;
+  final ValueChanged<String>? onNotify;
+  final ValueChanged<NetworkProxyPreset>? onProxyPresetChanged;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -65,590 +85,887 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ),
   ];
 
-  void _showNetworkSheet() {
+  void _openPassportSheet(String platformHint) {
+    final p = PrismPalette.of(context);
     showModalBottomSheet<void>(
       context: context,
-      showDragHandle: true,
+      backgroundColor: Colors.transparent,
       builder: (ctx) => SafeArea(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('网络与透明网关防护', style: Theme.of(ctx).textTheme.titleMedium),
-              const SizedBox(height: 6),
-              Text(
-                'Rust SafeDnsResolver 已开启 DNS 固定校验，拦截 127.0.0.0/8、RFC1918、CGNAT 与 IPv4 兼容 IPv6 绕过。',
-                style: Theme.of(ctx).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 12),
-              ...NetworkProxyPreset.values.map((preset) {
-                final selected = preset == _proxyPreset;
-                return ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(preset.label),
-                  subtitle: Text(preset.description),
-                  trailing: selected
-                      ? const Icon(
-                          CupertinoIcons.check_mark_circled_solid,
-                          color: AppleHigTheme.accentBlue,
-                        )
-                      : null,
-                  onTap: () {
-                    setState(() => _proxyPreset = preset);
-                    Navigator.of(ctx).pop();
-                  },
-                );
-              }),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _showIptvSubscriptionSheet() {
-    final nameCtrl = TextEditingController();
-    final m3uCtrl = TextEditingController();
-    final epgCtrl = TextEditingController();
-    var markNsfw = false;
-
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              20,
-              4,
-              20,
-              MediaQuery.viewInsetsOf(ctx).bottom + 20,
-            ),
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+          child: PrismOpticalSurface(
+            color: p.sheet,
+            radius: PrismTheme.sheetRadius,
+            elevatedShadow: true,
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                _SheetHandle(color: p.textMuted),
+                const SizedBox(height: 14),
                 Text(
-                  'IPTV 订阅源管理 (M3U / XMLTV)',
-                  style: Theme.of(ctx).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 10),
-                if (_subscriptions.isNotEmpty)
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 150),
-                    child: ListView.separated(
-                      shrinkWrap: true,
-                      itemCount: _subscriptions.length,
-                      separatorBuilder: (_, __) => const Divider(height: 1),
-                      itemBuilder: (_, idx) {
-                        final sub = _subscriptions[idx];
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            sub.isNsfw ? '${sub.name} (NSFW)' : sub.name,
-                          ),
-                          subtitle: Text(
-                            sub.m3uUrl,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: IconButton(
-                            icon: const Icon(
-                              CupertinoIcons.trash,
-                              size: 16,
-                              color: AppleHigTheme.liveCrimson,
-                            ),
-                            onPressed: () {
-                              setState(() => _subscriptions.removeAt(idx));
-                              setSheetState(() {});
-                            },
-                          ),
-                        );
-                      },
-                    ),
+                  '官方 WebView 通行证验证',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
                   ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '订阅名称',
-                    hintText: '例如：家庭局域网组播 / 自建 IPTV',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: m3uCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'M3U / M3U8 订阅地址',
-                    hintText: 'https://.../playlist.m3u',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: epgCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'XMLTV EPG 地址（可选）',
-                    hintText: 'https://.../epg.xml',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('标记为 NSFW 外部源'),
-                  subtitle: const Text('开启后自动遵循 NSFW 开关与 TV 客厅安全锁'),
-                  value: markNsfw,
-                  onChanged: (v) => setSheetState(() => markNsfw = v),
-                ),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: () {
-                      final name = nameCtrl.text.trim();
-                      final url = m3uCtrl.text.trim();
-                      if (name.isEmpty ||
-                          (!url.startsWith('http://') &&
-                              !url.startsWith('https://'))) {
-                        return;
-                      }
-                      setState(() {
-                        _subscriptions.add(
-                          IptvSubscription(
-                            name: name,
-                            m3uUrl: url,
-                            epgUrl: epgCtrl.text.trim(),
-                            isNsfw: markNsfw,
-                          ),
-                        );
-                      });
-                      Navigator.of(ctx).pop();
-                    },
-                    child: const Text('添加订阅源'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _showV5ImportSheet() {
-    final jsonCtrl = TextEditingController();
-    String? errorMsg;
-
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              20,
-              4,
-              20,
-              MediaQuery.viewInsetsOf(ctx).bottom + 20,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '导入 PureLive / PrismLive v5 关注备份',
-                  style: Theme.of(ctx).textTheme.titleMedium,
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '粘贴 v5 导出的 JSON 数组或备份对象，Rust `prism_store::import_v5_follows_json` 将自动归类至多元垂类 Space。',
-                  style: Theme.of(ctx).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: jsonCtrl,
-                  minLines: 4,
-                  maxLines: 7,
-                  decoration: InputDecoration(
-                    hintText:
-                        '[{"siteId":"bilibili","roomId":"21452505","userName":"民谣拾光"}]',
-                    border: const OutlineInputBorder(),
-                    errorText: errorMsg,
+                  '将在 $platformHint 官方 HTTPS 域名完成本人登录或地区确认；会话 Cookie 仅通过 XChaCha20-Poly1305 加密落盘本机。',
+                  style: TextStyle(
+                    color: p.textMuted,
+                    fontSize: 12.5,
+                    height: 1.45,
                   ),
                 ),
-                const SizedBox(height: 12),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    icon: const Icon(CupertinoIcons.arrow_down_doc_fill,
-                        size: 16),
-                    label: const Text('校验并导入至 SQLite WAL'),
-                    onPressed: () {
-                      final raw = jsonCtrl.text.trim();
-                      if (raw.isEmpty) {
-                        setSheetState(() => errorMsg = '请先粘贴 v5 备份 JSON 内容');
-                        return;
-                      }
-                      try {
-                        final decoded = jsonDecode(raw);
-                        final count = decoded is List
-                            ? decoded.length
-                            : (decoded is Map && decoded['follows'] is List)
-                                ? (decoded['follows'] as List).length
-                                : -1;
-                        if (count < 0) {
-                          setSheetState(
-                            () => errorMsg = 'JSON 结构不匹配：需为数组或含 follows 字段的对象',
-                          );
-                          return;
-                        }
-                        Navigator.of(ctx).pop();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            behavior: SnackBarBehavior.floating,
-                            content: Text(
-                              '校验通过：识别到 $count 条 v5 关注记录，已准备写入 Rust PrismStore',
-                            ),
-                          ),
-                        );
-                      } on FormatException catch (e) {
-                        setSheetState(() => errorMsg = 'JSON 格式错误：${e.message}');
-                      }
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Align(
-      alignment: Alignment.topCenter,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
-        child: ListView(
-          key: const PageStorageKey<String>('settings_scroll'),
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
-          children: [
-            Text(
-              '设置',
-              style: Theme.of(context).textTheme.headlineMedium,
-            ),
-            const SizedBox(height: 20),
-            const _SectionHeader(title: '外观与显示'),
-            _InsetGroup(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: p.pillIdleBg,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: p.specularBorder),
                   ),
                   child: Row(
                     children: [
-                      Container(
-                        width: 30,
-                        height: 30,
-                        decoration: BoxDecoration(
-                          color:
-                              AppleHigTheme.accentBlue.withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: const Icon(
-                          CupertinoIcons.paintbrush_fill,
-                          size: 16,
-                          color: AppleHigTheme.accentBlue,
-                        ),
+                      Icon(
+                        Icons.verified_user_outlined,
+                        size: 18,
+                        color: p.okGreen,
                       ),
-                      const SizedBox(width: 12),
+                      const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          '主题外观',
-                          style: Theme.of(context).textTheme.titleMedium,
+                          'TLS 严格校验 · 域名白名单隔离 · 永不上传云端',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-                      CupertinoSlidingSegmentedControl<ThemeMode>(
-                        groupValue: widget.themeMode,
-                        children: const {
-                          ThemeMode.system: Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 8),
-                            child: Text('自动', style: TextStyle(fontSize: 12)),
-                          ),
-                          ThemeMode.light: Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 8),
-                            child: Text('浅色', style: TextStyle(fontSize: 12)),
-                          ),
-                          ThemeMode.dark: Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 8),
-                            child: Text('深色', style: TextStyle(fontSize: 12)),
-                          ),
-                        },
-                        onValueChanged: (mode) {
-                          if (mode != null) widget.onThemeModeChanged(mode);
-                        },
                       ),
                     ],
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 22),
-            const _SectionHeader(title: '内容与隐私（多垂类 / NSFW 可选）'),
-            _InsetGroup(
-              children: [
-                _SwitchRow(
-                  icon: CupertinoIcons.eye,
-                  iconColor: AppleHigTheme.liveCrimson,
-                  title: '允许显示 NSFW 内容',
-                  subtitle: '默认关闭；仅对自用外部源或标记为 NSFW 的空间生效',
-                  value: widget.policy.allowNsfw,
-                  onChanged: (v) => widget.onPolicyChanged(
-                    widget.policy.copyWith(allowNsfw: v),
+                const SizedBox(height: 14),
+                ExpressivePressable(
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    widget.onNotify?.call('已模拟保存 $platformHint 加密通行证');
+                  },
+                  child: Container(
+                    height: 44,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.pillActiveBg,
+                      borderRadius:
+                          BorderRadius.circular(PrismTheme.pillRadius),
+                    ),
+                    child: Text(
+                      '打开官方验证页并加密保存',
+                      style: TextStyle(
+                        color: p.pillActiveFg,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
                   ),
                 ),
-                const Divider(height: 1, indent: 52),
-                _SwitchRow(
-                  icon: CupertinoIcons.sparkles,
-                  iconColor: AppleHigTheme.warmAmber,
-                  title: 'NSFW 封面默认高斯模糊',
-                  subtitle: '信息流中自动模糊敏感封面，轻触后才显示',
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openNetworkSheet() {
+    final p = PrismPalette.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+          child: PrismOpticalSurface(
+            color: p.sheet,
+            radius: PrismTheme.sheetRadius,
+            elevatedShadow: true,
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _SheetHandle(color: p.textMuted),
+                const SizedBox(height: 14),
+                Text(
+                  '网络与 SSRF 防护策略',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Rust SafeDnsResolver 已启用解析绑定，拦截内网、回环及异常跳转地址。',
+                  style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                ),
+                const SizedBox(height: 12),
+                for (final preset in NetworkProxyPreset.values) ...[
+                  ExpressivePressable(
+                    pressedScale: 0.98,
+                    onTap: () {
+                      setState(() => _proxyPreset = preset);
+                      widget.onProxyPresetChanged?.call(preset);
+                      Navigator.of(ctx).pop();
+                      widget.onNotify?.call('网络策略已切换：${preset.label}');
+                    },
+                    child: Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: preset == _proxyPreset
+                            ? p.cardElevated
+                            : p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: preset == _proxyPreset
+                              ? p.specularTop
+                              : p.specularBorder,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  preset.label,
+                                  style: TextStyle(
+                                    color: p.textPrimary,
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  preset.description,
+                                  style: TextStyle(
+                                    color: p.textMuted,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (preset == _proxyPreset)
+                            Icon(
+                              Icons.check_circle_rounded,
+                              size: 18,
+                              color: p.pillActiveBg,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openChannelsSheet() {
+    final p = PrismPalette.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+          child: SizedBox(
+            height: MediaQuery.sizeOf(ctx).height * 0.72,
+            child: PrismOpticalSurface(
+              color: p.canvas,
+              radius: PrismTheme.sheetRadius,
+              elevatedShadow: true,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(PrismTheme.sheetRadius),
+                child: ChannelsScreen(
+                  policy: widget.policy,
+                  isTvMode: widget.isTvMode,
+                  onOpenChannel: (item) {
+                    Navigator.of(ctx).pop();
+                    widget.onOpenChannel?.call(item);
+                  },
+                  onOpenSettings: () => Navigator.of(ctx).pop(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openBackupImportSheet() {
+    final p = PrismPalette.of(context);
+    final ctrl = TextEditingController();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            10,
+            0,
+            10,
+            MediaQuery.viewInsetsOf(ctx).bottom + 10,
+          ),
+          child: PrismOpticalSurface(
+            color: p.sheet,
+            radius: PrismTheme.sheetRadius,
+            elevatedShadow: true,
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _SheetHandle(color: p.textMuted),
+                const SizedBox(height: 14),
+                Text(
+                  'v5 备份流式导入',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '支持粘贴 JSON 数组或 { "follows": [...] }，Rust 事务批量导入并实时推送顶栏进度流。',
+                  style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ctrl,
+                  maxLines: 3,
+                  style: TextStyle(color: p.textPrimary, fontSize: 12.5),
+                  decoration: InputDecoration(
+                    hintText: '留空可直接体验模拟流式迁移进度',
+                    hintStyle: TextStyle(color: p.textMuted),
+                    filled: true,
+                    fillColor: p.pillIdleBg,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ExpressivePressable(
+                  onTap: () {
+                    final raw = ctrl.text.trim();
+                    if (raw.isNotEmpty) {
+                      try {
+                        jsonDecode(raw);
+                      } on FormatException {
+                        widget.onNotify?.call('JSON 格式有误，请检查后重试');
+                        return;
+                      }
+                    }
+                    Navigator.of(ctx).pop();
+                    widget.onTriggerBackupImport?.call();
+                  },
+                  child: Container(
+                    height: 44,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.pillActiveBg,
+                      borderRadius:
+                          BorderRadius.circular(PrismTheme.pillRadius),
+                    ),
+                    child: Text(
+                      '开始流式导入',
+                      style: TextStyle(
+                        color: p.pillActiveFg,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _togglePrivateSpace() {
+    HapticFeedback.mediumImpact();
+    final next = !widget.policy.allowNsfw;
+    widget.onPolicyChanged(widget.policy.copyWith(allowNsfw: next));
+    widget.onNotify?.call(
+      next ? '私密空间已解锁 · 顶栏可一键隐身' : '私密空间已清屏锁定',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final topPad = MediaQuery.paddingOf(context).top;
+    final recCount =
+        widget.activeRecordings.isEmpty ? 1 : widget.activeRecordings.length;
+
+    return ListView(
+      key: const PageStorageKey<String>('vault_v3_scroll'),
+      padding: EdgeInsets.fromLTRB(16, topPad + 16, 16, 168),
+      children: [
+        // Editorial header
+        Text(
+          'STUDIO & VAULT',
+          style: TextStyle(
+            color: p.textMuted,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.6,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          '片库与中继',
+          style: Theme.of(context).textTheme.headlineMedium,
+        ),
+        const SizedBox(height: 18),
+
+        // 1. Flagship Aesthetic Switcher Card
+        PrismOpticalSurface(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.palette_outlined, size: 17, color: p.textPrimary),
+                  const SizedBox(width: 8),
+                  Text(
+                    '视觉基调',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  for (final item in PrismAesthetic.values) ...[
+                    Expanded(
+                      child: ExpressivePressable(
+                        pressedScale: 0.94,
+                        onTap: () => widget.onAestheticChanged?.call(item),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 180),
+                          height: 40,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: widget.aesthetic == item
+                                ? p.pillActiveBg
+                                : p.pillIdleBg,
+                            borderRadius:
+                                BorderRadius.circular(PrismTheme.pillRadius),
+                          ),
+                          child: Text(
+                            item.label,
+                            style: TextStyle(
+                              color: widget.aesthetic == item
+                                  ? p.pillActiveFg
+                                  : p.pillIdleFg,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (item != PrismAesthetic.values.last)
+                      const SizedBox(width: 8),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 2. Zero-Copy Recording Telemetry Card
+        PrismOpticalSurface(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: p.liveRed,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '零拷贝录制舱',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '$recCount 路就绪 · 0% 重编码',
+                    style: TextStyle(
+                      color: p.textMuted,
+                      fontSize: 11.5,
+                      fontFeatures: PrismTheme.tabularFeatures,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: p.pillIdleBg,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '深夜黑胶木吉他不插电 · 民谣拾光',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            'FLV 直写 · 00:24:16 · 648 MB · 8.4 Mbps',
+                            style: TextStyle(
+                              color: p.textMuted,
+                              fontSize: 11.5,
+                              fontFeatures: PrismTheme.tabularFeatures,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ExpressivePressable(
+                      pressedScale: 0.92,
+                      onTap: () => widget.onNotify?.call('已完成无损分片归档'),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.cardElevated,
+                          borderRadius:
+                              BorderRadius.circular(PrismTheme.pillRadius),
+                          border: Border.all(color: p.specularBorder),
+                        ),
+                        child: Text(
+                          '切分',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 3. Encrypted Passports Card
+        PrismOpticalSurface(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    '站点通行证（本机加密）',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => _openPassportSheet('Bilibili / Niconico'),
+                    child: Text(
+                      '添加账号',
+                      style: TextStyle(
+                        color: p.textMuted,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        decoration: TextDecoration.underline,
+                        decorationColor: p.textMuted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _PassportRow(
+                dotColor: p.okGreen,
+                title: 'Niconico · Bilibili · Twitch',
+                trailing: '会话保活正常',
+                onTap: () => _openPassportSheet('Niconico'),
+              ),
+              const SizedBox(height: 8),
+              _PassportRow(
+                dotColor: p.warnAmber,
+                title: '海外地区验证站点通行证',
+                trailing: '打开验证 →',
+                highlightColor: p.warnAmber,
+                onTap: () => _openPassportSheet('CHZZK'),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 4. Quick Utility Grid: IPTV EPG + Network + v5 Migration
+        Row(
+          children: [
+            Expanded(
+              child: ExpressivePressable(
+                onTap: _openChannelsSheet,
+                child: PrismOpticalSurface(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.live_tv_rounded,
+                        size: 20,
+                        color: p.textPrimary,
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        'IPTV 与节目单',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${_subscriptions.length} 个订阅源 · EPG',
+                        style: TextStyle(color: p.textMuted, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: ExpressivePressable(
+                onTap: _openBackupImportSheet,
+                child: PrismOpticalSurface(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.bolt_rounded,
+                        size: 20,
+                        color: p.textPrimary,
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        'v5 备份迁移',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '事务写入 · 进度流',
+                        style: TextStyle(color: p.textMuted, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+
+        // 5. Network & SSRF Preset Row
+        ExpressivePressable(
+          onTap: _openNetworkSheet,
+          child: PrismOpticalSurface(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Icon(Icons.shield_outlined, size: 20, color: p.textPrimary),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '网络防护 · ${_proxyPreset.label}',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _proxyPreset.description,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: p.textMuted, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, color: p.textMuted),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 6. Stealth Private Space Vault Card
+        PrismOpticalSurface(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '私密空间（生物识别保护）',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          widget.policy.allowNsfw
+                              ? '已解锁 · 顶栏支持一键隐身，切后台自动锁定'
+                              : '默认零痕迹隐藏 · 客厅电视模式永久硬锁',
+                          style: TextStyle(color: p.textMuted, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  ExpressivePressable(
+                    pressedScale: 0.92,
+                    onTap: _togglePrivateSpace,
+                    child: Container(
+                      height: 36,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: widget.policy.allowNsfw
+                            ? p.liveRed
+                            : p.pillActiveBg,
+                        borderRadius:
+                            BorderRadius.circular(PrismTheme.pillRadius),
+                      ),
+                      child: Text(
+                        widget.policy.allowNsfw ? '立即隐身' : '解锁',
+                        style: TextStyle(
+                          color: widget.policy.allowNsfw
+                              ? Colors.white
+                              : p.pillActiveFg,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (widget.policy.allowNsfw) ...[
+                const SizedBox(height: 12),
+                Divider(color: p.divider, height: 1),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '像素晶格防窥遮罩',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '零模糊开销保护封面，轻点后才揭开',
+                    style: TextStyle(color: p.textMuted, fontSize: 12),
+                  ),
                   value: widget.policy.blurNsfwThumbnails,
-                  onChanged: widget.policy.allowNsfw
-                      ? (v) => widget.onPolicyChanged(
-                            widget.policy.copyWith(blurNsfwThumbnails: v),
-                          )
-                      : null,
-                ),
-                const Divider(height: 1, indent: 52),
-                _SwitchRow(
-                  icon: CupertinoIcons.tv,
-                  iconColor: AppleHigTheme.accentBlue,
-                  title: '客厅 TV 安全锁',
-                  subtitle: '开启后在 TV 端强制隐藏全部 NSFW 内容与空间',
-                  value: widget.policy.tvSafeLock,
                   onChanged: (v) => widget.onPolicyChanged(
-                    widget.policy.copyWith(tvSafeLock: v),
+                    widget.policy.copyWith(blurNsfwThumbnails: v),
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 22),
-            const _SectionHeader(title: '外部插件与本地测试'),
-            _InsetGroup(
-              children: [
-                _SwitchRow(
-                  icon: CupertinoIcons.wrench_fill,
-                  iconColor: AppleHigTheme.safeGreen,
-                  title: '允许加载本地未签名测试插件',
-                  subtitle: '供个人开发/自用外部源调试，仍受域名白名单与 SSRF 防护约束',
-                  value: widget.policy.allowUnsignedLocalPlugins,
-                  onChanged: (v) => widget.onPolicyChanged(
-                    widget.policy.copyWith(allowUnsignedLocalPlugins: v),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '模拟客厅电视安全锁',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
-                const Divider(height: 1, indent: 52),
-                _SwitchRow(
-                  icon: CupertinoIcons.device_desktop,
-                  iconColor: AppleHigTheme.accentBlue,
-                  title: '模拟客厅 TV 模式预览',
-                  subtitle: '验证 TV 端安全锁与 10-foot 焦点交互行为',
+                  subtitle: Text(
+                    '开启后立即强制隐藏所有私密频道与订阅',
+                    style: TextStyle(color: p.textMuted, fontSize: 12),
+                  ),
                   value: widget.isTvMode,
                   onChanged: widget.onTvModePreviewChanged,
                 ),
               ],
-            ),
-            const SizedBox(height: 22),
-            const _SectionHeader(title: '网络、订阅与数据迁移'),
-            _InsetGroup(
-              children: [
-                _ActionRow(
-                  icon: CupertinoIcons.globe,
-                  iconColor: AppleHigTheme.accentBlue,
-                  title: '网络与透明网关防护',
-                  subtitle: '${_proxyPreset.label} · ${_proxyPreset.description}',
-                  onTap: _showNetworkSheet,
-                ),
-                const Divider(height: 1, indent: 52),
-                _ActionRow(
-                  icon: CupertinoIcons.tv_circle_fill,
-                  iconColor: AppleHigTheme.warmAmber,
-                  title: 'IPTV 订阅源管理 (M3U / XMLTV)',
-                  subtitle: '已配置 ${_subscriptions.length} 个订阅源，支持单源 NSFW 标记',
-                  onTap: _showIptvSubscriptionSheet,
-                ),
-                const Divider(height: 1, indent: 52),
-                _ActionRow(
-                  icon: CupertinoIcons.arrow_down_doc_fill,
-                  iconColor: AppleHigTheme.safeGreen,
-                  title: '导入 PureLive / PrismLive v5 关注备份',
-                  subtitle: '粘贴 JSON 校验并单向导入至多元垂类 Space（Rust PrismStore）',
-                  onTap: _showV5ImportSheet,
-                ),
-              ],
-            ),
-          ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SheetHandle extends StatelessWidget {
+  const _SheetHandle({required this.color});
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        width: 38,
+        height: 4,
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.35),
+          borderRadius: BorderRadius.circular(99),
         ),
       ),
     );
   }
 }
 
-class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({required this.title});
-
-  final String title;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 12, bottom: 8),
-      child: Text(
-        title,
-        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.2,
-            ),
-      ),
-    );
-  }
-}
-
-class _InsetGroup extends StatelessWidget {
-  const _InsetGroup({required this.children});
-
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        borderRadius: BorderRadius.circular(AppleHigTheme.groupRadius),
-        border: Border.all(
-          color: Theme.of(context).dividerColor.withValues(alpha: 0.12),
-        ),
-      ),
-      child: Column(children: children),
-    );
-  }
-}
-
-class _SwitchRow extends StatelessWidget {
-  const _SwitchRow({
-    required this.icon,
-    required this.iconColor,
+class _PassportRow extends StatelessWidget {
+  const _PassportRow({
+    required this.dotColor,
     required this.title,
-    required this.subtitle,
-    required this.value,
-    required this.onChanged,
-  });
-
-  final IconData icon;
-  final Color iconColor;
-  final String title;
-  final String subtitle;
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      child: Row(
-        children: [
-          Container(
-            width: 30,
-            height: 30,
-            decoration: BoxDecoration(
-              color: iconColor.withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Icon(icon, size: 17, color: iconColor),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 2),
-                Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          CupertinoSwitch(
-            value: value,
-            activeTrackColor: AppleHigTheme.accentBlue,
-            onChanged: onChanged,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ActionRow extends StatelessWidget {
-  const _ActionRow({
-    required this.icon,
-    required this.iconColor,
-    required this.title,
-    required this.subtitle,
+    required this.trailing,
     required this.onTap,
+    this.highlightColor,
   });
 
-  final IconData icon;
-  final Color iconColor;
+  final Color dotColor;
   final String title;
-  final String subtitle;
+  final String trailing;
   final VoidCallback onTap;
+  final Color? highlightColor;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    final p = PrismPalette.of(context);
+    return ExpressivePressable(
+      pressedScale: 0.98,
       onTap: onTap,
-      borderRadius: BorderRadius.circular(AppleHigTheme.groupRadius),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        decoration: BoxDecoration(
+          color: highlightColor != null
+              ? highlightColor!.withValues(alpha: 0.12)
+              : p.pillIdleBg,
+          borderRadius: BorderRadius.circular(16),
+        ),
         child: Row(
           children: [
             Container(
-              width: 30,
-              height: 30,
+              width: 7,
+              height: 7,
               decoration: BoxDecoration(
-                color: iconColor.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(8),
+                color: dotColor,
+                shape: BoxShape.circle,
               ),
-              child: Icon(icon, size: 17, color: iconColor),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 10),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 2),
-                  Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
-                ],
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: highlightColor ?? p.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
             const SizedBox(width: 8),
-            const Icon(
-              CupertinoIcons.chevron_forward,
-              size: 16,
-              color: Colors.grey,
+            Text(
+              trailing,
+              style: TextStyle(
+                color: highlightColor ?? p.textMuted,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ],
         ),

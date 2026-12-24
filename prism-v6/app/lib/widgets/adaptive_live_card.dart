@@ -1,13 +1,17 @@
-import 'dart:ui';
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/prism_models.dart';
-import '../theme/apple_hig_theme.dart';
+import '../theme/prism_spring.dart';
+import '../theme/prism_theme.dart';
+import 'cinema_stage_artwork.dart';
 
-/// Adaptive Modern Apple HIG live card supporting 16:9 landscape, 9:16 portrait
-/// (travel/dance/music), audio-only radio/podcast, single-node TV/desktop focus,
-/// subtle hover elevation, and optional Gaussian blur for NSFW content.
+/// Frameless high-craft squircle poster card supporting:
+/// - `16:9` landscape & `4:5` portrait framing
+/// - zero-wait press-down prefetch & cancel hooks
+/// - optimistic follow heart toggle with spring pop
+/// - interruptible inline `•••` spring expansion (radius `26 -> 32`)
+/// - pixel lattice veil for private-space cover protection (zero blur cost)
 class AdaptiveLiveCard extends StatefulWidget {
   const AdaptiveLiveCard({
     super.key,
@@ -15,90 +19,76 @@ class AdaptiveLiveCard extends StatefulWidget {
     required this.policy,
     required this.onTap,
     this.isTvMode = false,
+    this.isExpanded = false,
+    this.onToggleExpand,
+    this.onToggleFollow,
+    this.onPrefetchStart,
+    this.onPrefetchCancel,
+    this.onAddToMultiView,
+    this.onPlayAudioOnly,
+    this.onMoveToSpace,
+    this.onStartRecord,
+    this.animateArtwork = true,
   });
 
   final LiveCardItem item;
   final ContentFilterPolicy policy;
   final VoidCallback onTap;
   final bool isTvMode;
+  final bool isExpanded;
+  final VoidCallback? onToggleExpand;
+  final VoidCallback? onToggleFollow;
+  final VoidCallback? onPrefetchStart;
+  final VoidCallback? onPrefetchCancel;
+  final VoidCallback? onAddToMultiView;
+  final VoidCallback? onPlayAudioOnly;
+  final VoidCallback? onMoveToSpace;
+  final VoidCallback? onStartRecord;
+  final bool animateArtwork;
 
   @override
   State<AdaptiveLiveCard> createState() => _AdaptiveLiveCardState();
 }
 
-class _AdaptiveLiveCardState extends State<AdaptiveLiveCard> {
-  bool _focused = false;
-  bool _hovered = false;
+class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
+    with SingleTickerProviderStateMixin {
+  late final SpringValueController _expandCtrl;
   bool _revealed = false;
+  bool _focused = false;
 
-  double get _mediaAspectRatio {
-    switch (widget.item.aspect) {
-      case AspectProfile.portrait9x16:
-        return 9 / 14;
-      case AspectProfile.audioOnly:
-        return 16 / 10;
-      case AspectProfile.landscape16x9:
-      case AspectProfile.auto:
-        return 16 / 9;
+  @override
+  void initState() {
+    super.initState();
+    _expandCtrl = SpringValueController(
+      vsync: this,
+      initialValue: widget.isExpanded ? 1.0 : 0.0,
+      spring: PrismSprings.spatialDefault,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant AdaptiveLiveCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isExpanded != widget.isExpanded) {
+      _expandCtrl.animateTo(
+        widget.isExpanded ? 1.0 : 0.0,
+        disableAnimations: MediaQuery.disableAnimationsOf(context),
+      );
     }
   }
 
-  String get _domainBadge {
-    switch (widget.item.domain) {
-      case ContentDomainKind.travelOutdoor:
-        return '旅行户外';
-      case ContentDomainKind.musicPerformance:
-        return '音乐现场';
-      case ContentDomainKind.danceStage:
-        return '舞蹈舞台';
-      case ContentDomainKind.gamingEsports:
-        return '游戏电竞';
-      case ContentDomainKind.talkPodcast:
-        return '播客访谈';
-      case ContentDomainKind.liveTv:
-        return '电视频道';
-      case ContentDomainKind.slowLive:
-        return '慢直播';
-      case ContentDomainKind.custom:
-        return '自定义';
-    }
-  }
-
-  IconData get _aspectIcon {
-    switch (widget.item.aspect) {
-      case AspectProfile.portrait9x16:
-        return CupertinoIcons.device_phone_portrait;
-      case AspectProfile.audioOnly:
-        return CupertinoIcons.headphones;
-      default:
-        return CupertinoIcons.play_fill;
-    }
-  }
-
-  List<Color> get _gradientColors {
-    switch (widget.item.domain) {
-      case ContentDomainKind.travelOutdoor:
-        return const [Color(0xFF1A4372), Color(0xFF2B7A5B)];
-      case ContentDomainKind.musicPerformance:
-        return const [Color(0xFF3A1C71), Color(0xFFD76D77)];
-      case ContentDomainKind.danceStage:
-        return const [Color(0xFF6B21A8), Color(0xFF2563EB)];
-      case ContentDomainKind.slowLive:
-        return const [Color(0xFF1F364D), Color(0xFF4B79A1)];
-      case ContentDomainKind.liveTv:
-        return const [Color(0xFF232526), Color(0xFF414345)];
-      case ContentDomainKind.talkPodcast:
-        return const [Color(0xFF2C3E50), Color(0xFF4CA1AF)];
-      default:
-        return const [Color(0xFF1E3C72), Color(0xFF2A5298)];
-    }
+  @override
+  void dispose() {
+    _expandCtrl.dispose();
+    super.dispose();
   }
 
   void _handleActivate() {
-    final shouldBlur = widget.item.contentRating == ContentRating.nsfw &&
+    final veiled = widget.item.contentRating == ContentRating.nsfw &&
         widget.policy.blurNsfwThumbnails &&
         !_revealed;
-    if (shouldBlur) {
+    if (veiled) {
+      HapticFeedback.selectionClick();
       setState(() => _revealed = true);
       return;
     }
@@ -107,18 +97,15 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard> {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final shouldBlur = widget.item.contentRating == ContentRating.nsfw &&
+    final p = PrismPalette.of(context);
+    final veiled = widget.item.contentRating == ContentRating.nsfw &&
         widget.policy.blurNsfwThumbnails &&
         !_revealed;
-    final elevated = _focused || _hovered;
-    final targetScale = _focused
-        ? (widget.isTvMode ? 1.05 : 1.03)
-        : (_hovered ? 1.015 : 1.0);
+    final coverHeight =
+        widget.item.aspect == AspectProfile.portrait9x16 ? 212.0 : 158.0;
 
     return FocusableActionDetector(
       onShowFocusHighlight: (hasFocus) => setState(() => _focused = hasFocus),
-      onShowHoverHighlight: (isHovered) => setState(() => _hovered = isHovered),
       actions: <Type, Action<Intent>>{
         ActivateIntent: CallbackAction<ActivateIntent>(
           onInvoke: (_) {
@@ -127,239 +114,481 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard> {
           },
         ),
       },
-      child: AnimatedScale(
-        scale: targetScale,
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(AppleHigTheme.cardRadius),
-            boxShadow: elevated
-                ? [
-                    BoxShadow(
-                      color: (_focused
-                              ? AppleHigTheme.accentBlue
-                              : Colors.black)
-                          .withValues(alpha: _focused ? 0.28 : 0.14),
-                      blurRadius: _focused ? 20 : 14,
-                      offset: const Offset(0, 6),
-                    ),
-                  ]
-                : const [],
-          ),
-          child: Material(
-            color: Theme.of(context).colorScheme.surface,
-            clipBehavior: Clip.antiAlias,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(AppleHigTheme.cardRadius),
-              side: BorderSide(
-                color: _focused
-                    ? AppleHigTheme.accentBlue
-                    : (isDark
-                        ? Colors.white.withValues(alpha: _hovered ? 0.18 : 0.08)
-                        : Colors.black.withValues(alpha: _hovered ? 0.14 : 0.06)),
-                width: _focused ? 2.2 : 1.0,
-              ),
-            ),
-            child: InkWell(
-              canRequestFocus: false,
-              onTap: _handleActivate,
+      child: AnimatedBuilder(
+        animation: _expandCtrl.controller,
+        builder: (context, _) {
+          final t = _expandCtrl.value;
+          final clampedT = t.clamp(0.0, 1.0);
+          final radius =
+              PrismTheme.cardRadius + (PrismTheme.expandedCardRadius - PrismTheme.cardRadius) * clampedT;
+          final cardBg = Color.lerp(p.card, p.cardElevated, clampedT) ?? p.card;
+          final borderColor = _focused
+              ? p.pillActiveBg
+              : Color.lerp(
+                    p.specularBorder,
+                    p.specularTop,
+                    clampedT * 0.45,
+                  ) ??
+                  p.specularBorder;
+
+          return Transform.scale(
+            scale: _focused ? (widget.isTvMode ? 1.04 : 1.02) : 1.0,
+            child: PrismOpticalSurface(
+              color: cardBg,
+              radius: radius,
+              borderColor: borderColor,
+              elevatedShadow: !p.isLight,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  AspectRatio(
-                    aspectRatio: _mediaAspectRatio,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: _gradientColors,
+                  ExpressivePressable(
+                    onTap: _handleActivate,
+                    onLongPress: widget.onToggleExpand,
+                    onPrefetchDown: widget.onPrefetchStart,
+                    onPrefetchCancel: widget.onPrefetchCancel,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.vertical(
+                        top: Radius.circular(radius),
+                      ),
+                      child: SizedBox(
+                        height: coverHeight,
+                        width: double.infinity,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            CinemaStageArtwork(
+                              scene: widget.item.resolvedScene,
+                              animate: widget.animateArtwork,
+                              pixelVeil: veiled,
                             ),
-                          ),
-                        ),
-                        // Subtle bottom vignette for legibility
-                        const DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                Colors.transparent,
-                                Color(0x66000000),
-                              ],
-                              stops: [0.55, 1.0],
-                            ),
-                          ),
-                        ),
-                        Center(
-                          child: AnimatedOpacity(
-                            opacity: elevated ? 0.92 : 0.45,
-                            duration: const Duration(milliseconds: 180),
-                            child: Container(
-                              width: 44,
-                              height: 44,
+                            // Smooth editorial bottom scrim
+                            DecoratedBox(
                               decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.35),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.24),
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  stops: const [0.0, 0.42, 1.0],
+                                  colors: [
+                                    Colors.black.withValues(alpha: 0.25),
+                                    Colors.transparent,
+                                    Colors.black.withValues(alpha: 0.80),
+                                  ],
                                 ),
                               ),
-                              child: Icon(
-                                _aspectIcon,
-                                color: Colors.white,
-                                size: 20,
+                            ),
+                            // Minimalist top pills
+                            Positioned(
+                              top: 12,
+                              left: 12,
+                              right: 12,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Flexible(
+                                    child: _OverlayPill(
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (widget.item.isLive) ...[
+                                            Container(
+                                              width: 6,
+                                              height: 6,
+                                              decoration: BoxDecoration(
+                                                color: p.liveRed,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                          ],
+                                          Flexible(
+                                            child: Text(
+                                              widget.item.isLive
+                                                  ? (widget.item.viewerLabel.isEmpty
+                                                      ? 'LIVE'
+                                                      : widget.item.viewerLabel)
+                                                  : '离线',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                fontFeatures:
+                                                    PrismTheme.tabularFeatures,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: _OverlayPill(
+                                      child: Text(
+                                        widget.item.displayPlatform,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: 0.6,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                          ),
-                        ),
-                        if (shouldBlur)
-                          ClipRect(
-                            child: BackdropFilter(
-                              filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                              child: Container(
-                                color: Colors.black.withValues(alpha: 0.48),
-                                alignment: Alignment.center,
-                                child: const Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      CupertinoIcons.eye_slash_fill,
-                                      color: Colors.white,
-                                      size: 24,
-                                    ),
-                                    SizedBox(height: 6),
-                                    Text(
-                                      'NSFW · 轻触或按确认键显示',
-                                      style: TextStyle(
+                            if (veiled)
+                              const Center(
+                                child: _OverlayPill(
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.lock_rounded,
+                                        size: 13,
                                         color: Colors.white,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
+                                      ),
+                                      SizedBox(width: 6),
+                                      Text(
+                                        '像素防窥 · 轻点揭开',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            // Editorial title anchored at bottom of poster
+                            Positioned(
+                              left: 14,
+                              right: 14,
+                              bottom: 12,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (widget.item.aspect ==
+                                      AspectProfile.portrait9x16)
+                                    const Padding(
+                                      padding: EdgeInsets.only(bottom: 3),
+                                      child: Text(
+                                        '9:16 竖屏直拍',
+                                        style: TextStyle(
+                                          color: Color(0xCCFFFFFF),
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          letterSpacing: 0.2,
+                                        ),
+                                      ),
+                                    ),
+                                  Text(
+                                    widget.item.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.2,
+                                      height: 1.25,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Minimalist editorial footer + monochrome spring drawer
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: _handleActivate,
+                                child: Row(
+                                  children: [
+                                    _MonogramAvatar(
+                                      label: widget.item.creatorName,
+                                      accent:
+                                          Color(widget.item.accentColorValue),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        '${widget.item.creatorName} · ${widget.item.specBadge}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: p.textMuted,
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w500,
+                                          fontFeatures:
+                                              PrismTheme.tabularFeatures,
+                                        ),
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
                             ),
-                          ),
-                        Positioned(
-                          top: 10,
-                          left: 10,
-                          child: _CardPill(
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (widget.item.isLive) ...[
-                                  Container(
-                                    width: 6,
-                                    height: 6,
-                                    decoration: const BoxDecoration(
-                                      color: AppleHigTheme.liveCrimson,
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 5),
-                                ],
-                                Text(
-                                  _domainBadge,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ],
+                            const SizedBox(width: 6),
+                            _IconCircleButton(
+                              semanticLabel:
+                                  widget.item.isFollowed ? '取消关注' : '关注',
+                              background: p.pillIdleBg,
+                              icon: widget.item.isFollowed
+                                  ? Icons.favorite_rounded
+                                  : Icons.favorite_border_rounded,
+                              iconColor: widget.item.isFollowed
+                                  ? p.liveRed
+                                  : p.textPrimary,
+                              onTap: widget.onToggleFollow,
                             ),
-                          ),
-                        ),
-                        if (widget.item.viewerLabel.isNotEmpty)
-                          Positioned(
-                            bottom: 8,
-                            right: 8,
-                            child: _CardPill(
-                              child: Text(
-                                widget.item.viewerLabel,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
+                            const SizedBox(width: 6),
+                            _IconCircleButton(
+                              semanticLabel:
+                                  widget.isExpanded ? '收起快捷操作' : '展开快捷操作',
+                              background: widget.isExpanded
+                                  ? p.pillActiveBg
+                                  : p.pillIdleBg,
+                              icon: Icons.more_horiz_rounded,
+                              iconColor: widget.isExpanded
+                                  ? p.pillActiveFg
+                                  : p.textPrimary,
+                              onTap: widget.onToggleExpand,
                             ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.item.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 4),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '${widget.item.creatorName} · ${widget.item.platformId}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                            ),
-                            if (widget.item.contentRating ==
-                                    ContentRating.nsfw &&
-                                _revealed)
-                              GestureDetector(
-                                onTap: () => setState(() => _revealed = false),
-                                child: const Icon(
-                                  CupertinoIcons.eye_slash,
-                                  size: 14,
-                                  color: AppleHigTheme.warmAmber,
-                                ),
-                              ),
                           ],
                         ),
+                        if (t > 0.005)
+                          ClipRect(
+                            child: Align(
+                              alignment: Alignment.topCenter,
+                              heightFactor: t.clamp(0.0, 1.0),
+                              child: Opacity(
+                                opacity: t.clamp(0.0, 1.0),
+                                child: Transform.translate(
+                                  offset: Offset(0, (1.0 - t) * 8.0),
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 10),
+                                    child: Container(
+                                      padding: const EdgeInsets.only(top: 10),
+                                      decoration: BoxDecoration(
+                                        border: Border(
+                                          top: BorderSide(
+                                            color: p.divider,
+                                            width: 1.0,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: _TrayActionButton(
+                                              icon: Icons.grid_view_rounded,
+                                              label: '同屏',
+                                              onTap: widget.onAddToMultiView,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Expanded(
+                                            child: _TrayActionButton(
+                                              icon: Icons.headphones_rounded,
+                                              label: '听播',
+                                              onTap: widget.onPlayAudioOnly,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Expanded(
+                                            child: _TrayActionButton(
+                                              icon: Icons.folder_outlined,
+                                              label: '分组',
+                                              onTap: widget.onMoveToSpace,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Expanded(
+                                            child: _TrayActionButton(
+                                              icon: Icons
+                                                  .fiber_manual_record_rounded,
+                                              iconColor: p.liveRed,
+                                              label: '直录',
+                                              onTap: widget.onStartRecord,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
                 ],
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
 }
 
-class _CardPill extends StatelessWidget {
-  const _CardPill({required this.child});
+class _OverlayPill extends StatelessWidget {
+  const _OverlayPill({required this.child});
 
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.56),
-        borderRadius: BorderRadius.circular(AppleHigTheme.pillRadius),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+        color: const Color(0x9408080C),
+        borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.14),
+          width: 0.8,
+        ),
       ),
       child: child,
+    );
+  }
+}
+
+class _MonogramAvatar extends StatelessWidget {
+  const _MonogramAvatar({required this.label, required this.accent});
+
+  final String label;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context) {
+    final glyph = label.trim().isEmpty ? 'P' : label.trim().characters.first;
+    return Container(
+      width: 24,
+      height: 24,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            accent.withValues(alpha: 0.90),
+            accent.withValues(alpha: 0.45),
+          ],
+        ),
+      ),
+      child: Text(
+        glyph,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+}
+
+class _IconCircleButton extends StatelessWidget {
+  const _IconCircleButton({
+    required this.semanticLabel,
+    required this.background,
+    required this.icon,
+    required this.iconColor,
+    required this.onTap,
+  });
+
+  final String semanticLabel;
+  final Color background;
+  final IconData icon;
+  final Color iconColor;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: ExpressivePressable(
+        onTap: onTap,
+        pressedScale: 0.90,
+        child: Container(
+          width: 34,
+          height: 34,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: background,
+            shape: BoxShape.circle,
+          ),
+          child: Icon(icon, size: 17, color: iconColor),
+        ),
+      ),
+    );
+  }
+}
+
+class _TrayActionButton extends StatelessWidget {
+  const _TrayActionButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.iconColor,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+  final Color? iconColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return ExpressivePressable(
+      onTap: onTap,
+      pressedScale: 0.94,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 9),
+        decoration: BoxDecoration(
+          color: p.pillIdleBg,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 16, color: iconColor ?? p.textPrimary),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
