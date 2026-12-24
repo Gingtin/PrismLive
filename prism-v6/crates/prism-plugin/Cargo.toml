@@ -9,7 +9,14 @@ workspace = true
 
 [dependencies]
 prism-core-types.workspace = true
+prism-net.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 ed25519-dalek.workspace = true
 sha2.workspace = true
 hex.workspace = true
+tokio.workspace = true
+url.workspace = true
+rquickjs.workspace = true
+bytes.workspace = true

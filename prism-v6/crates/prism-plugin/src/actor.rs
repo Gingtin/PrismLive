@@ -12,7 +12,7 @@ use crate::verify::{PluginManifest, VerifiedPlugin};
 
 enum ActorCmd {
     Register {
-        plugin: VerifiedPlugin,
+        plugin: Box<VerifiedPlugin>,
         reply: Sender<PrismResult<()>>,
     },
     List {
@@ -38,7 +38,7 @@ fn normalize_host(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
-fn host_matches_allowlist(target: &str, allowed_pattern: &str) -> bool {
+pub(crate) fn host_matches_allowlist(target: &str, allowed_pattern: &str) -> bool {
     let Some(target) = normalize_host(target) else {
         return false;
     };
@@ -79,7 +79,7 @@ impl PluginHostActor {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 ActorCmd::Register { plugin, reply } => {
-                    loaded.insert(plugin.manifest.id.clone(), plugin);
+                    loaded.insert(plugin.manifest.id.clone(), *plugin);
                     let _ = reply.send(Ok(()));
                 }
                 ActorCmd::List { reply } => {
@@ -111,7 +111,7 @@ impl PluginHostActor {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(ActorCmd::Register {
-                plugin,
+                plugin: Box::new(plugin),
                 reply: reply_tx,
             })
             .map_err(|_| PrismError::InvalidArgument("plugin actor channel closed".to_string()))?;
@@ -172,6 +172,7 @@ mod tests {
             domains: vec![ContentDomain::MusicPerformance],
             content_rating: ContentRating::General,
             allowed_hosts: vec!["api.music.example".to_string(), "".to_string()],
+            auth_spec: None,
             script_sha256_hex: compute_script_sha256_hex(script),
             signature_hex: String::new(),
         };

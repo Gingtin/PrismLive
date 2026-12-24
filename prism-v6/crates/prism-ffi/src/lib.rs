@@ -7,29 +7,159 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
-use prism_core::{DomainClassifier, ResolvedTarget, SiteRegistry};
+use parking_lot::{Mutex, RwLock};
+use prism_core::sites::fc2live::Fc2ControlHandle;
+use prism_core::sites::niconico::NiconicoSeatHandle;
+use prism_core::{
+    auth_login_spec as core_auth_login_spec, cookie_domains_for_platform, DomainClassifier,
+    LiveCoreClient, ResolvedTarget, SiteRegistry,
+};
 use prism_core_types::{
-    AspectProfile, ContentFilterPolicy, DanmakuEvent, PrismError, PrismResult, ScenePreset,
-    SpaceCollection,
+    AccountSessionMeta, AppError, AppEvent, AspectProfile, AuthChallenge, AuthLoginSpec,
+    ContentFilterPolicy, CredentialStatus, CursorPage, DanmakuEvent, FollowRef, LiveRoomPage,
+    LiveStatusSnapshot, MutationAck, PageCursor, PlayResolution, PrismError, PrismResult,
+    ProgressEvent, RoomSnapshot, ScenePreset, SpaceCollection,
 };
 use prism_danmaku::protocol::{bilibili, douyu};
-use prism_danmaku::{DanmakuPipeline, PipelineStats};
+use prism_danmaku::{DanmakuPipeline, LiveDanmakuHandle, PipelineStats};
 use prism_iptv::{filter_channels, parse_m3u, parse_xmltv, EpgProgramme, IptvChannel};
-use prism_net::tls_client::{NetworkMode, ProxyConfig};
-use prism_plugin::{verify_plugin_bundle, PluginManifest, PluginVerifyOptions};
+use prism_net::ssrf::OutboundPolicy;
+use prism_net::tls_client::{Method, NetworkMode, ProxyConfig, StealthTlsClient};
+use prism_plugin::{
+    verify_plugin_bundle, JsPluginLimits, JsPluginRuntime, PluginManifest, PluginVerifyOptions,
+};
 use prism_record::failover::{CdnLine, FailoverPool};
-use prism_record::relay::{LoopbackRelayEngine, StreamSessionConfig};
-use prism_store::{import_v5_follows_json as store_import_v5, ImportReport, PrismStore};
+use prism_record::relay::{
+    HeaderProvider, LoopbackRelayEngine, RelayEvent, RelaySessionStats, StreamSessionConfig,
+};
+use prism_store::{
+    import_v5_follows_json as store_import_v5, import_v5_follows_json_with_progress, FollowRecord,
+    FollowSummary, ImportReport, IptvSubscriptionRecord, LruFollowSummaryCache, PluginRecord,
+    PrismStore, SessionManager, WatchHistoryEntry, DEFAULT_PROFILE,
+};
 use tokio::runtime::Runtime;
+use tokio::sync::{broadcast, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const FOLLOW_CACHE_MAX_ENTRIES: usize = 64;
+const FOLLOW_CACHE_TTL_SECS: u64 = 30;
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Complete relay registration request exposing failover, low-bitrate watchdog,
+/// network proxy mode, and lease-renewal parameters to UI/IPC shells.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RelayRegisterRequest {
+    pub session_id: String,
+    pub lease_handle_id: Option<u64>,
+    pub upstream_url: String,
+    #[serde(default)]
+    pub backup_urls: Vec<String>,
+    pub site: String,
+    #[serde(default)]
+    pub network_mode: NetworkMode,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub is_flv: bool,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub stall_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub min_bitrate_bps: Option<u64>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub lease_lead_ms: Option<i64>,
+}
+
+/// Response returned by SSRF-guarded remote M3U/M3U8 playlist fetch.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IptvFetchResult {
+    pub not_modified: bool,
+    pub etag: Option<String>,
+    pub channels: Vec<IptvChannel>,
+}
+
+enum KeepAliveSession {
+    Niconico(NiconicoSeatHandle),
+    Fc2(Fc2ControlHandle),
+}
+
+impl KeepAliveSession {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Niconico(h) => h.is_alive(),
+            Self::Fc2(h) => h.is_alive(),
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        match self {
+            Self::Niconico(h) => h.last_error(),
+            Self::Fc2(h) => h.last_error(),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Self::Niconico(h) => h.stop(),
+            Self::Fc2(h) => h.stop(),
+        }
+    }
+}
+
+/// Play resolution paired with an optional persistent keep-alive handle ID
+/// (required for `niconico` seat WS and `fc2live` control WS).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StreamSessionLease {
+    pub handle_id: Option<u64>,
+    pub resolution: PlayResolution,
+    pub message_server_uri: Option<String>,
+    pub keepalive_active: bool,
+}
+
+struct RequestGuard {
+    request_id: String,
+    seq: u64,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if let Ok(lc) = lifecycle() {
+            let mut map = lc.in_flight.lock();
+            if map
+                .get(&self.request_id)
+                .is_some_and(|(s, _)| *s == self.seq)
+            {
+                map.remove(&self.request_id);
+            }
+        }
+    }
+}
 
 struct CoreLifecycle {
     runtime: Runtime,
     foreground_token: Mutex<CancellationToken>,
+    core_client: RwLock<Arc<LiveCoreClient>>,
+    iptv_client: RwLock<Arc<StealthTlsClient>>,
+    session_manager: Mutex<Option<Arc<SessionManager>>>,
+    store_pool: Mutex<HashMap<String, Arc<PrismStore>>>,
+    in_flight: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    next_request_seq: AtomicU64,
+    event_tx: broadcast::Sender<AppEvent>,
     relay: Mutex<Option<Arc<LoopbackRelayEngine>>>,
     danmaku_sessions: Mutex<HashMap<u64, DanmakuPipeline>>,
+    live_danmaku_sessions: Mutex<HashMap<u64, LiveDanmakuHandle>>,
+    keepalive_sessions: Mutex<HashMap<u64, KeepAliveSession>>,
     failover_pools: Mutex<HashMap<u64, FailoverPool>>,
     next_session_id: AtomicU64,
 }
@@ -44,17 +174,181 @@ fn lifecycle() -> PrismResult<&'static CoreLifecycle> {
             .thread_name("prism-core-tokio")
             .build()
             .map_err(|e| e.to_string())?;
+        let core_client =
+            Arc::new(LiveCoreClient::new(ProxyConfig::default()).map_err(|e| e.to_string())?);
+        let iptv_client = Arc::new(
+            StealthTlsClient::new(ProxyConfig {
+                outbound_policy: OutboundPolicy::StrictSsrf,
+                ..ProxyConfig::default()
+            })
+            .map_err(|e| e.to_string())?,
+        );
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(CoreLifecycle {
             runtime,
             foreground_token: Mutex::new(CancellationToken::new()),
+            core_client: RwLock::new(core_client),
+            iptv_client: RwLock::new(iptv_client),
+            session_manager: Mutex::new(None),
+            store_pool: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            next_request_seq: AtomicU64::new(1),
+            event_tx,
             relay: Mutex::new(None),
             danmaku_sessions: Mutex::new(HashMap::new()),
+            live_danmaku_sessions: Mutex::new(HashMap::new()),
+            keepalive_sessions: Mutex::new(HashMap::new()),
             failover_pools: Mutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
         })
     });
     res.as_ref()
         .map_err(|e| PrismError::InvalidArgument(format!("runtime init failed: {e}")))
+}
+
+fn current_core_client(lc: &CoreLifecycle) -> Arc<LiveCoreClient> {
+    Arc::clone(&lc.core_client.read())
+}
+
+fn current_iptv_client(lc: &CoreLifecycle) -> Arc<StealthTlsClient> {
+    Arc::clone(&lc.iptv_client.read())
+}
+
+fn emit_event(lc: &CoreLifecycle, event: AppEvent) {
+    let _ = lc.event_tx.send(event);
+}
+
+fn register_request(
+    lc: &CoreLifecycle,
+    request_id: Option<&str>,
+) -> (CancellationToken, Option<RequestGuard>) {
+    let parent = lc.foreground_token.lock().clone();
+    let token = parent.child_token();
+    let Some(raw) = request_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (token, None);
+    };
+    let seq = lc.next_request_seq.fetch_add(1, Ordering::Relaxed);
+    let mut map = lc.in_flight.lock();
+    if let Some((_, prev)) = map.insert(raw.to_string(), (seq, token.clone())) {
+        // Superseding an older request with the same ID cancels the stale flight automatically.
+        prev.cancel();
+    }
+    (
+        token,
+        Some(RequestGuard {
+            request_id: raw.to_string(),
+            seq,
+        }),
+    )
+}
+
+async fn run_cancellable<T, Fut>(token: &CancellationToken, fut: Fut) -> Result<T, AppError>
+where
+    Fut: std::future::Future<Output = Result<T, AppError>>,
+{
+    tokio::select! {
+        _ = token.cancelled() => Err(AppError::Cancelled("request cancelled".to_string())),
+        res = fut => res,
+    }
+}
+
+/// Subscribes to the unified backend-to-UI asynchronous event bus (compatible with
+/// FRB `StreamSink<AppEvent>` and Tauri `Channel<AppEvent>` adapters).
+pub fn subscribe_events() -> PrismResult<broadcast::Receiver<AppEvent>> {
+    Ok(lifecycle()?.event_tx.subscribe())
+}
+
+/// Cancels an in-flight async request by its caller-supplied `request_id`.
+pub fn cancel_request(request_id: &str) -> Result<bool, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let key = request_id.trim();
+    if key.is_empty() {
+        return Ok(false);
+    }
+    if let Some((_, token)) = lc.in_flight.lock().remove(key) {
+        token.cancel();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Cancels every currently tracked in-flight async request.
+pub fn cancel_all_requests() -> Result<usize, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let tokens: Vec<CancellationToken> = lc.in_flight.lock().drain().map(|(_, (_, t))| t).collect();
+    let count = tokens.len();
+    for token in tokens {
+        token.cancel();
+    }
+    Ok(count)
+}
+
+/// Updates the runtime proxy configuration for both live platform adapters and IPTV fetching.
+pub async fn set_network_proxy_async(
+    default_proxy: Option<String>,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let cleaned = default_proxy
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cfg_core = ProxyConfig {
+        default_proxy: cleaned.clone(),
+        ..ProxyConfig::default()
+    };
+    let cfg_iptv = ProxyConfig {
+        default_proxy: cleaned,
+        outbound_policy: OutboundPolicy::StrictSsrf,
+        ..ProxyConfig::default()
+    };
+    let (new_core, new_iptv) = lc
+        .runtime
+        .spawn_blocking(move || {
+            let core = LiveCoreClient::new(cfg_core)?;
+            let iptv = StealthTlsClient::new(cfg_iptv)?;
+            Ok::<_, PrismError>((Arc::new(core), Arc::new(iptv)))
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+    *lc.core_client.write() = new_core;
+    *lc.iptv_client.write() = new_iptv;
+    Ok(MutationAck {
+        id: "network_proxy".to_string(),
+        ok: true,
+        updated_at_ms: now_epoch_ms(),
+    })
+}
+
+/// Gracefully cancels in-flight requests, closes keepalive leases and live danmaku handles,
+/// and shuts down the loopback relay server.
+pub fn on_app_shutdown() -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let _ = cancel_all_requests()?;
+    lc.foreground_token.lock().cancel();
+    let leases: Vec<KeepAliveSession> = lc
+        .keepalive_sessions
+        .lock()
+        .drain()
+        .map(|(_, s)| s)
+        .collect();
+    for mut s in leases {
+        s.stop();
+    }
+    let dm: Vec<LiveDanmakuHandle> = lc
+        .live_danmaku_sessions
+        .lock()
+        .drain()
+        .map(|(_, h)| h)
+        .collect();
+    for h in dm {
+        h.stop();
+    }
+    let _ = relay_shutdown()?;
+    Ok(MutationAck {
+        id: "app_shutdown".to_string(),
+        ok: true,
+        updated_at_ms: now_epoch_ms(),
+    })
 }
 
 pub fn core_version() -> &'static str {
@@ -104,9 +398,122 @@ pub fn relay_ensure_started(default_proxy: Option<String>) -> PrismResult<u16> {
         .runtime
         .block_on(LoopbackRelayEngine::start(proxy_cfg, handle))
         .map_err(|e| PrismError::Network(format!("failed to start loopback relay: {e}")))?;
+    engine.set_event_hook(Some(Arc::new(move |ev| {
+        if let Ok(lc) = lifecycle() {
+            let mapped = match ev {
+                RelayEvent::Failover {
+                    session_id,
+                    from_line_id,
+                    to_line_id,
+                    reason,
+                } => AppEvent::RelayFailover {
+                    session_id,
+                    from_line_id,
+                    to_line_id,
+                    reason,
+                },
+                RelayEvent::Error {
+                    session_id,
+                    message,
+                } => AppEvent::RelayError {
+                    session_id,
+                    message,
+                },
+                RelayEvent::RecordingChanged {
+                    session_id,
+                    active,
+                    message,
+                } => AppEvent::RecordingStateChanged {
+                    session_id,
+                    active,
+                    message,
+                },
+            };
+            emit_event(lc, mapped);
+        }
+    })));
     let port = engine.port();
     *guard = Some(engine);
     Ok(port)
+}
+
+/// Registers a relay session with full failover, low-bitrate watchdog, proxy mode,
+/// lease-renewal parameters, and optional dynamic cookie binding to an active lease.
+pub async fn relay_register_with_config_async(
+    req: RelayRegisterRequest,
+) -> Result<String, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let url = lc
+        .runtime
+        .spawn_blocking(move || {
+            let _ = relay_ensure_started(None)?;
+            let lc = lifecycle()?;
+            let provider: Option<HeaderProvider> =
+                req.lease_handle_id
+                    .and_then(|hid| match lc.keepalive_sessions.lock().get(&hid) {
+                        Some(KeepAliveSession::Niconico(handle)) => {
+                            let grant_arc = handle.grant_handle();
+                            Some(Arc::new(move |target_url: &str| {
+                                let mut h = HashMap::new();
+                                if let Some(ck) = grant_arc.read().cookie_header_for(target_url) {
+                                    h.insert("cookie".to_string(), ck);
+                                }
+                                h
+                            }) as HeaderProvider)
+                        }
+                        _ => None,
+                    });
+            let guard = lc.relay.lock();
+            let engine = guard
+                .as_ref()
+                .ok_or_else(|| PrismError::Network("loopback relay not initialized".to_string()))?;
+            Ok::<_, PrismError>(engine.register_session_with_provider(
+                StreamSessionConfig {
+                    session_id: req.session_id,
+                    upstream_url: req.upstream_url,
+                    site: req.site,
+                    network_mode: req.network_mode,
+                    headers: req.headers,
+                    is_flv: req.is_flv,
+                    auth_token: req.auth_token,
+                    backup_urls: req.backup_urls,
+                    stall_timeout_ms: req.stall_timeout_ms,
+                    min_bitrate_bps: req.min_bitrate_bps,
+                    expires_at_ms: req.expires_at_ms,
+                    lease_lead_ms: req.lease_lead_ms,
+                },
+                provider,
+            ))
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+    Ok(url)
+}
+
+/// Lists sorted session IDs with active zero-copy FLV/HLS recordings.
+pub fn relay_active_recordings() -> Result<Vec<String>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let guard = lc.relay.lock();
+    Ok(guard
+        .as_ref()
+        .map(|e| e.active_recordings())
+        .unwrap_or_default())
+}
+
+/// Shuts down the loopback relay server and stops all active recordings.
+pub fn relay_shutdown() -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let engine = lc.relay.lock().take();
+    let stopped = engine.is_some();
+    if let Some(e) = engine {
+        e.shutdown();
+    }
+    Ok(MutationAck {
+        id: "relay_shutdown".to_string(),
+        ok: stopped,
+        updated_at_ms: now_epoch_ms(),
+    })
 }
 
 /// Registers an upstream live stream session with per-session bearer token authentication
@@ -118,6 +525,31 @@ pub fn relay_register_session(
     headers: HashMap<String, String>,
     is_flv: bool,
     auth_token: Option<String>,
+) -> PrismResult<String> {
+    relay_register_session_with_failover(
+        session_id,
+        upstream_url,
+        Vec::new(),
+        site,
+        headers,
+        is_flv,
+        auth_token,
+        None,
+    )
+}
+
+/// Registers an upstream live stream session with backup CDN failover lines and optional
+/// stall watchdog timeout override, returning the local loopback URL.
+#[allow(clippy::too_many_arguments)]
+pub fn relay_register_session_with_failover(
+    session_id: String,
+    upstream_url: String,
+    backup_urls: Vec<String>,
+    site: String,
+    headers: HashMap<String, String>,
+    is_flv: bool,
+    auth_token: Option<String>,
+    stall_timeout_ms: Option<u64>,
 ) -> PrismResult<String> {
     let _ = relay_ensure_started(None)?;
     let lc = lifecycle()?;
@@ -134,6 +566,11 @@ pub fn relay_register_session(
         headers,
         is_flv,
         auth_token,
+        backup_urls,
+        stall_timeout_ms,
+        min_bitrate_bps: None,
+        expires_at_ms: None,
+        lease_lead_ms: None,
     });
     Ok(url)
 }
@@ -144,6 +581,66 @@ pub fn relay_unregister_session(session_id: &str) -> PrismResult<()> {
         engine.unregister_session(session_id);
     }
     Ok(())
+}
+
+/// Registers a relay session bound to an active [`stream_session_open`] lease so
+/// dynamic path-scoped media cookies (e.g. Niconico CloudFront cookies) are resolved
+/// per sub-playlist/segment/key request automatically.
+#[allow(clippy::too_many_arguments)]
+pub fn relay_register_for_lease(
+    session_id: String,
+    lease_handle_id: u64,
+    upstream_url: String,
+    backup_urls: Vec<String>,
+    site: String,
+    headers: HashMap<String, String>,
+    is_flv: bool,
+    auth_token: Option<String>,
+    stall_timeout_ms: Option<u64>,
+) -> PrismResult<String> {
+    let _ = relay_ensure_started(None)?;
+    let lc = lifecycle()?;
+    let provider: Option<HeaderProvider> = match lc.keepalive_sessions.lock().get(&lease_handle_id)
+    {
+        Some(KeepAliveSession::Niconico(handle)) => {
+            let grant_arc = handle.grant_handle();
+            Some(Arc::new(move |target_url: &str| {
+                let mut h = HashMap::new();
+                if let Some(ck) = grant_arc.read().cookie_header_for(target_url) {
+                    h.insert("cookie".to_string(), ck);
+                }
+                h
+            }))
+        }
+        _ => None,
+    };
+    let guard = lc.relay.lock();
+    let engine = guard
+        .as_ref()
+        .ok_or_else(|| PrismError::Network("loopback relay not initialized".to_string()))?;
+    Ok(engine.register_session_with_provider(
+        StreamSessionConfig {
+            session_id,
+            upstream_url,
+            site,
+            network_mode: NetworkMode::Direct,
+            headers,
+            is_flv,
+            auth_token,
+            backup_urls,
+            stall_timeout_ms,
+            min_bitrate_bps: None,
+            expires_at_ms: None,
+            lease_lead_ms: None,
+        },
+        provider,
+    ))
+}
+
+pub fn relay_session_stats(session_id: &str) -> PrismResult<Option<RelaySessionStats>> {
+    let lc = lifecycle()?;
+    let guard = lc.relay.lock();
+    Ok(guard.as_ref().and_then(|e| e.session_stats(session_id)))
 }
 
 /// Starts zero-copy background recording (`StreamTee`) on an active relay session.
@@ -269,6 +766,9 @@ pub fn danmaku_session_drain_frame(
     max_batch: usize,
 ) -> PrismResult<Vec<DanmakuEvent>> {
     let lc = lifecycle()?;
+    if let Some(handle) = lc.live_danmaku_sessions.lock().get(&session_id) {
+        return Ok(handle.drain_frame_batch(max_batch));
+    }
     let mut sessions = lc.danmaku_sessions.lock();
     let pipe = sessions.get_mut(&session_id).ok_or_else(|| {
         PrismError::InvalidArgument(format!("unknown danmaku session `{session_id}`"))
@@ -278,6 +778,9 @@ pub fn danmaku_session_drain_frame(
 
 pub fn danmaku_session_stats(session_id: u64) -> PrismResult<PipelineStats> {
     let lc = lifecycle()?;
+    if let Some(handle) = lc.live_danmaku_sessions.lock().get(&session_id) {
+        return Ok(handle.stats());
+    }
     let sessions = lc.danmaku_sessions.lock();
     let pipe = sessions.get(&session_id).ok_or_else(|| {
         PrismError::InvalidArgument(format!("unknown danmaku session `{session_id}`"))
@@ -285,9 +788,1363 @@ pub fn danmaku_session_stats(session_id: u64) -> PrismResult<PipelineStats> {
     Ok(pipe.stats())
 }
 
+pub fn danmaku_session_last_error(session_id: u64) -> PrismResult<Option<String>> {
+    let lc = lifecycle()?;
+    if let Some(handle) = lc.live_danmaku_sessions.lock().get(&session_id) {
+        return Ok(handle.last_error());
+    }
+    Ok(None)
+}
+
 pub fn danmaku_session_close(session_id: u64) -> PrismResult<bool> {
     let lc = lifecycle()?;
+    if let Some(handle) = lc.live_danmaku_sessions.lock().remove(&session_id) {
+        handle.stop();
+        return Ok(true);
+    }
     Ok(lc.danmaku_sessions.lock().remove(&session_id).is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Account Session Vault & Visible WebView Auth FFI (Android WebView / WebView2)
+// ---------------------------------------------------------------------------
+
+fn decode_master_key_hex(master_key_hex: &str) -> PrismResult<[u8; 32]> {
+    let raw = hex::decode(master_key_hex.trim())
+        .map_err(|e| PrismError::Credential(format!("invalid master key hex: {e}")))?;
+    raw.try_into().map_err(|_| {
+        PrismError::Credential("master key must be exactly 32 bytes (64 hex chars)".to_string())
+    })
+}
+
+fn require_session_manager() -> PrismResult<Arc<SessionManager>> {
+    let lc = lifecycle()?;
+    lc.session_manager
+        .lock()
+        .clone()
+        .ok_or_else(|| PrismError::Credential("session vault not configured".to_string()))
+}
+
+fn resolve_effective_cookie(
+    platform: &str,
+    explicit_cookie: Option<&str>,
+) -> (Option<String>, bool) {
+    if let Some(ck) = explicit_cookie.map(str::trim).filter(|s| !s.is_empty()) {
+        return (Some(ck.to_string()), false);
+    }
+    let Ok(lc) = lifecycle() else {
+        return (None, false);
+    };
+    let Some(mgr) = lc.session_manager.lock().clone() else {
+        return (None, false);
+    };
+    match mgr.get_cookie(platform, Some(DEFAULT_PROFILE)) {
+        Ok(Some(ck)) => (Some(ck), true),
+        _ => (None, false),
+    }
+}
+
+fn handle_auth_error<T>(
+    platform: &str,
+    used_stored_cookie: bool,
+    res: PrismResult<T>,
+) -> PrismResult<T> {
+    if used_stored_cookie {
+        if let Err(PrismError::NeedsLogin(ref reason)) = res {
+            if let Ok(lc) = lifecycle() {
+                if let Some(mgr) = lc.session_manager.lock().clone() {
+                    let _ = mgr.mark_expired(platform, Some(DEFAULT_PROFILE));
+                }
+                emit_event(
+                    lc,
+                    AppEvent::AuthExpired {
+                        platform_id: platform.trim().to_ascii_lowercase(),
+                        profile_id: DEFAULT_PROFILE.to_string(),
+                        challenge: AuthChallenge {
+                            platform_id: platform.trim().to_ascii_lowercase(),
+                            status: CredentialStatus::Expired,
+                            reason: reason.clone(),
+                            login_spec: core_auth_login_spec(platform),
+                        },
+                    },
+                );
+            }
+        }
+    }
+    res
+}
+
+/// Configures the encrypted SQLite session vault using a 32-byte (64 hex char) master key
+/// supplied by the host OS keystore (Android Keystore / Windows DPAPI / macOS Keychain).
+pub fn auth_configure_vault(db_path: &str, master_key_hex: &str) -> PrismResult<()> {
+    let lc = lifecycle()?;
+    let key = decode_master_key_hex(master_key_hex)?;
+    let mgr = Arc::new(SessionManager::open_with_key(db_path, key)?);
+    *lc.session_manager.lock() = Some(mgr);
+    Ok(())
+}
+
+/// Returns the data-driven visible WebView login specification for a platform.
+pub fn auth_login_spec(platform: &str) -> Option<AuthLoginSpec> {
+    core_auth_login_spec(platform)
+}
+
+/// Stores a sanitized session Cookie string captured from visible WebView login or user input.
+pub fn auth_set_cookie(platform: &str, profile: Option<&str>, raw_cookie: &str) -> PrismResult<()> {
+    let mgr = require_session_manager()?;
+    mgr.set_cookie(platform, profile, raw_cookie)
+}
+
+/// Imports active cookies from a Netscape `cookies.txt` export strictly scoped to platform domains.
+pub fn auth_import_netscape_cookies(
+    platform: &str,
+    profile: Option<&str>,
+    cookies_txt: &str,
+    extra_domain: Option<&str>,
+) -> PrismResult<usize> {
+    let mgr = require_session_manager()?;
+    let mut domains = cookie_domains_for_platform(platform);
+    if let Some(d) = extra_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        if !domains
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(d))
+        {
+            domains.push(d.to_ascii_lowercase());
+        }
+    }
+    mgr.import_netscape_cookies(platform, profile, cookies_txt, &domains)
+}
+
+/// Lists non-secret session metadata only (never returns plaintext cookies).
+pub fn auth_list_sessions() -> PrismResult<Vec<AccountSessionMeta>> {
+    let mgr = require_session_manager()?;
+    mgr.list_sessions()
+}
+
+pub fn auth_delete_session(platform: &str, profile: Option<&str>) -> PrismResult<bool> {
+    let mgr = require_session_manager()?;
+    mgr.delete_session(platform, profile)
+}
+
+pub fn auth_status(platform: &str, profile: Option<&str>) -> PrismResult<CredentialStatus> {
+    let mgr = require_session_manager()?;
+    mgr.status_of(platform, profile)
+}
+
+pub fn auth_challenge_for(platform: &str, reason: &str) -> PrismResult<AuthChallenge> {
+    let status = lifecycle()
+        .ok()
+        .and_then(|lc| lc.session_manager.lock().clone())
+        .and_then(|mgr| mgr.status_of(platform, Some(DEFAULT_PROFILE)).ok())
+        .unwrap_or(CredentialStatus::Missing);
+    Ok(AuthChallenge {
+        platform_id: platform.trim().to_ascii_lowercase(),
+        status,
+        reason: reason.to_string(),
+        login_spec: core_auth_login_spec(platform),
+    })
+}
+
+/// Fetches live room metadata from a registered platform (auto-injects vault cookie if configured).
+pub fn fetch_room_detail(
+    platform: &str,
+    room_id: &str,
+    cookie: Option<&str>,
+) -> PrismResult<RoomSnapshot> {
+    let lc = lifecycle()?;
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(platform, cookie);
+    let res =
+        lc.runtime
+            .block_on(client.fetch_room_detail(platform, room_id, eff_cookie.as_deref()));
+    handle_auth_error(platform, used_vault, res)
+}
+
+/// Resolves playable qualities and ordered CDN stream lines for a live room.
+pub fn fetch_play_resolution(
+    platform: &str,
+    room_id: &str,
+    quality_id: Option<&str>,
+    cookie: Option<&str>,
+) -> PrismResult<PlayResolution> {
+    let lc = lifecycle()?;
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(platform, cookie);
+    let res = lc.runtime.block_on(client.fetch_play_resolution(
+        platform,
+        room_id,
+        quality_id,
+        eff_cookie.as_deref(),
+    ));
+    handle_auth_error(platform, used_vault, res)
+}
+
+/// Opens a playback session lease, holding a persistent `keepSeat` / control WebSocket
+/// open for `niconico` and `fc2live` so HLS playlists stay authorized until closed.
+pub fn stream_session_open(
+    platform: &str,
+    room_id: &str,
+    quality_id: Option<&str>,
+    cookie: Option<&str>,
+) -> PrismResult<StreamSessionLease> {
+    let lc = lifecycle()?;
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(platform, cookie);
+    let norm = platform.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "niconico" => {
+            let res = lc.runtime.block_on(client.open_niconico_seat(
+                room_id,
+                eff_cookie.as_deref(),
+                true,
+            ));
+            let handle = handle_auth_error(platform, used_vault, res)?;
+            let resolution = handle.play_resolution(quality_id)?;
+            let message_server_uri = handle.message_server_uri();
+            let keepalive_active = handle.is_alive();
+            let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
+            lc.keepalive_sessions
+                .lock()
+                .insert(id, KeepAliveSession::Niconico(handle));
+            Ok(StreamSessionLease {
+                handle_id: Some(id),
+                resolution,
+                message_server_uri,
+                keepalive_active,
+            })
+        }
+        "fc2live" => {
+            let res = lc
+                .runtime
+                .block_on(client.open_fc2_control(room_id, eff_cookie.as_deref()));
+            let handle = handle_auth_error(platform, used_vault, res)?;
+            let resolution =
+                handle.play_resolution(quality_id, eff_cookie.as_deref().unwrap_or(""));
+            let keepalive_active = handle.is_alive();
+            let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
+            lc.keepalive_sessions
+                .lock()
+                .insert(id, KeepAliveSession::Fc2(handle));
+            Ok(StreamSessionLease {
+                handle_id: Some(id),
+                resolution,
+                message_server_uri: None,
+                keepalive_active,
+            })
+        }
+        _ => {
+            let res = lc.runtime.block_on(client.fetch_play_resolution(
+                platform,
+                room_id,
+                quality_id,
+                eff_cookie.as_deref(),
+            ));
+            let resolution = handle_auth_error(platform, used_vault, res)?;
+            Ok(StreamSessionLease {
+                handle_id: None,
+                resolution,
+                message_server_uri: None,
+                keepalive_active: false,
+            })
+        }
+    }
+}
+
+pub fn stream_session_is_alive(handle_id: u64) -> PrismResult<bool> {
+    let lc = lifecycle()?;
+    Ok(lc
+        .keepalive_sessions
+        .lock()
+        .get(&handle_id)
+        .is_some_and(KeepAliveSession::is_alive))
+}
+
+pub fn stream_session_last_error(handle_id: u64) -> PrismResult<Option<String>> {
+    let lc = lifecycle()?;
+    Ok(lc
+        .keepalive_sessions
+        .lock()
+        .get(&handle_id)
+        .and_then(KeepAliveSession::last_error))
+}
+
+pub fn stream_session_close(handle_id: u64) -> PrismResult<bool> {
+    let lc = lifecycle()?;
+    if let Some(mut sess) = lc.keepalive_sessions.lock().remove(&handle_id) {
+        sess.stop();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Starts live danmaku using an already-open `niconico` seat lease's `messageServer.viewUri`
+/// (avoiding a duplicate watch-page fetch and second seat WebSocket handshake).
+pub fn stream_session_danmaku_connect(
+    handle_id: u64,
+    chat_cap: usize,
+    priority_cap: usize,
+    dedup_window: usize,
+) -> PrismResult<u64> {
+    let lc = lifecycle()?;
+    let endpoint = match lc.keepalive_sessions.lock().get(&handle_id) {
+        Some(KeepAliveSession::Niconico(h)) => {
+            let view_uri = h.message_server_uri().ok_or_else(|| {
+                PrismError::StreamUnavailable(format!(
+                    "niconico seat lease `{handle_id}` has no NDGR messageServer.viewUri"
+                ))
+            })?;
+            let mut headers = std::collections::BTreeMap::new();
+            headers.insert(
+                "origin".to_string(),
+                prism_core::sites::niconico::NICO_ORIGIN.to_string(),
+            );
+            headers.insert(
+                "referer".to_string(),
+                format!("{}/", prism_core::sites::niconico::NICO_ORIGIN),
+            );
+            headers.insert(
+                "user-agent".to_string(),
+                prism_core::sites::niconico::NICO_UA.to_string(),
+            );
+            prism_core_types::DanmakuEndpoint {
+                platform_id: "niconico".to_string(),
+                room_id: h.program_id.clone(),
+                urls: vec![view_uri],
+                token: String::new(),
+                uid: 0,
+                buvid: String::new(),
+                headers,
+            }
+        }
+        Some(_) => {
+            return Err(PrismError::InvalidArgument(format!(
+                "lease `{handle_id}` does not expose a shared danmaku endpoint"
+            )));
+        }
+        None => {
+            return Err(PrismError::InvalidArgument(format!(
+                "unknown stream lease `{handle_id}`"
+            )));
+        }
+    };
+    let parent_cancel = lc.foreground_token.lock().clone();
+    let handle = LiveDanmakuHandle::spawn(
+        endpoint,
+        OutboundPolicy::StrictSsrf,
+        parent_cancel,
+        chat_cap,
+        priority_cap,
+        dedup_window,
+        lc.runtime.handle(),
+    )?;
+    let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
+    lc.live_danmaku_sessions.lock().insert(id, handle);
+    Ok(id)
+}
+
+/// Fetches a page of popular live rooms from a registered platform (general content only).
+pub fn fetch_popular(platform: &str, page: u32, page_size: u32) -> PrismResult<LiveRoomPage> {
+    fetch_popular_with_policy(platform, page, page_size, false)
+}
+
+/// Fetches a page of popular live rooms with explicit private mode inclusion policy (ADR-008).
+pub fn fetch_popular_with_policy(
+    platform: &str,
+    page: u32,
+    page_size: u32,
+    include_nsfw: bool,
+) -> PrismResult<LiveRoomPage> {
+    let lc = lifecycle()?;
+    let client = current_core_client(lc);
+    lc.runtime
+        .block_on(client.fetch_popular_with_policy(platform, page, page_size, include_nsfw))
+}
+
+/// Searches live rooms on a registered platform (general content only).
+pub fn search_rooms(platform: &str, keyword: &str, page: u32) -> PrismResult<LiveRoomPage> {
+    search_rooms_with_policy(platform, keyword, page, false)
+}
+
+/// Searches live rooms with explicit private mode inclusion policy (ADR-008).
+pub fn search_rooms_with_policy(
+    platform: &str,
+    keyword: &str,
+    page: u32,
+    include_nsfw: bool,
+) -> PrismResult<LiveRoomPage> {
+    let lc = lifecycle()?;
+    let client = current_core_client(lc);
+    lc.runtime
+        .block_on(client.search_rooms_with_policy(platform, keyword, page, include_nsfw))
+}
+
+/// Connects a live WebSocket danmaku session bound to the mobile foreground cancellation token.
+/// Drain events with [`danmaku_session_drain_frame`] and disconnect with [`danmaku_session_close`].
+pub fn danmaku_connect_live(
+    platform: &str,
+    room_id: &str,
+    cookie: Option<&str>,
+    chat_cap: usize,
+    priority_cap: usize,
+    dedup_window: usize,
+) -> PrismResult<u64> {
+    let lc = lifecycle()?;
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(platform, cookie);
+    let endpoint_res = lc.runtime.block_on(client.fetch_danmaku_endpoint(
+        platform,
+        room_id,
+        eff_cookie.as_deref(),
+    ));
+    let endpoint = handle_auth_error(platform, used_vault, endpoint_res)?;
+    let parent_cancel = lc.foreground_token.lock().clone();
+    let handle = LiveDanmakuHandle::spawn(
+        endpoint,
+        OutboundPolicy::StrictSsrf,
+        parent_cancel,
+        chat_cap,
+        priority_cap,
+        dedup_window,
+        lc.runtime.handle(),
+    )?;
+    let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
+    lc.live_danmaku_sessions.lock().insert(id, handle);
+    Ok(id)
+}
+
+pub fn store_upsert_iptv_subscription(
+    db_path: Option<&str>,
+    sub: &IptvSubscriptionRecord,
+) -> PrismResult<()> {
+    let store = match db_path {
+        Some(path) => PrismStore::open(path)?,
+        None => PrismStore::open_in_memory()?,
+    };
+    store.upsert_iptv_subscription(sub)
+}
+
+pub fn store_list_iptv_subscriptions(
+    db_path: Option<&str>,
+    policy: &ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> PrismResult<Vec<IptvSubscriptionRecord>> {
+    let store = match db_path {
+        Some(path) => PrismStore::open(path)?,
+        None => PrismStore::open_in_memory()?,
+    };
+    store.list_iptv_subscriptions(policy, is_tv_mode)
+}
+
+pub fn store_delete_iptv_subscription(db_path: Option<&str>, id: &str) -> PrismResult<bool> {
+    let store = match db_path {
+        Some(path) => PrismStore::open(path)?,
+        None => PrismStore::open_in_memory()?,
+    };
+    store.delete_iptv_subscription(id)
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking `spawn_blocking` Store & Optimistic-UI FFI (structured AppError)
+// ---------------------------------------------------------------------------
+
+fn open_store_opt(db_path: Option<String>) -> PrismResult<Arc<PrismStore>> {
+    let Some(raw_path) = db_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return PrismStore::open_in_memory().map(Arc::new);
+    };
+    let lc = lifecycle()?;
+    let cache_key = std::fs::canonicalize(&raw_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw_path.clone());
+    let mut pool = lc.store_pool.lock();
+    if let Some(existing) = pool.get(&cache_key) {
+        return Ok(Arc::clone(existing));
+    }
+    let cache = Arc::new(LruFollowSummaryCache::new(
+        FOLLOW_CACHE_MAX_ENTRIES,
+        Duration::from_secs(FOLLOW_CACHE_TTL_SECS),
+    ));
+    let store = Arc::new(PrismStore::open_with_cache(&raw_path, cache)?);
+    pool.insert(cache_key, Arc::clone(&store));
+    Ok(store)
+}
+
+pub async fn store_upsert_follow_async(
+    db_path: Option<String>,
+    record: FollowRecord,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.upsert_follow_ack(&record))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_remove_follow_async(
+    db_path: Option<String>,
+    platform_id: String,
+    room_id: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.remove_follow_ack(&platform_id, &room_id))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_list_follows_summary_page_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+    custom_space_id: Option<String>,
+    cursor: Option<PageCursor>,
+    limit: usize,
+) -> Result<CursorPage<FollowSummary>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || {
+            open_store_opt(db_path)?.list_follows_summary_page(
+                &policy,
+                is_tv_mode,
+                custom_space_id.as_deref(),
+                cursor.as_ref(),
+                limit,
+            )
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_get_follow_detail_async(
+    db_path: Option<String>,
+    platform_id: String,
+    room_id: String,
+) -> Result<Option<FollowRecord>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.get_follow_detail(&platform_id, &room_id))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_record_history_async(
+    db_path: Option<String>,
+    entry: WatchHistoryEntry,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.record_watch_history_ack(&entry))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_list_history_page_async(
+    db_path: Option<String>,
+    cursor: Option<PageCursor>,
+    limit: usize,
+) -> Result<CursorPage<WatchHistoryEntry>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || {
+            open_store_opt(db_path)?.recent_history_page(cursor.as_ref(), limit)
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+/// Runs transactional v5 backup import off the async reactor while streaming progress events
+/// (maps cleanly onto FRB `StreamSink<ProgressEvent>` or any IPC progress channel).
+pub async fn import_v5_follows_with_progress<F>(
+    db_path: Option<String>,
+    json_payload: String,
+    task_id: String,
+    on_progress: F,
+) -> Result<ImportReport, AppError>
+where
+    F: FnMut(ProgressEvent) + Send + 'static,
+{
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || {
+            let store = open_store_opt(db_path)?;
+            import_v5_follows_json_with_progress(&store, &json_payload, &task_id, on_progress)
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+/// Non-generic variant of v5 backup import that streams `AppEvent::TaskProgress`
+/// directly to the global event bus (ready for FRB `StreamSink` / Tauri `Channel`).
+pub async fn import_v5_follows_channel_async(
+    request_id: Option<String>,
+    db_path: Option<String>,
+    json_payload: String,
+    task_id: String,
+) -> Result<ImportReport, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let tx = lc.event_tx.clone();
+    let task_id_done = task_id.clone();
+    let fut = async move {
+        lc.runtime
+            .spawn_blocking(move || {
+                let store = open_store_opt(db_path)?;
+                import_v5_follows_json_with_progress(&store, &json_payload, &task_id, |ev| {
+                    let _ = tx.send(AppEvent::TaskProgress(ev));
+                })
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from)
+    };
+    let res = run_cancellable(&token, fut).await;
+    if matches!(res, Err(AppError::Cancelled(_))) {
+        emit_event(
+            lc,
+            AppEvent::TaskProgress(ProgressEvent {
+                task_id: task_id_done,
+                stage: "cancelled".to_string(),
+                current: 0,
+                total: 0,
+                message: "导入已取消".to_string(),
+                done: true,
+            }),
+        );
+    }
+    res
+}
+
+pub async fn store_upsert_space_async(
+    db_path: Option<String>,
+    space: SpaceCollection,
+    sort_order: i64,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.upsert_space_ack(&space, sort_order))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_delete_space_async(
+    db_path: Option<String>,
+    id: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.delete_space_ack(&id))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_list_spaces_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<Vec<SpaceCollection>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.list_spaces(&policy, is_tv_mode))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_get_content_filter_policy_async(
+    db_path: Option<String>,
+) -> Result<ContentFilterPolicy, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.get_content_filter_policy())
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_set_content_filter_policy_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.set_content_filter_policy_ack(&policy))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_move_follows_to_space_async(
+    db_path: Option<String>,
+    targets: Vec<FollowRef>,
+    custom_space_id: Option<String>,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || {
+            let keys: Vec<(String, String)> = targets
+                .into_iter()
+                .map(|r| (r.platform_id, r.room_id))
+                .collect();
+            open_store_opt(db_path)?.move_follows_to_space_ack(&keys, custom_space_id.as_deref())
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_export_follows_json_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<String, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.export_follows_json(&policy, is_tv_mode))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_delete_history_async(
+    db_path: Option<String>,
+    id: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.delete_watch_history_ack(&id))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_clear_history_async(db_path: Option<String>) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.clear_watch_history_ack())
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_upsert_iptv_subscription_async(
+    db_path: Option<String>,
+    sub: IptvSubscriptionRecord,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.upsert_iptv_subscription_ack(&sub))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_list_iptv_subscriptions_page_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+    cursor: Option<PageCursor>,
+    limit: usize,
+) -> Result<CursorPage<IptvSubscriptionRecord>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || {
+            open_store_opt(db_path)?.list_iptv_subscriptions_page(
+                &policy,
+                is_tv_mode,
+                cursor.as_ref(),
+                limit,
+            )
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_delete_iptv_subscription_async(
+    db_path: Option<String>,
+    id: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.delete_iptv_subscription_ack(&id))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_upsert_plugin_async(
+    db_path: Option<String>,
+    plugin: PluginRecord,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.upsert_plugin_record_ack(&plugin))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_set_plugin_enabled_async(
+    db_path: Option<String>,
+    id: String,
+    enabled: bool,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.set_plugin_enabled_ack(&id, enabled))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_list_plugins_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<Vec<PluginRecord>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.list_plugin_records(&policy, is_tv_mode))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_delete_plugin_async(
+    db_path: Option<String>,
+    id: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.delete_plugin_record_ack(&id))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking Cancellable Auth, Live, Batch Probe, IPTV & Plugin Async APIs
+// ---------------------------------------------------------------------------
+
+pub async fn auth_configure_vault_async(
+    db_path: String,
+    master_key_hex: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || auth_configure_vault(&db_path, &master_key_hex))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+    Ok(MutationAck {
+        id: "auth_vault".to_string(),
+        ok: true,
+        updated_at_ms: now_epoch_ms(),
+    })
+}
+
+pub async fn auth_set_cookie_async(
+    platform: String,
+    profile: Option<String>,
+    raw_cookie: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let id = format!(
+        "{}:{}",
+        platform.trim().to_ascii_lowercase(),
+        profile.as_deref().unwrap_or(DEFAULT_PROFILE)
+    );
+    lc.runtime
+        .spawn_blocking(move || auth_set_cookie(&platform, profile.as_deref(), &raw_cookie))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+    Ok(MutationAck {
+        id,
+        ok: true,
+        updated_at_ms: now_epoch_ms(),
+    })
+}
+
+pub async fn auth_delete_session_async(
+    platform: String,
+    profile: Option<String>,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let id = format!(
+        "{}:{}",
+        platform.trim().to_ascii_lowercase(),
+        profile.as_deref().unwrap_or(DEFAULT_PROFILE)
+    );
+    let removed = lc
+        .runtime
+        .spawn_blocking(move || auth_delete_session(&platform, profile.as_deref()))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+    Ok(MutationAck {
+        id,
+        ok: removed,
+        updated_at_ms: now_epoch_ms(),
+    })
+}
+
+pub async fn auth_list_sessions_async() -> Result<Vec<AccountSessionMeta>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(auth_list_sessions)
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn fetch_popular_async(
+    request_id: Option<String>,
+    platform: String,
+    page: u32,
+    page_size: u32,
+    include_nsfw: bool,
+) -> Result<LiveRoomPage, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_core_client(lc);
+    run_cancellable(&token, async move {
+        client
+            .fetch_popular_with_policy(&platform, page, page_size, include_nsfw)
+            .await
+            .map_err(AppError::from)
+    })
+    .await
+}
+
+pub async fn search_rooms_async(
+    request_id: Option<String>,
+    platform: String,
+    keyword: String,
+    page: u32,
+    include_nsfw: bool,
+) -> Result<LiveRoomPage, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_core_client(lc);
+    run_cancellable(&token, async move {
+        client
+            .search_rooms_with_policy(&platform, &keyword, page, include_nsfw)
+            .await
+            .map_err(AppError::from)
+    })
+    .await
+}
+
+pub async fn fetch_room_detail_async(
+    request_id: Option<String>,
+    platform: String,
+    room_id: String,
+    cookie: Option<String>,
+) -> Result<RoomSnapshot, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
+    run_cancellable(&token, async move {
+        let res = client
+            .fetch_room_detail(&platform, &room_id, eff_cookie.as_deref())
+            .await;
+        handle_auth_error(&platform, used_vault, res).map_err(AppError::from)
+    })
+    .await
+}
+
+pub async fn fetch_play_resolution_async(
+    request_id: Option<String>,
+    platform: String,
+    room_id: String,
+    quality_id: Option<String>,
+    cookie: Option<String>,
+) -> Result<PlayResolution, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
+    run_cancellable(&token, async move {
+        let res = client
+            .fetch_play_resolution(
+                &platform,
+                &room_id,
+                quality_id.as_deref(),
+                eff_cookie.as_deref(),
+            )
+            .await;
+        handle_auth_error(&platform, used_vault, res).map_err(AppError::from)
+    })
+    .await
+}
+
+pub async fn stream_session_open_async(
+    request_id: Option<String>,
+    platform: String,
+    room_id: String,
+    quality_id: Option<String>,
+    cookie: Option<String>,
+) -> Result<StreamSessionLease, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
+    let norm = platform.trim().to_ascii_lowercase();
+    run_cancellable(&token, async move {
+        match norm.as_str() {
+            "niconico" => {
+                let res = client
+                    .open_niconico_seat(&room_id, eff_cookie.as_deref(), true)
+                    .await;
+                let handle =
+                    handle_auth_error(&platform, used_vault, res).map_err(AppError::from)?;
+                let resolution = handle
+                    .play_resolution(quality_id.as_deref())
+                    .map_err(AppError::from)?;
+                let message_server_uri = handle.message_server_uri();
+                let keepalive_active = handle.is_alive();
+                let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
+                lc.keepalive_sessions
+                    .lock()
+                    .insert(id, KeepAliveSession::Niconico(handle));
+                Ok(StreamSessionLease {
+                    handle_id: Some(id),
+                    resolution,
+                    message_server_uri,
+                    keepalive_active,
+                })
+            }
+            "fc2live" => {
+                let res = client
+                    .open_fc2_control(&room_id, eff_cookie.as_deref())
+                    .await;
+                let handle =
+                    handle_auth_error(&platform, used_vault, res).map_err(AppError::from)?;
+                let resolution = handle
+                    .play_resolution(quality_id.as_deref(), eff_cookie.as_deref().unwrap_or(""));
+                let keepalive_active = handle.is_alive();
+                let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
+                lc.keepalive_sessions
+                    .lock()
+                    .insert(id, KeepAliveSession::Fc2(handle));
+                Ok(StreamSessionLease {
+                    handle_id: Some(id),
+                    resolution,
+                    message_server_uri: None,
+                    keepalive_active,
+                })
+            }
+            _ => {
+                let res = client
+                    .fetch_play_resolution(
+                        &platform,
+                        &room_id,
+                        quality_id.as_deref(),
+                        eff_cookie.as_deref(),
+                    )
+                    .await;
+                let resolution =
+                    handle_auth_error(&platform, used_vault, res).map_err(AppError::from)?;
+                Ok(StreamSessionLease {
+                    handle_id: None,
+                    resolution,
+                    message_server_uri: None,
+                    keepalive_active: false,
+                })
+            }
+        }
+    })
+    .await
+}
+
+pub async fn danmaku_connect_live_async(
+    request_id: Option<String>,
+    platform: String,
+    room_id: String,
+    cookie: Option<String>,
+    chat_cap: usize,
+    priority_cap: usize,
+    dedup_window: usize,
+) -> Result<u64, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_core_client(lc);
+    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
+    run_cancellable(&token, async move {
+        let endpoint_res = client
+            .fetch_danmaku_endpoint(&platform, &room_id, eff_cookie.as_deref())
+            .await;
+        let endpoint =
+            handle_auth_error(&platform, used_vault, endpoint_res).map_err(AppError::from)?;
+        let parent_cancel = lc.foreground_token.lock().clone();
+        let handle = LiveDanmakuHandle::spawn(
+            endpoint,
+            OutboundPolicy::StrictSsrf,
+            parent_cancel,
+            chat_cap,
+            priority_cap,
+            dedup_window,
+            lc.runtime.handle(),
+        )
+        .map_err(AppError::from)?;
+        let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
+        lc.live_danmaku_sessions.lock().insert(id, handle);
+        Ok(id)
+    })
+    .await
+}
+
+/// Bounded-concurrency, cancellable batch live-status check emitting
+/// `AppEvent::LiveStatusDelta` and `AppEvent::TaskProgress` updates per room.
+pub async fn check_live_batch_async(
+    request_id: Option<String>,
+    targets: Vec<FollowRef>,
+    max_concurrency: usize,
+) -> Result<Vec<LiveStatusSnapshot>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let total = targets.len();
+    let task_id = request_id
+        .clone()
+        .unwrap_or_else(|| "check_live_batch".to_string());
+    if total == 0 {
+        emit_event(
+            lc,
+            AppEvent::TaskProgress(ProgressEvent {
+                task_id,
+                stage: "completed".to_string(),
+                current: 0,
+                total: 0,
+                message: "无可探活房间".to_string(),
+                done: true,
+            }),
+        );
+        return Ok(Vec::new());
+    }
+
+    let client = current_core_client(lc);
+    let sem = Arc::new(Semaphore::new(max_concurrency.clamp(1, 16)));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for target in targets {
+        let sem_c = Arc::clone(&sem);
+        let client_c = Arc::clone(&client);
+        let tok_c = token.clone();
+        let (eff_cookie, used_vault) = resolve_effective_cookie(&target.platform_id, None);
+        join_set.spawn(async move {
+            let permit = tokio::select! {
+                _ = tok_c.cancelled() => return None,
+                p = sem_c.acquire_owned() => p.ok()?,
+            };
+            let _permit = permit;
+            if tok_c.is_cancelled() {
+                return None;
+            }
+            let res = tokio::select! {
+                _ = tok_c.cancelled() => return None,
+                r = client_c.fetch_room_detail(
+                    &target.platform_id,
+                    &target.room_id,
+                    eff_cookie.as_deref(),
+                ) => r,
+            };
+            let checked_at_ms = now_epoch_ms();
+            let snap = match handle_auth_error(&target.platform_id, used_vault, res) {
+                Ok(room) => {
+                    let viewer_count = room
+                        .metadata
+                        .get("viewer_count")
+                        .or_else(|| room.metadata.get("online"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    LiveStatusSnapshot {
+                        platform_id: target.platform_id,
+                        room_id: target.room_id,
+                        is_live: room.is_live,
+                        title: room.title,
+                        creator_name: room.creator_name,
+                        viewer_count,
+                        cover_url: room.cover_url.filter(|s| !s.is_empty()),
+                        checked_at_ms,
+                        error: None,
+                    }
+                }
+                Err(e) => LiveStatusSnapshot {
+                    platform_id: target.platform_id,
+                    room_id: target.room_id,
+                    is_live: false,
+                    title: String::new(),
+                    creator_name: String::new(),
+                    viewer_count: 0,
+                    cover_url: None,
+                    checked_at_ms,
+                    error: Some(AppError::from(e)),
+                },
+            };
+            Some(snap)
+        });
+    }
+
+    let mut results = Vec::with_capacity(total);
+    let mut completed = 0usize;
+    while let Some(joined) = tokio::select! {
+        _ = token.cancelled() => {
+            join_set.abort_all();
+            return Err(AppError::Cancelled("batch live check cancelled".to_string()));
+        }
+        next = join_set.join_next() => next,
+    } {
+        if let Ok(Some(snap)) = joined {
+            completed += 1;
+            if snap.error.is_none() {
+                emit_event(
+                    lc,
+                    AppEvent::LiveStatusDelta {
+                        platform_id: snap.platform_id.clone(),
+                        room_id: snap.room_id.clone(),
+                        is_live: snap.is_live,
+                        title: snap.title.clone(),
+                        viewer_count: snap.viewer_count,
+                        checked_at_ms: snap.checked_at_ms,
+                    },
+                );
+            }
+            emit_event(
+                lc,
+                AppEvent::TaskProgress(ProgressEvent {
+                    task_id: task_id.clone(),
+                    stage: "probing".to_string(),
+                    current: completed,
+                    total,
+                    message: format!("已探活 {completed}/{total}"),
+                    done: false,
+                }),
+            );
+            results.push(snap);
+        }
+    }
+
+    emit_event(
+        lc,
+        AppEvent::TaskProgress(ProgressEvent {
+            task_id,
+            stage: "completed".to_string(),
+            current: completed,
+            total,
+            message: format!("探活完成：{completed}/{total}"),
+            done: true,
+        }),
+    );
+    Ok(results)
+}
+
+/// Fetches a remote M3U/M3U8 playlist under `OutboundPolicy::StrictSsrf` with
+/// optional ETag conditional GET (`If-None-Match`) and off-thread parsing.
+pub async fn fetch_iptv_m3u_async(
+    request_id: Option<String>,
+    url: String,
+    etag: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<IptvFetchResult, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_iptv_client(lc);
+    run_cancellable(&token, async move {
+        let mut headers = HashMap::new();
+        if let Some(tag) = etag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            headers.insert("If-None-Match".to_string(), tag);
+        }
+        let resp = client
+            .send_request_full(
+                Method::GET,
+                &url,
+                &headers,
+                None,
+                "iptv",
+                NetworkMode::Direct,
+            )
+            .await
+            .map_err(|e| match e {
+                prism_net::tls_client::TlsClientError::SecurityPolicy(m) => {
+                    AppError::SecurityPolicy(m)
+                }
+                other => AppError::Network(other.to_string()),
+            })?;
+        if resp.status == 304 {
+            return Ok(IptvFetchResult {
+                not_modified: true,
+                etag: resp.headers.get("etag").cloned(),
+                channels: Vec::new(),
+            });
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(AppError::Network(format!("HTTP {}", resp.status)));
+        }
+        let next_etag = resp.headers.get("etag").cloned();
+        let body_bytes = resp.body;
+        let channels = lc
+            .runtime
+            .spawn_blocking(move || {
+                let text = String::from_utf8_lossy(&body_bytes);
+                filter_channels(parse_m3u(&text), &policy, is_tv_mode)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?;
+        Ok(IptvFetchResult {
+            not_modified: false,
+            etag: next_etag,
+            channels,
+        })
+    })
+    .await
+}
+
+/// Cancellable off-thread QuickJS-NG plugin probe returning structured `AppError`.
+#[allow(clippy::too_many_arguments)]
+pub async fn plugin_probe_async(
+    request_id: Option<String>,
+    manifest_json: String,
+    script_bytes: Vec<u8>,
+    room_id: String,
+    trusted_pubkeys_hex: Vec<String>,
+    allow_unsigned_local_dev: bool,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<String, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    run_cancellable(&token, async move {
+        lc.runtime
+            .spawn_blocking(move || {
+                plugin_probe_json(
+                    &manifest_json,
+                    &script_bytes,
+                    &room_id,
+                    trusted_pubkeys_hex,
+                    allow_unsigned_local_dev,
+                    &policy,
+                    is_tv_mode,
+                )
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +2268,64 @@ pub fn verify_plugin_manifest_json(
     Ok(verified.manifest)
 }
 
+/// Verifies a plugin bundle and executes `getRoomInfo` + `getPlayResolution` inside an
+/// isolated QuickJS-NG sandbox with `OutboundPolicy::StrictSsrf` enabled.
+pub fn plugin_probe_json(
+    manifest_json: &str,
+    script_bytes: &[u8],
+    room_id: &str,
+    trusted_pubkeys_hex: Vec<String>,
+    allow_unsigned_local_dev: bool,
+    policy: &ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> PrismResult<String> {
+    let manifest: PluginManifest =
+        serde_json::from_str(manifest_json).map_err(|e| PrismError::Parse {
+            platform: "plugin".to_string(),
+            message: format!("invalid manifest json: {e}"),
+        })?;
+    let verified = verify_plugin_bundle(
+        manifest,
+        script_bytes,
+        &PluginVerifyOptions {
+            trusted_pubkeys_hex,
+            allow_unsigned_local_dev,
+        },
+        policy,
+        is_tv_mode,
+    )?;
+    let plugin_id = verified.manifest.id.clone();
+    let is_unsigned = verified.is_locally_unsigned;
+    let manifest_out = verified.manifest.clone();
+
+    let lc = lifecycle()?;
+    let http = Arc::new(StealthTlsClient::new(ProxyConfig {
+        outbound_policy: OutboundPolicy::StrictSsrf,
+        ..ProxyConfig::default()
+    })?);
+    let runtime =
+        JsPluginRuntime::spawn(http, lc.runtime.handle().clone(), JsPluginLimits::default())?;
+    runtime.register(verified)?;
+
+    // Auto-inject domain-scoped vault cookies inside Rust only (never exposed to JS).
+    let (eff_cookie, _) = resolve_effective_cookie(&plugin_id, None);
+    let room = runtime.fetch_room_info_with_cookie(&plugin_id, room_id, eff_cookie.as_deref())?;
+    let (play, play_error) =
+        match runtime.fetch_play_resolution_with_cookie(&plugin_id, room_id, eff_cookie.as_deref())
+        {
+            Ok(p) => (Some(p), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+    serde_json::to_string(&serde_json::json!({
+        "manifest": manifest_out,
+        "locally_unsigned": is_unsigned,
+        "room": room,
+        "play": play,
+        "play_error": play_error,
+    }))
+    .map_err(|e| PrismError::InvalidArgument(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,7 +2336,7 @@ mod tests {
         assert!(on_app_pause().is_ok());
         assert!(on_app_resume().is_ok());
         assert!(list_default_spaces().len() >= 5);
-        assert_eq!(list_tier1_platforms().len(), 6);
+        assert_eq!(list_tier1_platforms().len(), 34);
 
         // 1. Relay session registration with bearer token
         let local_url = relay_register_session(
@@ -474,5 +2389,272 @@ mod tests {
         let report = import_v5_follows_json(None, v5_json).unwrap();
         assert_eq!(report.imported, 1);
         assert_eq!(report.skipped, 0);
+
+        // 5. Session vault + visible WebView login spec FFI (using temp SQLite DB)
+        let tmp_db = std::env::temp_dir().join(format!(
+            "prism_ffi_auth_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let key_hex = "11".repeat(32);
+        auth_configure_vault(&tmp_db.to_string_lossy(), &key_hex).unwrap();
+        let spec = auth_login_spec("chzzk").unwrap();
+        assert!(spec.login_url.starts_with("https://nid.naver.com/"));
+        auth_set_cookie("chzzk", None, "NID_AUT=aaa; NID_SES=bbb").unwrap();
+        assert_eq!(auth_status("chzzk", None).unwrap(), CredentialStatus::Valid);
+        let sessions = auth_list_sessions().unwrap();
+        assert!(sessions.iter().any(|s| s.platform_id == "chzzk"));
+        assert!(!format!("{sessions:?}").contains("aaa"));
+        let challenge = auth_challenge_for("chzzk", "region login required").unwrap();
+        assert_eq!(challenge.status, CredentialStatus::Valid);
+        assert!(challenge.login_spec.is_some());
+        assert!(auth_delete_session("chzzk", None).unwrap());
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(tmp_db.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(tmp_db.with_extension("sqlite-shm"));
+
+        // 6. Store pool reuse, event bus, request cancellation, async CRUD, SSRF IPTV & shutdown
+        let tmp_app_db = std::env::temp_dir().join(format!(
+            "prism_ffi_async_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db_str = tmp_app_db.to_string_lossy().into_owned();
+        let mut rx = subscribe_events().unwrap();
+        let lc = lifecycle().unwrap();
+        lc.runtime.block_on(async {
+            // Async import emits TaskProgress on the global event bus
+            let rep = import_v5_follows_channel_async(
+                Some("imp1".to_string()),
+                Some(db_str.clone()),
+                v5_json.to_string(),
+                "task_imp1".to_string(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rep.imported, 1);
+
+            let mut saw_done_progress = false;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, AppEvent::TaskProgress(p) if p.task_id == "task_imp1" && p.done) {
+                    saw_done_progress = true;
+                }
+            }
+            assert!(saw_done_progress);
+
+            // Pooled async spaces / policy / move / export / history / IPTV / plugin CRUD
+            let policy = ContentFilterPolicy::default();
+            assert!(
+                store_set_content_filter_policy_async(Some(db_str.clone()), policy)
+                    .await
+                    .unwrap()
+                    .ok
+            );
+            assert_eq!(
+                store_get_content_filter_policy_async(Some(db_str.clone()))
+                    .await
+                    .unwrap(),
+                policy
+            );
+            assert!(
+                store_upsert_space_async(
+                    Some(db_str.clone()),
+                    SpaceCollection {
+                        id: "custom_sp".to_string(),
+                        name: "精选".to_string(),
+                        icon: "star".to_string(),
+                        domains: vec![],
+                        pinned_room_keys: vec![],
+                        requires_nsfw_opt_in: false,
+                    },
+                    99,
+                )
+                .await
+                .unwrap()
+                .ok
+            );
+            assert!(
+                store_move_follows_to_space_async(
+                    Some(db_str.clone()),
+                    vec![FollowRef {
+                        platform_id: "bilibili".to_string(),
+                        room_id: "21452505".to_string(),
+                    }],
+                    Some("custom_sp".to_string()),
+                )
+                .await
+                .unwrap()
+                .ok
+            );
+            let exported = store_export_follows_json_async(Some(db_str.clone()), policy, false)
+                .await
+                .unwrap();
+            assert!(exported.contains("21452505"));
+
+            assert!(
+                store_record_history_async(
+                    Some(db_str.clone()),
+                    WatchHistoryEntry {
+                        id: "hist_async_1".to_string(),
+                        platform_id: "bilibili".to_string(),
+                        room_id: "21452505".to_string(),
+                        title: "Live".to_string(),
+                        creator_name: "Host".to_string(),
+                        watched_at_ms: 100,
+                        duration_secs: 10,
+                    },
+                )
+                .await
+                .unwrap()
+                .ok
+            );
+            assert!(
+                store_delete_history_async(Some(db_str.clone()), "hist_async_1".to_string())
+                    .await
+                    .unwrap()
+                    .ok
+            );
+            assert!(
+                store_clear_history_async(Some(db_str.clone()))
+                    .await
+                    .unwrap()
+                    .ok
+            );
+
+            assert!(
+                store_upsert_iptv_subscription_async(
+                    Some(db_str.clone()),
+                    IptvSubscriptionRecord {
+                        id: "sub1".to_string(),
+                        name: "News".to_string(),
+                        m3u_url: "https://example.com/list.m3u".to_string(),
+                        epg_url: String::new(),
+                        content_rating: prism_core_types::ContentRating::General,
+                        updated_at_ms: 50,
+                    },
+                )
+                .await
+                .unwrap()
+                .ok
+            );
+            let sub_page = store_list_iptv_subscriptions_page_async(
+                Some(db_str.clone()),
+                policy,
+                false,
+                None,
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(sub_page.items.len(), 1);
+            assert!(
+                store_delete_iptv_subscription_async(Some(db_str.clone()), "sub1".to_string())
+                    .await
+                    .unwrap()
+                    .ok
+            );
+
+            assert!(
+                store_upsert_plugin_async(
+                    Some(db_str.clone()),
+                    PluginRecord {
+                        id: "demo.p".to_string(),
+                        name: "Demo".to_string(),
+                        version: "1.0.0".to_string(),
+                        sha256_hex: "00".repeat(32),
+                        enabled: true,
+                        source_url: None,
+                        content_rating: prism_core_types::ContentRating::General,
+                        updated_at_ms: 10,
+                    },
+                )
+                .await
+                .unwrap()
+                .ok
+            );
+            assert!(
+                store_set_plugin_enabled_async(Some(db_str.clone()), "demo.p".to_string(), false)
+                    .await
+                    .unwrap()
+                    .ok
+            );
+            assert_eq!(
+                store_list_plugins_async(Some(db_str.clone()), policy, false)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                store_delete_plugin_async(Some(db_str.clone()), "demo.p".to_string())
+                    .await
+                    .unwrap()
+                    .ok
+            );
+
+            // Empty batch check succeeds and emits completion event
+            assert!(check_live_batch_async(Some("b1".to_string()), vec![], 4)
+                .await
+                .unwrap()
+                .is_empty());
+
+            // StrictSsrf blocks loopback IPTV playlist fetches
+            let ssrf_err = fetch_iptv_m3u_async(
+                Some("iptv1".to_string()),
+                "http://127.0.0.1:9/list.m3u".to_string(),
+                None,
+                policy,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(ssrf_err, AppError::SecurityPolicy(_)));
+
+            // Request cancellation token aborts cleanly
+            let (tok, _guard) = register_request(lc, Some("cancel_me"));
+            assert!(cancel_request("cancel_me").unwrap());
+            let cancel_err = run_cancellable(&tok, async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok::<(), AppError>(())
+            })
+            .await
+            .unwrap_err();
+            assert!(cancel_err.is_cancelled());
+
+            // Relay config registration + active recordings + graceful shutdown + resume
+            let relay_url = relay_register_with_config_async(RelayRegisterRequest {
+                session_id: "ffi_cfg_1".to_string(),
+                lease_handle_id: None,
+                upstream_url: "https://cdn.example.com/live.flv".to_string(),
+                backup_urls: vec!["https://cdn2.example.com/live.flv".to_string()],
+                site: "bilibili".to_string(),
+                network_mode: NetworkMode::Direct,
+                headers: HashMap::new(),
+                is_flv: true,
+                auth_token: Some("tok-abc".to_string()),
+                stall_timeout_ms: Some(5000),
+                min_bitrate_bps: Some(128_000),
+                expires_at_ms: None,
+                lease_lead_ms: None,
+            })
+            .await
+            .unwrap();
+            assert!(relay_url.contains("/stream/ffi_cfg_1?token=tok-abc"));
+            assert!(relay_active_recordings().unwrap().is_empty());
+        });
+        assert!(on_app_shutdown().unwrap().ok);
+        assert!(on_app_resume().is_ok());
+
+        // Drop pooled store handle before removing temp DB files on Windows
+        lc.store_pool.lock().clear();
+        let _ = std::fs::remove_file(&tmp_app_db);
+        let _ = std::fs::remove_file(tmp_app_db.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(tmp_app_db.with_extension("sqlite-shm"));
     }
 }

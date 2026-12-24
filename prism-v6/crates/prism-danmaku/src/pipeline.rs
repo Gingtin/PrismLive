@@ -6,7 +6,11 @@ use prism_core_types::{DanmakuEvent, DanmakuKind, PrismError, PrismResult};
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::DanmakuRingBuffer;
-use crate::protocol::{bilibili, douyu};
+use crate::protocol::{
+    acfun, bigo, bilibili, cc, chzzk, douyin, douyu, fc2live, huya, jdlive, kick, kilakila,
+    kugoulive, looklive, pandalive, picarto, seventeenlive, showroom, sixroom, soop, twitcasting,
+    twitch, xiaohongshu,
+};
 use crate::simhash::DanmakuDedupFilter;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +61,27 @@ impl DanmakuPipeline {
                 })
                 .collect(),
             "douyu" => douyu::decode_frames(packet)?,
+            "huya" => huya::decode_frames(packet)?,
+            "douyin" => douyin::decode_frame(packet)?.1,
+            "twitch" => twitch::decode_events(packet),
+            "fc2live" => fc2live::decode_events(packet),
+            "picarto" => picarto::decode_events(packet),
+            "chzzk" => chzzk::decode_events(packet),
+            "pandalive" => pandalive::decode_events(packet),
+            "soop" => soop::decode_events(packet),
+            "kick" => kick::decode_events(packet),
+            "showroom" => showroom::decode_events(packet),
+            "twitcasting" => twitcasting::decode_events(packet),
+            "xiaohongshu" => xiaohongshu::decode_events(packet),
+            "jdlive" => jdlive::decode_events(packet),
+            "kilakila" => kilakila::decode_events(packet),
+            "sixroom" => sixroom::decode_events(packet),
+            "bigo" => bigo::decode_events(packet),
+            "seventeenlive" => seventeenlive::decode_events(packet),
+            "looklive" => looklive::decode_events(packet),
+            "cc" => cc::decode_events(packet),
+            "kugoulive" => kugoulive::decode_events(packet),
+            "acfun" => acfun::decode_push(packet).events,
             other => {
                 return Err(PrismError::InvalidArgument(format!(
                     "unsupported danmaku protocol `{other}`"

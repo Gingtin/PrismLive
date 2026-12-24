@@ -1,11 +1,22 @@
 //! Local SQLite (WAL) persistence, diversified Spaces, follows, settings (including
-//! optional NSFW content filter), watch history, and one-way v5 JSON import.
+//! optional private mode filter), IPTV subscriptions, encrypted credential vault & sessions,
+//! watch history, and one-way v5 JSON import.
 
 pub mod db;
 pub mod import_v5;
+pub mod session;
+pub mod vault;
 
-pub use db::{FollowRecord, PrismStore, WatchHistoryEntry};
-pub use import_v5::{import_v5_follows_json, ImportReport};
+pub use db::{
+    FollowRecord, FollowSummary, FollowSummaryCache, IptvSubscriptionRecord, LruFollowSummaryCache,
+    NoopFollowSummaryCache, PluginRecord, PrismStore, WatchHistoryEntry,
+};
+pub use import_v5::{import_v5_follows_json, import_v5_follows_json_with_progress, ImportReport};
+pub use session::{
+    account_key, host_matches_domain, parse_netscape_cookies, sanitize_cookie_header,
+    url_allows_cookie_for_domains, SessionManager, DEFAULT_PROFILE,
+};
+pub use vault::EncryptedSqliteVault;
 
 use prism_core_types::{ContentDomain, SpaceCollection};
 

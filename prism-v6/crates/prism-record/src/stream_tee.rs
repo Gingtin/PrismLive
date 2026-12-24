@@ -9,9 +9,22 @@ use bytes::Bytes;
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
+use crate::hls_remuxer::{HlsRecordConfig, HlsSliceRecorder};
 use crate::remuxer::{FlvParser, FlvTag, TAG_TYPE_SCRIPT, TAG_TYPE_VIDEO};
 
 const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Broadcast item pushed through [`StreamTee`] so recorders can consume pre-parsed FLV
+/// bytes without a second parse/serialize pass, or HLS segments directly into [`HlsSliceRecorder`].
+#[derive(Debug, Clone)]
+pub enum TeeEvent {
+    FlvBytes(Bytes),
+    HlsSegment {
+        bytes: Bytes,
+        duration_ms: u64,
+        discontinuity: bool,
+    },
+}
 
 fn sanitize_file_prefix(prefix: &str) -> String {
     let cleaned: String = prefix
@@ -149,6 +162,7 @@ impl RecordSink {
 /// Stream Tee Channel Controller
 pub struct StreamTee {
     sender: broadcast::Sender<Bytes>,
+    hls_sender: broadcast::Sender<TeeEvent>,
     active_recorders: Arc<AtomicU64>,
     recording_active: Arc<AtomicBool>,
 }
@@ -156,22 +170,185 @@ pub struct StreamTee {
 impl StreamTee {
     pub fn new(capacity: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity);
+        let (hls_sender, _) = broadcast::channel(capacity);
         Self {
             sender,
+            hls_sender,
             active_recorders: Arc::new(AtomicU64::new(0)),
             recording_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Broadcasts an incoming chunk to all active consumers (player & recorders)
+    /// Broadcasts an incoming chunk to all active consumers (player & FLV recorders)
     pub fn broadcast(&self, chunk: Bytes) {
         // broadcast sends only if there are active subscribers
         let _ = self.sender.send(chunk);
     }
 
+    /// Broadcasts a completed HLS media segment to active [`HlsSliceRecorder`] workers.
+    pub fn broadcast_hls_segment(&self, bytes: Bytes, duration_ms: u64, discontinuity: bool) {
+        if self.hls_sender.receiver_count() > 0 {
+            let _ = self.hls_sender.send(TeeEvent::HlsSegment {
+                bytes,
+                duration_ms,
+                discontinuity,
+            });
+        }
+    }
+
     /// Subscribes a consumer (e.g. playback reader)
     pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
         self.sender.subscribe()
+    }
+
+    /// Starts a zero-copy FLV recording worker that writes already-normalized FLV bytes
+    /// directly to disk (eliminating the redundant second `FlvParser` pass in the hot path).
+    pub fn start_recording_preparsed(
+        &self,
+        config: RecordConfig,
+        initial_header: Option<Bytes>,
+        initial_metadata: Option<Bytes>,
+        initial_video_seq: Option<Bytes>,
+        cancel_token: tokio_util::sync::CancellationToken,
+        rt_handle: &tokio::runtime::Handle,
+    ) {
+        let mut rx = self.sender.subscribe();
+        let active_count = self.active_recorders.clone();
+        let recording_flag = self.recording_active.clone();
+
+        rt_handle.spawn(async move {
+            active_count.fetch_add(1, Ordering::SeqCst);
+            recording_flag.store(true, Ordering::SeqCst);
+            info!(
+                "StreamTee: preparsed FLV recorder started for {:?}",
+                config.output_dir
+            );
+
+            let open_file = |idx: usize| -> std::io::Result<(BufWriter<File>, PathBuf)> {
+                fs::create_dir_all(&config.output_dir)?;
+                let prefix = sanitize_file_prefix(&config.file_prefix);
+                let path = config
+                    .output_dir
+                    .join(format!("{prefix}_part{idx:03}.flv"));
+                let mut w = BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create(&path)?);
+                if let Some(ref hdr) = initial_header {
+                    w.write_all(hdr)?;
+                } else {
+                    w.write_all(b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00")?;
+                }
+                if let Some(ref meta) = initial_metadata {
+                    w.write_all(meta)?;
+                }
+                if let Some(ref seq) = initial_video_seq {
+                    w.write_all(seq)?;
+                }
+                Ok((w, path))
+            };
+
+            let mut slice_index = 1usize;
+            let mut slice_started = Instant::now();
+            let mut bytes_written = 0u64;
+            let mut writer: Option<BufWriter<File>> = None;
+
+            'record: loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => break 'record,
+                    recv_res = rx.recv() => {
+                        match recv_res {
+                            Ok(bytes) => {
+                                let should_rotate = writer.is_none()
+                                    || (config.max_slice_duration_secs > 0
+                                        && slice_started.elapsed().as_secs() >= config.max_slice_duration_secs)
+                                    || (config.max_slice_bytes > 0
+                                        && bytes_written >= config.max_slice_bytes);
+                                if should_rotate {
+                                    if let Some(mut old) = writer.take() {
+                                        let _ = old.flush();
+                                        slice_index += 1;
+                                    }
+                                    match open_file(slice_index) {
+                                        Ok((w, _)) => {
+                                            writer = Some(w);
+                                            slice_started = Instant::now();
+                                            bytes_written = 0;
+                                        }
+                                        Err(e) => {
+                                            error!("StreamTee preparsed open error: {e}");
+                                            break 'record;
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut w) = writer {
+                                    if let Err(e) = w.write_all(&bytes) {
+                                        error!("StreamTee preparsed write error: {e}");
+                                        break 'record;
+                                    }
+                                    bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(lagged)) => {
+                                warn!("StreamTee preparsed recorder lagged by {lagged} messages");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break 'record,
+                        }
+                    }
+                }
+            }
+
+            if let Some(mut w) = writer.take() {
+                let _ = w.flush();
+            }
+            let remaining = active_count.fetch_sub(1, Ordering::SeqCst) - 1;
+            if remaining == 0 {
+                recording_flag.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// Starts a zero-copy HLS recording worker backed by [`HlsSliceRecorder`].
+    pub fn start_hls_recording(
+        &self,
+        config: RecordConfig,
+        cancel_token: tokio_util::sync::CancellationToken,
+        rt_handle: &tokio::runtime::Handle,
+    ) {
+        let mut rx = self.hls_sender.subscribe();
+        let active_count = self.active_recorders.clone();
+        let recording_flag = self.recording_active.clone();
+
+        rt_handle.spawn(async move {
+            active_count.fetch_add(1, Ordering::SeqCst);
+            recording_flag.store(true, Ordering::SeqCst);
+            let mut recorder = HlsSliceRecorder::new(HlsRecordConfig {
+                output_dir: config.output_dir,
+                file_prefix: config.file_prefix,
+                max_slice_duration_ms: config.max_slice_duration_secs.saturating_mul(1000),
+                max_slice_bytes: config.max_slice_bytes,
+            });
+            'record: loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => break 'record,
+                    recv_res = rx.recv() => match recv_res {
+                        Ok(TeeEvent::HlsSegment { bytes, duration_ms, discontinuity }) => {
+                            if let Err(e) = recorder.push_segment(bytes, duration_ms, discontinuity) {
+                                error!("StreamTee HLS slice error: {e}");
+                                break 'record;
+                            }
+                        }
+                        Ok(TeeEvent::FlvBytes(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(lagged)) => {
+                            warn!("StreamTee HLS recorder lagged by {lagged} segments");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break 'record,
+                    }
+                }
+            }
+            let _ = recorder.finish();
+            let remaining = active_count.fetch_sub(1, Ordering::SeqCst) - 1;
+            if remaining == 0 {
+                recording_flag.store(false, Ordering::SeqCst);
+            }
+        });
     }
 
     /// Spawns a background worker that records the stream to disk without extra network requests

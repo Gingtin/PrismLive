@@ -14,6 +14,14 @@ use thiserror::Error;
 pub enum PrismError {
     #[error("network error: {0}")]
     Network(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("stream unavailable: {0}")]
+    StreamUnavailable(String),
+    #[error("login required: {0}")]
+    NeedsLogin(String),
+    #[error("rate limited: {0}")]
+    RateLimited(String),
     #[error("blocked by security/SSRF policy: {0}")]
     SecurityPolicy(String),
     #[error("platform parse error ({platform}): {message}")]
@@ -31,6 +39,174 @@ pub enum PrismError {
 }
 
 pub type PrismResult<T> = Result<T, PrismError>;
+
+/// Structured, serializable error contract designed for precise optimistic-UI rollback
+/// and typed error handling across FFI / IPC boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "code", content = "detail", rename_all = "snake_case")]
+pub enum AppError {
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("auth required: {0}")]
+    AuthRequired(String),
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+    #[error("security policy blocked: {0}")]
+    SecurityPolicy(String),
+    #[error("stream unavailable: {0}")]
+    StreamUnavailable(String),
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("parse error ({platform}): {message}")]
+    Parse { platform: String, message: String },
+    #[error("plugin error: {0}")]
+    Plugin(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("credential error: {0}")]
+    Credential(String),
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+}
+
+impl AppError {
+    /// Whether retrying the operation later may succeed without user intervention.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Network(_) | Self::RateLimited(_))
+    }
+
+    /// Whether the UI should prompt the user to authenticate or refresh cookies.
+    pub fn requires_auth(&self) -> bool {
+        matches!(self, Self::AuthRequired(_) | Self::Credential(_))
+    }
+
+    /// Whether the request was intentionally aborted (e.g. rapid card toggle or navigation).
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled(_))
+    }
+}
+
+impl From<PrismError> for AppError {
+    fn from(err: PrismError) -> Self {
+        match err {
+            PrismError::Network(m) => Self::Network(m),
+            PrismError::NotFound(m) => Self::NotFound(m),
+            PrismError::StreamUnavailable(m) => Self::StreamUnavailable(m),
+            PrismError::NeedsLogin(m) => Self::AuthRequired(m),
+            PrismError::RateLimited(m) => Self::RateLimited(m),
+            PrismError::SecurityPolicy(m) => Self::SecurityPolicy(m),
+            PrismError::Parse { platform, message } => Self::Parse { platform, message },
+            PrismError::Plugin(m) => Self::Plugin(m),
+            PrismError::Storage(m) => Self::Storage(m),
+            PrismError::Record(m) => Self::Io(m),
+            PrismError::Credential(m) => Self::Credential(m),
+            PrismError::InvalidArgument(m) => Self::Validation(m),
+        }
+    }
+}
+
+/// Lightweight acknowledgment returned by idempotent create/update/delete mutations
+/// so optimistic UIs never need to re-fetch entire tables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationAck {
+    pub id: String,
+    pub ok: bool,
+    pub updated_at_ms: i64,
+}
+
+/// Keyset pagination cursor pairing a sort timestamp with a deterministic tie-breaker ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageCursor {
+    pub sort_ts_ms: i64,
+    pub tie_id: String,
+}
+
+/// Generic cursor-paginated list response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<PageCursor>,
+    pub has_more: bool,
+}
+
+/// Streaming progress payload for long-running background operations (>200ms).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    pub task_id: String,
+    pub stage: String,
+    pub current: usize,
+    pub total: usize,
+    pub message: String,
+    pub done: bool,
+}
+
+/// Lightweight room identity reference for batch live-status polling and bulk moves.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FollowRef {
+    pub platform_id: String,
+    pub room_id: String,
+}
+
+/// Single room result returned by bounded-concurrency live-status batch probing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStatusSnapshot {
+    pub platform_id: String,
+    pub room_id: String,
+    pub is_live: bool,
+    pub title: String,
+    pub creator_name: String,
+    pub viewer_count: u64,
+    pub cover_url: Option<String>,
+    pub checked_at_ms: i64,
+    pub error: Option<AppError>,
+}
+
+/// Unified asynchronous backend-to-UI event envelope (compatible with FRB `StreamSink`
+/// and Tauri `Channel` without locking the Rust core to any single UI shell).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum AppEvent {
+    RelayFailover {
+        session_id: String,
+        from_line_id: String,
+        to_line_id: String,
+        reason: String,
+    },
+    RelayError {
+        session_id: String,
+        message: String,
+    },
+    RecordingStateChanged {
+        session_id: String,
+        active: bool,
+        message: String,
+    },
+    KeepAliveDropped {
+        handle_id: u64,
+        platform_id: String,
+        reason: String,
+    },
+    AuthExpired {
+        platform_id: String,
+        profile_id: String,
+        challenge: AuthChallenge,
+    },
+    LiveStatusDelta {
+        platform_id: String,
+        room_id: String,
+        is_live: bool,
+        title: String,
+        viewer_count: u64,
+        checked_at_ms: i64,
+    },
+    TaskProgress(ProgressEvent),
+}
 
 /// High-level content archetype. Extensible via `Custom(String)` so new
 /// verticals never require breaking schema migrations.
@@ -69,7 +245,7 @@ pub enum ContentRating {
     Nsfw,
 }
 
-/// User-configurable content visibility policy (NSFW off by default).
+/// User-configurable content visibility policy (private mode off by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentFilterPolicy {
     pub allow_mature: bool,
@@ -198,6 +374,65 @@ impl ScenePreset {
     }
 }
 
+/// Platform-agnostic media stream format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamFormat {
+    Flv,
+    Hls,
+    Mp4,
+    Other,
+}
+
+/// Playable quality tier exposed by a live room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayQuality {
+    pub id: String,
+    pub label: String,
+    pub sort_order: i32,
+    pub codec: Option<String>,
+}
+
+/// Playable stream CDN line with required request headers and optional URL expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayLine {
+    pub line_id: String,
+    pub url: String,
+    pub format: StreamFormat,
+    pub codec: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Resolved playback qualities and ordered CDN lines for a live room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayResolution {
+    pub platform_id: String,
+    pub room_id: String,
+    pub applied_quality_id: String,
+    pub qualities: Vec<PlayQuality>,
+    pub lines: Vec<PlayLine>,
+}
+
+/// Danmaku WebSocket connection endpoint and credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanmakuEndpoint {
+    pub platform_id: String,
+    pub room_id: String,
+    pub urls: Vec<String>,
+    pub token: String,
+    pub uid: u64,
+    pub buvid: String,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Paginated list of live rooms returned by popular or search APIs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveRoomPage {
+    pub rooms: Vec<RoomSnapshot>,
+    pub has_more: bool,
+}
+
 /// Platform-agnostic live room / channel snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomSnapshot {
@@ -247,7 +482,7 @@ pub struct SpaceCollection {
     pub icon: String,
     pub domains: Vec<ContentDomain>,
     pub pinned_room_keys: Vec<String>,
-    /// Optional flag so a private/NSFW Space is hidden unless NSFW policy is enabled.
+    /// Optional flag so a private-mode Space is hidden unless private mode is enabled.
     pub requires_nsfw_opt_in: bool,
 }
 
@@ -259,6 +494,38 @@ pub enum CredentialStatus {
     Valid,
     ExpiringSoon,
     Expired,
+}
+
+/// Non-secret metadata for a stored account session (safe for UI/CLI listing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSessionMeta {
+    pub account_key: String,
+    pub platform_id: String,
+    pub profile_id: String,
+    pub status: CredentialStatus,
+    pub updated_at_ms: i64,
+}
+
+/// Data-driven login specification consumed by visible Android WebView / Windows WebView2
+/// sign-in sheets so users authenticate directly with their own verified accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthLoginSpec {
+    pub platform_id: String,
+    pub login_url: String,
+    pub cookie_domains: Vec<String>,
+    pub required_cookie_names: Vec<String>,
+    pub success_url_hints: Vec<String>,
+    pub user_agent: String,
+    pub private_mode_required: bool,
+}
+
+/// Structured auth prompt returned when a platform requires user login or re-verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthChallenge {
+    pub platform_id: String,
+    pub status: CredentialStatus,
+    pub reason: String,
+    pub login_spec: Option<AuthLoginSpec>,
 }
 
 /// OS-backed secret storage boundary (Keychain / DPAPI / Android Keystore / Secret Service).
@@ -327,5 +594,39 @@ mod tests {
             ..ContentFilterPolicy::default()
         };
         assert!(tv_unlocked.allows(ContentRating::Nsfw, true));
+    }
+
+    #[test]
+    fn app_error_maps_prism_error_and_serializes_tagged_json() {
+        let auth: AppError = PrismError::NeedsLogin("cookie expired".to_string()).into();
+        assert!(auth.requires_auth());
+        assert!(!auth.is_retryable());
+        let json = serde_json::to_string(&auth).unwrap();
+        assert!(json.contains("\"code\":\"auth_required\""));
+
+        let net: AppError = PrismError::Network("timeout".to_string()).into();
+        assert!(net.is_retryable());
+
+        let ack = MutationAck {
+            id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+            ok: true,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        assert!(serde_json::to_string(&ack).unwrap().contains("\"ok\":true"));
+
+        let cancelled = AppError::Cancelled("user switched card".to_string());
+        assert!(cancelled.is_cancelled());
+        assert!(!cancelled.is_retryable());
+        let c_json = serde_json::to_string(&cancelled).unwrap();
+        assert!(c_json.contains("\"code\":\"cancelled\""));
+
+        let ev = AppEvent::RelayFailover {
+            session_id: "s1".to_string(),
+            from_line_id: "primary".to_string(),
+            to_line_id: "backup_1".to_string(),
+            reason: "stall timeout".to_string(),
+        };
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(ev_json.contains("\"kind\":\"relay_failover\""));
     }
 }

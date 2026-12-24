@@ -16,8 +16,8 @@
 | **ADR-004** | **6 个 Tier-1 平台原生 Rust + 长尾平台 QuickJS-NG 签名插件** | Tier-1 核心平台编译进 `prism-core`；其余 28+ 平台及未来新垂类源全部通过 `rquickjs`（无 JIT，iOS W^X 合规）+ Ed25519 验签 + 声明式规则热更新接入，免发版扩展。 |
 | **ADR-005** | **Phase 2 统一 `media_kit` (`libmpv`) + Rust 回环中继与容灾状态机** | 杜绝三套播放器同时维护的泥潭：全端先统一 `media_kit`（Dart 侧保留 `PlayerBackend` 抽象，仅当 iOS 实测续航不达标时按需替换 AVPlayer）；`prism-record` 负责 `127.0.0.1` 带 session token 回环中继、CDN 租约续期、6 秒无字节看门狗自动切备线（断线重连不断录）与零拷贝边看边录。 |
 | **ADR-006** | **零 Panic 生产红线、DNS 钉扎 SSRF 与单线程 Actor 隔离** | 全工作空间 `unsafe_code = "deny"`、`clippy::unwrap_used / expect_used / panic = "deny"`（仅测试放行）；`prism-net` 内置 `SafeDnsResolver` 在 DNS 解析后校验防重绑定并放行 `198.18.0.0/15`；`rquickjs` 独占独立 OS 线程，SQLite (`rusqlite` + WAL) 独占单写者 Actor，全局 `OnceLock<Runtime>` 通过 `CancellationToken` 响应移动端前后台冻结。 |
-| **ADR-007** | **OS 原生凭据库（`CredentialVault`）管理账号与 Cookie** | 敏感 Cookie/Token 加密存储，主密钥交给各端系统保险箱（Windows DPAPI / macOS & iOS Keychain / Android Keystore / Linux Secret Service）；Rust 侧维护多账号隔离与过期探活状态（`Valid` / `ExpiringSoon` / `Expired`）；WebDAV 备份默认排除账号凭据。 |
-| **ADR-008** | **内容分级与可选 NSFW 开关（默认关闭，支持个人自建/私有测试源）** | `RoomSnapshot` 与 `SpaceCollection` 原生携带 `ContentRating`（`General` / `Mature` / `Nsfw`）和 `requires_nsfw_opt_in`；设置页提供可选 `NSFW` 开关（默认关闭）、封面高斯模糊开关及 **电视模式安全锁（`tv_safe_lock`，默认开启，保护客厅全家观影）**。公开核心仓库**绝不内置**任何成人源，用户可自行通过外部私有插件或自定义源测试使用。 |
+| **ADR-007** | **OS 原生凭据库（`CredentialVault`）与可见 WebView 登录契约** | 敏感 Cookie/Token 由 `XChaCha20-Poly1305` 加密存本地 SQLite；32 字节主密钥交给宿主系统保险箱（Windows DPAPI / macOS & iOS Keychain / Android Keystore / Linux Secret Service）；支持 **Android WebView / Windows WebView2 可见登录**（数据驱动 `AuthLoginSpec`）与限定域名的 Netscape `cookies.txt` 导入，遇 `NeedsLogin` 自动标 `expired` 并引导重新登录；WebDAV 备份默认排除账号凭据。 |
+| **ADR-008** | **内容分级与可选私密模式开关（默认关闭，支持个人自建/私有测试源）** | `RoomSnapshot` 与 `SpaceCollection` 原生携带 `ContentRating` 和 `requires_nsfw_opt_in`；设置页提供可选**私密模式**开关（默认关闭）、封面高斯模糊开关及 **电视模式安全锁（`tv_safe_lock`，默认开启，保护客厅全家观影）**。公开核心仓库**绝不内置**私密源宣传，用户可自行通过外部私有插件或自定义源测试使用。 |
 
 ---
 
@@ -37,10 +37,10 @@
 ## 3. 现代 Apple HIG 页面架构与统一交互状态机
 
 ### 3.1 极简 4 入口信息架构
-1. **正在播（Live Now）**：顶栏切换自定义 **Spaces 空间**（「全部」「旅行户外」「音乐与舞台」「游戏电竞」「电视频道」及用户私有空间），跨平台混编主播、IPTV 频道与兴趣标签；标记 `requires_nsfw_opt_in` 的空间仅在开启设置中的 NSFW 选项后可见。
+1. **正在播（Live Now）**：顶栏切换自定义 **Spaces 空间**（「全部」「旅行户外」「音乐与舞台」「游戏电竞」「电视频道」及用户私有空间），跨平台混编主播、IPTV 频道与兴趣标签；标记 `requires_nsfw_opt_in` 的空间仅在开启设置中的私密模式选项后可见。
 2. **发现（Explore）**：编辑感 Hero 推荐位 + **16:9 横卡 / 9:16 竖卡自适应货架** + 全局统一搜索（主播、房间号、分享口令、IPTV 频道、语种与标签）。
 3. **电视与多画面（Channels & Multi-View）**：IPTV 频道表 + EPG 节目单 + 1×2 / 2×2 / 1+3 自由编排工作台（Android 按 `MediaCodecInfo.getMaxSupportedInstances()` 自动降级非焦点格码流）。
-4. **媒体库（Library）**：关注管理、本地录制库（磁盘满 `ENOSPC` 熔断 + Android SAF 分区存储移交）、观看历史、账号凭据状态、内容分级（含可选 NSFW / 封面模糊 / 电视安全锁）、插件与加密 WebDAV 同步。
+4. **媒体库（Library）**：关注管理、本地录制库（磁盘满 `ENOSPC` 熔断 + Android SAF 分区存储移交）、观看历史、账号凭据状态、内容分级（含可选私密模式 / 封面模糊 / 电视安全锁）、插件与加密 WebDAV 同步。
 
 ### 3.2 统一交互状态机（全端一致）
 
@@ -83,8 +83,8 @@ prism-v6/                       # 标准 Git 仓库，原子提交 + git format-
 
 | 阶段 | 核心交付 | 硬验收门禁 |
 | :--- | :--- | :--- |
-| **Phase 0（已在云端落地全绿）** | 11-crate 骨架、多元化本体 + NSFW 分级策略 + `DomainClassifier` + `SafeDnsResolver` + 旧仓 2,993 行 Rust 核心迁移 + Git 仓库初始化 | `cargo run -p xtask -- check` 全绿（0 warning、生产零 panic、全部单测通过） |
+| **Phase 0（已在云端落地全绿）** | 11-crate 骨架、多元化本体 + 私密模式分级策略 + `DomainClassifier` + `SafeDnsResolver` + 旧仓 2,993 行 Rust 核心迁移 + Git 仓库初始化 | `cargo run -p xtask -- check` 全绿（0 warning、生产零 panic、全部单测通过） |
 | **Phase 1（无头内核）** | `prism-store`（SQLite WAL + Spaces + v5 关注导入 + `CredentialVault`）+ 首批 Tier-1 平台解析/弹幕/录制 + `relay` Token 鉴权与 Failover 状态机 | `prism-cli` 实测解析/弹幕/60s 录制全通；畸形包零 panic |
-| **Phase 2（Apple HIG 薄壳内测）** | `apps/prism-ui`（统一 `media_kit` + 极简 4 入口 + 横竖自适应卡片 + 统一交互状态机 + 4 路多画面 + NSFW 设置项） | 四端可运行内测包；16KB `zipalign` 通过；120fps 弹幕无掉帧 |
+| **Phase 2（Apple HIG 薄壳内测）** | `apps/prism-ui`（统一 `media_kit` + 极简 4 入口 + 横竖自适应卡片 + 统一交互状态机 + 4 路多画面 + 私密模式设置项） | 四端可运行内测包；16KB `zipalign` 通过；120fps 弹幕无掉帧 |
 | **Phase 3（多元化插件生态 & IPTV）** | `prism-plugin`（QuickJS-NG + Ed25519）+ `prism-iptv` + 外部长尾/垂类/私有测试源插件规范 | 篡改签名必拒、死循环必中断；多垂类源免发版热加载 |
 | **Phase 4（补齐与归档 v5）** | `prism-media`（VOD/投屏 feature-gated）、Ed25519 更新清单、正式归档 v5 | 4 大 OS 发布矩阵全绿；Android 15/16 16KB 实测通过 |

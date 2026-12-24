@@ -9,7 +9,20 @@ workspace = true
 
 [dependencies]
 prism-core-types.workspace = true
+prism-net.workspace = true
+aes.workspace = true
+base64.workspace = true
+brotli-decompressor.workspace = true
+bytes.workspace = true
+cbc.workspace = true
+futures-util.workspace = true
 parking_lot.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true

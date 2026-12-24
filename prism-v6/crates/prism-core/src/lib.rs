@@ -1,10 +1,16 @@
 //! Platform adapter registry, multi-genre classifier, and Tier-1 native sites.
 
+pub mod auth;
+pub mod client;
+pub mod crypto;
+pub mod hls;
 pub mod registry;
 pub mod sites;
 
 use prism_core_types::{ContentDomain, PrismResult, RoomSnapshot};
 
+pub use auth::{auth_login_spec, cookie_domains_for_platform};
+pub use client::LiveCoreClient;
 pub use registry::{ResolvedTarget, SiteRegistry};
 
 /// Unified trait implemented by every Tier-1 native platform and plugin bridge.

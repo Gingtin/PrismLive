@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use prism_core::DomainClassifier;
-use prism_core_types::{AspectProfile, ContentRating, PrismError, PrismResult};
+use prism_core_types::{AspectProfile, ContentRating, PrismError, PrismResult, ProgressEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -29,6 +29,19 @@ fn pick_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Optio
 
 /// Imports a v5 JSON backup (either a root array of room objects or `{ "follows": [...] }`).
 pub fn import_v5_follows_json(store: &PrismStore, json_str: &str) -> PrismResult<ImportReport> {
+    import_v5_follows_json_with_progress(store, json_str, "import_v5", |_| {})
+}
+
+/// Batched transactional v5 importer emitting [`ProgressEvent`] updates for >200ms UI progress streams.
+pub fn import_v5_follows_json_with_progress<F>(
+    store: &PrismStore,
+    json_str: &str,
+    task_id: &str,
+    mut on_progress: F,
+) -> PrismResult<ImportReport>
+where
+    F: FnMut(ProgressEvent),
+{
     let root: Value = serde_json::from_str(json_str)
         .map_err(|e| PrismError::Storage(format!("invalid v5 backup JSON: {e}")))?;
 
@@ -46,7 +59,8 @@ pub fn import_v5_follows_json(store: &PrismStore, json_str: &str) -> PrismResult
         ));
     };
 
-    let mut imported = 0usize;
+    let total = items.len();
+    let mut records = Vec::with_capacity(total);
     let mut skipped = 0usize;
 
     for (idx, item) in items.iter().enumerate() {
@@ -70,7 +84,7 @@ pub fn import_v5_follows_json(store: &PrismStore, json_str: &str) -> PrismResult
         let category = pick_str(obj, &["category", "areaName", "area"]).unwrap_or("");
 
         let domain = DomainClassifier::classify(category, &[]);
-        let record = FollowRecord {
+        records.push(FollowRecord {
             platform_id: platform_id.to_lowercase(),
             room_id: room_id.to_string(),
             creator_name: creator_name.to_string(),
@@ -82,11 +96,41 @@ pub fn import_v5_follows_json(store: &PrismStore, json_str: &str) -> PrismResult
             custom_space_id: None,
             metadata: BTreeMap::new(),
             followed_at_ms: idx as i64,
-        };
+        });
 
-        store.upsert_follow(&record)?;
-        imported += 1;
+        if (idx + 1).is_multiple_of(50) {
+            on_progress(ProgressEvent {
+                task_id: task_id.to_string(),
+                stage: "parsing".to_string(),
+                current: idx + 1,
+                total,
+                message: format!("已解析 {}/{}", idx + 1, total),
+                done: false,
+            });
+        }
     }
+
+    let imported = records.len();
+    if !records.is_empty() {
+        on_progress(ProgressEvent {
+            task_id: task_id.to_string(),
+            stage: "writing".to_string(),
+            current: imported,
+            total,
+            message: format!("正在写入 {imported} 条关注记录"),
+            done: false,
+        });
+        store.upsert_follows_batch(&records)?;
+    }
+
+    on_progress(ProgressEvent {
+        task_id: task_id.to_string(),
+        stage: "completed".to_string(),
+        current: total,
+        total,
+        message: format!("导入完成：成功 {imported}，跳过 {skipped}"),
+        done: true,
+    });
 
     Ok(ImportReport { imported, skipped })
 }
@@ -121,5 +165,12 @@ mod tests {
         assert!(follows
             .iter()
             .any(|f| f.platform_id == "douyin" && f.domain == ContentDomain::TravelOutdoor));
+
+        let mut events = Vec::new();
+        let report2 =
+            import_v5_follows_json_with_progress(&store, sample, "t1", |ev| events.push(ev))
+                .unwrap();
+        assert_eq!(report2.imported, 2);
+        assert!(events.last().is_some_and(|e| e.done && e.current == 3));
     }
 }

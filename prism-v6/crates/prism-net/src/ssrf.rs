@@ -4,12 +4,35 @@
 //! while explicitly allowing `198.18.0.0/15` (RFC 2544 / transparent proxy fake-IP range).
 //! Includes a DNS-pinning `SafeDnsResolver` for `reqwest` to prevent DNS rebinding.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use prism_core_types::{PrismError, PrismResult};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use serde::{Deserialize, Serialize};
 use url::Url;
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Outbound network SSRF enforcement policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundPolicy {
+    /// Default production policy: permits public IPs and `198.18.0.0/15` fake-IP,
+    /// blocking loopback, RFC1918, CGNAT, link-local, metadata, and ULA ranges.
+    #[default]
+    StrictSsrf,
+    /// Allows RFC1918 private IPv4 and IPv6 ULA (e.g. user-configured LAN IPTV/udpxy),
+    /// while still blocking loopback, link-local/cloud metadata, unspecified, and broadcast.
+    AllowPrivateLan,
+    /// Permits loopback and private IPs (strictly opt-in for local test harnesses).
+    AllowLoopback,
+}
 
 /// Checks whether an IPv4 address is inside `198.18.0.0/15` (transparent proxy fake-IP).
 #[inline]
@@ -18,11 +41,22 @@ pub fn is_transparent_proxy_ipv4(ip: Ipv4Addr) -> bool {
     octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
 }
 
-/// Checks whether an IP address is permitted for outbound adapter requests.
+/// Checks whether an IP address is permitted under strict SSRF policy.
 pub fn is_allowed_ip(ip: IpAddr) -> bool {
+    is_allowed_ip_with_policy(ip, OutboundPolicy::StrictSsrf)
+}
+
+/// Checks whether an IP address is permitted under the given [`OutboundPolicy`].
+pub fn is_allowed_ip_with_policy(ip: IpAddr, policy: OutboundPolicy) -> bool {
+    if policy == OutboundPolicy::AllowLoopback {
+        return true;
+    }
     match ip {
         IpAddr::V4(v4) => {
             if is_transparent_proxy_ipv4(v4) {
+                return true;
+            }
+            if policy == OutboundPolicy::AllowPrivateLan && v4.is_private() {
                 return true;
             }
             !(v4.is_loopback()
@@ -37,10 +71,13 @@ pub fn is_allowed_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_allowed_ip(IpAddr::V4(mapped));
+                return is_allowed_ip_with_policy(IpAddr::V4(mapped), policy);
             }
             if let Some(compat) = ipv4_compatible_v6(v6) {
-                return is_allowed_ip(IpAddr::V4(compat));
+                return is_allowed_ip_with_policy(IpAddr::V4(compat), policy);
+            }
+            if policy == OutboundPolicy::AllowPrivateLan && is_ula_v6(v6) {
+                return true;
             }
             !(v6.is_loopback()
                 || v6.is_unspecified()
@@ -91,8 +128,13 @@ fn is_link_local_v6(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xffc0) == 0xfe80
 }
 
-/// Validates an outbound URL scheme and literal host before dialing.
+/// Validates an outbound URL scheme and literal host before dialing under strict SSRF policy.
 pub fn validate_outbound_url(raw: &str) -> PrismResult<Url> {
+    validate_outbound_url_with_policy(raw, OutboundPolicy::StrictSsrf)
+}
+
+/// Validates an outbound URL scheme and literal host before dialing under `policy`.
+pub fn validate_outbound_url_with_policy(raw: &str, policy: OutboundPolicy) -> PrismResult<Url> {
     let parsed =
         Url::parse(raw).map_err(|e| PrismError::SecurityPolicy(format!("invalid URL: {e}")))?;
 
@@ -109,16 +151,18 @@ pub fn validate_outbound_url(raw: &str) -> PrismResult<Url> {
         .host_str()
         .ok_or_else(|| PrismError::SecurityPolicy("missing host".to_string()))?;
 
-    let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
-    if normalized_host == "localhost" || normalized_host.ends_with(".localhost") {
-        return Err(PrismError::SecurityPolicy(
-            "loopback hostname blocked".to_string(),
-        ));
+    if policy != OutboundPolicy::AllowLoopback {
+        let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+        if normalized_host == "localhost" || normalized_host.ends_with(".localhost") {
+            return Err(PrismError::SecurityPolicy(
+                "loopback hostname blocked".to_string(),
+            ));
+        }
     }
 
     let trimmed = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if !is_allowed_ip(ip) {
+        if !is_allowed_ip_with_policy(ip, policy) {
             return Err(PrismError::SecurityPolicy(format!(
                 "disallowed target IP `{ip}`"
             )));
@@ -128,17 +172,71 @@ pub fn validate_outbound_url(raw: &str) -> PrismResult<Url> {
     Ok(parsed)
 }
 
-/// DNS-pinning resolver for `reqwest` that validates every resolved IP against `is_allowed_ip`
-/// to prevent DNS rebinding into loopback or RFC1918 networks.
+#[derive(Debug, Clone)]
+struct DnsCacheEntry {
+    expires_at: Instant,
+    addrs: Vec<SocketAddr>,
+}
+
+/// DNS-pinning resolver for `reqwest` that validates every resolved IP against `policy`
+/// to prevent DNS rebinding into loopback, link-local, or disallowed private networks,
+/// with a bounded short-TTL cache to reduce cold-start and failover DNS latency.
 #[derive(Debug, Default, Clone)]
-pub struct SafeDnsResolver;
+pub struct SafeDnsResolver {
+    policy: OutboundPolicy,
+    cache: Arc<Mutex<HashMap<String, DnsCacheEntry>>>,
+}
+
+impl SafeDnsResolver {
+    pub fn with_policy(policy: OutboundPolicy) -> Self {
+        Self {
+            policy,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn cache_get(&self, host_key: &str, now: Instant) -> Option<Vec<SocketAddr>> {
+        let guard = self.cache.lock();
+        guard
+            .get(host_key)
+            .filter(|e| e.expires_at > now)
+            .map(|e| e.addrs.clone())
+    }
+
+    fn cache_put(&self, host_key: String, addrs: Vec<SocketAddr>, now: Instant) {
+        let mut guard = self.cache.lock();
+        if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+            guard.retain(|_, v| v.expires_at > now);
+            if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            host_key,
+            DnsCacheEntry {
+                expires_at: now + DNS_CACHE_TTL,
+                addrs,
+            },
+        );
+    }
+}
 
 impl Resolve for SafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let host_key = host.to_ascii_lowercase();
+        let policy = self.policy;
+        let resolver = self.clone();
         Box::pin(async move {
+            let now = Instant::now();
+            if let Some(cached) = resolver.cache_get(&host_key, now) {
+                let iter: Addrs = Box::new(cached.into_iter());
+                return Ok(iter);
+            }
             let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let allowed: Vec<SocketAddr> = addrs.filter(|a| is_allowed_ip(a.ip())).collect();
+            let allowed: Vec<SocketAddr> = addrs
+                .filter(|a| is_allowed_ip_with_policy(a.ip(), policy))
+                .collect();
             if allowed.is_empty() {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -146,6 +244,7 @@ impl Resolve for SafeDnsResolver {
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
+            resolver.cache_put(host_key, allowed.clone(), now);
             let iter: Addrs = Box::new(allowed.into_iter());
             Ok(iter)
         })
@@ -187,5 +286,50 @@ mod tests {
         assert!(validate_outbound_url("https://api.live.bilibili.com/room").is_ok());
         assert!(validate_outbound_url("https://198.18.0.42/stream.flv").is_ok());
         assert!(validate_outbound_url("wss://198.19.255.1/danmaku").is_ok());
+    }
+
+    #[test]
+    fn private_lan_policy_allows_rfc1918_and_ula_but_blocks_loopback_and_metadata() {
+        assert!(validate_outbound_url_with_policy(
+            "http://192.168.1.1:4022/udp/239.0.0.1:5000",
+            OutboundPolicy::AllowPrivateLan
+        )
+        .is_ok());
+        assert!(validate_outbound_url_with_policy(
+            "http://[fd00::10]:8080/live.m3u8",
+            OutboundPolicy::AllowPrivateLan
+        )
+        .is_ok());
+        assert!(validate_outbound_url_with_policy(
+            "http://127.0.0.1:8080/",
+            OutboundPolicy::AllowPrivateLan
+        )
+        .is_err());
+        assert!(validate_outbound_url_with_policy(
+            "http://169.254.169.254/latest",
+            OutboundPolicy::AllowPrivateLan
+        )
+        .is_err());
+        assert!(validate_outbound_url_with_policy(
+            "http://[::ffff:127.0.0.1]/",
+            OutboundPolicy::AllowPrivateLan
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dns_cache_stores_respects_ttl_and_bounds_entries() {
+        let resolver = SafeDnsResolver::with_policy(OutboundPolicy::StrictSsrf);
+        let now = Instant::now();
+        let addr: SocketAddr = "93.184.216.34:0".parse().unwrap();
+        resolver.cache_put("example.com".to_string(), vec![addr], now);
+        assert_eq!(
+            resolver.cache_get("example.com", now + Duration::from_secs(5)),
+            Some(vec![addr])
+        );
+        assert_eq!(
+            resolver.cache_get("example.com", now + DNS_CACHE_TTL + Duration::from_secs(1)),
+            None
+        );
     }
 }

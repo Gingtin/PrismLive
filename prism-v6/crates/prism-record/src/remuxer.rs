@@ -64,6 +64,7 @@ impl FlvTag {
 #[derive(Default)]
 pub struct TimestampFixer {
     base_ts: Option<u32>,
+    continuity_offset: u32,
     last_in_ts: u32,
     last_out_ts: u32,
 }
@@ -73,11 +74,18 @@ impl TimestampFixer {
         Self::default()
     }
 
+    /// Re-anchors incoming timestamps after switching to a backup stream while keeping
+    /// emitted timestamps strictly monotonic across the splice boundary.
+    pub fn on_stream_switch(&mut self) {
+        self.base_ts = None;
+        self.continuity_offset = self.last_out_ts.saturating_add(1);
+    }
+
     pub fn fix(&mut self, in_ts: u32) -> u32 {
         let base = *self.base_ts.get_or_insert(in_ts);
 
         let mut out_ts = if in_ts >= base {
-            in_ts - base
+            self.continuity_offset.saturating_add(in_ts - base)
         } else {
             // Clock reset or wrap-around, clamp monotonically without u32 overflow
             self.last_out_ts.saturating_add(1)
@@ -93,10 +101,14 @@ impl TimestampFixer {
     }
 }
 
+/// Maximum internal buffer retained by [`FlvParser`] (caps malformed oversized tags).
+pub const MAX_FLV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
 /// FLV Stream Splicer and Tag Parser
 pub struct FlvParser {
     buffer: BytesMut,
     header_parsed: bool,
+    suppress_next_header: bool,
     timestamp_fixer: TimestampFixer,
 }
 
@@ -105,16 +117,38 @@ impl FlvParser {
         Self {
             buffer: BytesMut::with_capacity(64 * 1024),
             header_parsed: false,
+            suppress_next_header: false,
             timestamp_fixer: TimestampFixer::new(),
         }
     }
 
-    /// Appends incoming bytes from upstream
+    /// Prepares the parser for a seamless upstream failover: drops any partial tag bytes,
+    /// suppresses the backup stream's duplicate 13-byte FLV header, and re-anchors timestamps.
+    pub fn reset_for_failover(&mut self) {
+        self.buffer.clear();
+        self.header_parsed = false;
+        self.suppress_next_header = true;
+        self.timestamp_fixer.on_stream_switch();
+    }
+
+    /// Appends incoming bytes from upstream.
     pub fn push(&mut self, chunk: &[u8]) {
         self.buffer.extend_from_slice(chunk);
     }
 
-    /// Extracts standard 9-byte FLV Header + 4-byte PreviousTagSize0 if present
+    /// Appends incoming bytes while enforcing [`MAX_FLV_BUFFER_BYTES`] to stop malformed
+    /// oversized tag headers from growing memory without bound.
+    pub fn push_checked(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.buffer.len().saturating_add(chunk.len()) > MAX_FLV_BUFFER_BYTES {
+            self.buffer.clear();
+            return Err("FLV parser buffer limit exceeded");
+        }
+        self.buffer.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Extracts standard 9-byte FLV Header + 4-byte PreviousTagSize0 if present.
+    /// After [`Self::reset_for_failover`], the next header is consumed silently and `None` is returned.
     pub fn parse_header(&mut self) -> Option<Bytes> {
         if self.header_parsed {
             return None;
@@ -123,7 +157,12 @@ impl FlvParser {
         while self.buffer.len() >= 13 {
             if &self.buffer[0..3] == b"FLV" {
                 self.header_parsed = true;
-                return Some(self.buffer.split_to(13).freeze());
+                let hdr = self.buffer.split_to(13).freeze();
+                if self.suppress_next_header {
+                    self.suppress_next_header = false;
+                    return None;
+                }
+                return Some(hdr);
             }
             // Invalid signature: advance to the next candidate "FLV" magic (or keep
             // at most the final 2 bytes in case a header spans chunk boundaries) so
@@ -317,5 +356,60 @@ mod tests {
         };
         let serialized = FlvParser::serialize_tag(&weird);
         assert_eq!(serialized.len(), 11 + 2 + 4);
+
+        // Oversized chunk exceeding MAX_FLV_BUFFER_BYTES must be rejected cleanly
+        let mut bounded = FlvParser::new();
+        let huge = vec![0u8; MAX_FLV_BUFFER_BYTES + 1];
+        assert!(bounded.push_checked(&huge).is_err());
+    }
+
+    #[test]
+    fn test_reset_for_failover_suppresses_duplicate_header_and_keeps_timestamps_monotonic() {
+        let mut parser = FlvParser::new();
+        let hdr = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00";
+        let tag_with_ts = |ts: u32| -> Vec<u8> {
+            vec![
+                0x09,
+                0x00,
+                0x00,
+                0x02,
+                ((ts >> 16) & 0xFF) as u8,
+                ((ts >> 8) & 0xFF) as u8,
+                (ts & 0xFF) as u8,
+                ((ts >> 24) & 0xFF) as u8,
+                0x00,
+                0x00,
+                0x00,
+                0x17,
+                0x01,
+                0x00,
+                0x00,
+                0x00,
+                0x0D,
+            ]
+        };
+
+        parser.push(hdr);
+        parser.push(&tag_with_ts(1000));
+        parser.push(&tag_with_ts(1040));
+        assert!(parser.parse_header().is_some());
+        assert_eq!(parser.next_tag().unwrap().header.timestamp, 0);
+        assert_eq!(parser.next_tag().unwrap().header.timestamp, 40);
+
+        // Simulate abrupt failover with partial trailing bytes and a backup starting at ts=0.
+        parser.push(&[0x09, 0x00, 0x01]);
+        parser.reset_for_failover();
+        parser.push(hdr);
+        parser.push(&tag_with_ts(0));
+        parser.push(&tag_with_ts(33));
+
+        assert!(
+            parser.parse_header().is_none(),
+            "duplicate FLV header must be suppressed"
+        );
+        let switched_1 = parser.next_tag().unwrap();
+        let switched_2 = parser.next_tag().unwrap();
+        assert_eq!(switched_1.header.timestamp, 41);
+        assert_eq!(switched_2.header.timestamp, 74);
     }
 }

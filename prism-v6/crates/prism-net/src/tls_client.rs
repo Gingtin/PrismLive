@@ -3,10 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
-use reqwest::{Client, Method, Proxy, Response};
+use prism_core_types::PrismError;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE, USER_AGENT};
+use reqwest::redirect::Policy as RedirectPolicy;
+pub use reqwest::Method;
+use reqwest::{Client, Proxy, Response};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::ssrf::{validate_outbound_url_with_policy, OutboundPolicy, SafeDnsResolver};
 
 #[derive(Error, Debug)]
 pub enum TlsClientError {
@@ -16,22 +21,45 @@ pub enum TlsClientError {
     InvalidProxy(String),
     #[error("Invalid header: {0}")]
     InvalidHeader(String),
+    #[error("Blocked by SSRF/security policy: {0}")]
+    SecurityPolicy(String),
+}
+
+impl From<TlsClientError> for PrismError {
+    fn from(err: TlsClientError) -> Self {
+        match err {
+            TlsClientError::SecurityPolicy(msg) => PrismError::SecurityPolicy(msg),
+            other => PrismError::Network(other.to_string()),
+        }
+    }
+}
+
+/// Full HTTP response preserving every `Set-Cookie` header value.
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub set_cookies: Vec<String>,
+    pub body: Bytes,
 }
 
 /// Network modes aligned with Dart `NetworkMode`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NetworkMode {
+    #[default]
     Direct,
     ProxyRecommended,
     ProxyRequired,
 }
 
-/// Proxy configuration for routing
+/// Proxy and outbound security configuration for routing
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub default_proxy: Option<String>,
     pub site_proxies: HashMap<String, String>,
+    #[serde(default)]
+    pub outbound_policy: OutboundPolicy,
 }
 
 /// Stealth TLS Client Engine with browser fingerprint simulation
@@ -46,8 +74,9 @@ pub struct StealthTlsClient {
 
 impl StealthTlsClient {
     pub fn new(config: ProxyConfig) -> Result<Self, TlsClientError> {
-        let api_default_client = Self::build_client(None, true)?;
-        let stream_default_client = Self::build_client(None, false)?;
+        let policy = config.outbound_policy;
+        let api_default_client = Self::build_client(None, true, policy)?;
+        let stream_default_client = Self::build_client(None, false, policy)?;
 
         Ok(Self {
             api_default_client,
@@ -58,16 +87,44 @@ impl StealthTlsClient {
         })
     }
 
+    /// Returns the currently configured outbound SSRF policy.
+    pub fn outbound_policy(&self) -> OutboundPolicy {
+        self.config.read().outbound_policy
+    }
+
     fn build_client(
         proxy_url: Option<&str>,
         total_timeout: bool,
+        policy: OutboundPolicy,
     ) -> Result<Client, TlsClientError> {
+        // Faster connect timeout on streaming clients so dead CDN edges fail over swiftly.
+        let connect_timeout = if total_timeout {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(3500)
+        };
+        let idle_per_host = if total_timeout { 10 } else { 16 };
         let mut builder = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(connect_timeout)
             .read_timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(60))
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(10);
+            .pool_max_idle_per_host(idle_per_host)
+            .redirect(RedirectPolicy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                if let Err(err) = validate_outbound_url_with_policy(attempt.url().as_str(), policy)
+                {
+                    return attempt.error(err.to_string());
+                }
+                attempt.follow()
+            }));
+
+        if policy != OutboundPolicy::AllowLoopback {
+            builder = builder.dns_resolver(Arc::new(SafeDnsResolver::with_policy(policy)));
+        }
 
         // Live streams stay open indefinitely; only apply a hard total request
         // timeout to short API calls so streaming connections aren't killed at 30s.
@@ -152,16 +209,17 @@ impl StealthTlsClient {
         cache: &parking_lot::RwLock<HashMap<String, Client>>,
         total_timeout: bool,
     ) -> Client {
-        let proxy_target = {
+        let (proxy_target, policy) = {
             let config = self.config.read();
-            match mode {
+            let target = match mode {
                 NetworkMode::Direct => None,
                 NetworkMode::ProxyRecommended | NetworkMode::ProxyRequired => config
                     .site_proxies
                     .get(site)
                     .or(config.default_proxy.as_ref())
                     .cloned(),
-            }
+            };
+            (target, config.outbound_policy)
         };
 
         let Some(proxy_url) = proxy_target.filter(|u| !u.is_empty()) else {
@@ -173,7 +231,7 @@ impl StealthTlsClient {
             return existing.clone();
         }
 
-        let Ok(new_client) = Self::build_client(Some(&proxy_url), total_timeout) else {
+        let Ok(new_client) = Self::build_client(Some(&proxy_url), total_timeout, policy) else {
             return default_client.clone();
         };
 
@@ -208,6 +266,10 @@ impl StealthTlsClient {
         site: &str,
         mode: NetworkMode,
     ) -> Result<Response, TlsClientError> {
+        let policy = self.outbound_policy();
+        validate_outbound_url_with_policy(url, policy)
+            .map_err(|e| TlsClientError::SecurityPolicy(e.to_string()))?;
+
         let client = self.get_stream_client_for_site(site, mode);
         let req = Self::apply_headers(client.get(url), headers);
 
@@ -215,7 +277,8 @@ impl StealthTlsClient {
         Ok(resp)
     }
 
-    pub async fn send_request(
+    /// Sends an HTTP request and returns full response details including all `Set-Cookie` headers.
+    pub async fn send_request_full(
         &self,
         method: Method,
         url: &str,
@@ -223,7 +286,11 @@ impl StealthTlsClient {
         body: Option<Bytes>,
         site: &str,
         mode: NetworkMode,
-    ) -> Result<(u16, HashMap<String, String>, Bytes), TlsClientError> {
+    ) -> Result<HttpResponse, TlsClientError> {
+        let policy = self.outbound_policy();
+        validate_outbound_url_with_policy(url, policy)
+            .map_err(|e| TlsClientError::SecurityPolicy(e.to_string()))?;
+
         let client = self.get_client_for_site(site, mode);
         let mut req = Self::apply_headers(client.request(method, url), headers);
 
@@ -240,8 +307,142 @@ impl StealthTlsClient {
                 resp_headers.insert(name.as_str().to_string(), v_str.to_string());
             }
         }
+        let set_cookies = resp
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(ToString::to_string))
+            .collect();
 
         let bytes = resp.bytes().await?;
-        Ok((status, resp_headers, bytes))
+        Ok(HttpResponse {
+            status,
+            headers: resp_headers,
+            set_cookies,
+            body: bytes,
+        })
+    }
+
+    pub async fn send_request(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: Option<Bytes>,
+        site: &str,
+        mode: NetworkMode,
+    ) -> Result<(u16, HashMap<String, String>, Bytes), TlsClientError> {
+        let resp = self
+            .send_request_full(method, url, headers, body, site, mode)
+            .await?;
+        Ok((resp.status, resp.headers, resp.body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn strict_ssrf_blocks_loopback_localhost_metadata_and_mapped_ipv6() {
+        let client = StealthTlsClient::new(ProxyConfig::default()).unwrap();
+        for blocked in [
+            "http://127.0.0.1:8080/live",
+            "http://localhost/test",
+            "http://169.254.169.254/latest",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            let err = client
+                .fetch_stream(blocked, &HashMap::new(), "test", NetworkMode::Direct)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TlsClientError::SecurityPolicy(_)),
+                "expected SecurityPolicy for {blocked}, got {err:?}"
+            );
+            let err2 = client
+                .send_request_full(
+                    Method::GET,
+                    blocked,
+                    &HashMap::new(),
+                    None,
+                    "test",
+                    NetworkMode::Direct,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err2, TlsClientError::SecurityPolicy(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_private_lan_validates_pre_dial_correctly() {
+        let client = StealthTlsClient::new(ProxyConfig {
+            outbound_policy: OutboundPolicy::AllowPrivateLan,
+            ..ProxyConfig::default()
+        })
+        .unwrap();
+        // Loopback & metadata must still be rejected immediately as SecurityPolicy.
+        for blocked in ["http://127.0.0.1:8080/", "http://169.254.169.254/"] {
+            let err = client
+                .fetch_stream(blocked, &HashMap::new(), "iptv", NetworkMode::Direct)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, TlsClientError::SecurityPolicy(_)));
+        }
+        // RFC1918 LAN URL must pass SSRF check (may fail at TCP level if unreachable, never SecurityPolicy).
+        assert!(validate_outbound_url_with_policy(
+            "http://192.168.1.1:4022/udp/239.0.0.1:5000",
+            client.outbound_policy()
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn send_request_full_preserves_multiple_set_cookie_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 200 OK\r\n\
+Set-Cookie: ttwid=abc123; Path=/; HttpOnly\r\n\
+Set-Cookie: UIFID_TEMP=xyz789; Path=/\r\n\
+Content-Length: 2\r\n\
+Connection: close\r\n\r\nok";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = StealthTlsClient::new(ProxyConfig {
+            outbound_policy: OutboundPolicy::AllowLoopback,
+            ..ProxyConfig::default()
+        })
+        .unwrap();
+        let resp = client
+            .send_request_full(
+                Method::GET,
+                &format!("http://127.0.0.1:{port}/boot"),
+                &HashMap::new(),
+                None,
+                "douyin",
+                NetworkMode::Direct,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.as_ref(), b"ok");
+        assert_eq!(resp.set_cookies.len(), 2);
+        assert!(resp
+            .set_cookies
+            .iter()
+            .any(|c| c.starts_with("ttwid=abc123")));
+        assert!(resp
+            .set_cookies
+            .iter()
+            .any(|c| c.starts_with("UIFID_TEMP=xyz789")));
+        srv.await.unwrap();
     }
 }

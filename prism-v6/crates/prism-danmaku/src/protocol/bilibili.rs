@@ -10,6 +10,7 @@ pub const HEADER_LEN: usize = 16;
 pub const PROTO_PLAIN_JSON: u16 = 0;
 pub const PROTO_HEARTBEAT_INT: u16 = 1;
 pub const PROTO_ZLIB: u16 = 2;
+pub const PROTO_BROTLI: u16 = 3;
 
 pub const OP_HEARTBEAT: u32 = 2;
 pub const OP_HEARTBEAT_REPLY: u32 = 3;
@@ -49,6 +50,29 @@ pub fn encode_auth_packet(room_id: u64, uid: u64, token: &str) -> Vec<u8> {
         "type": 2,
         "key": token,
     });
+    encode_packet(
+        PROTO_HEARTBEAT_INT,
+        OP_AUTH,
+        1,
+        payload.to_string().as_bytes(),
+    )
+}
+
+/// Encodes a `protover: 3` (Brotli-enabled) Bilibili auth packet, including `buvid` when present.
+pub fn encode_auth_packet_v3(room_id: u64, uid: u64, token: &str, buvid: &str) -> Vec<u8> {
+    let mut payload = serde_json::json!({
+        "uid": uid,
+        "roomid": room_id,
+        "protover": 3,
+        "platform": "web",
+        "type": 2,
+        "key": token,
+    });
+    if !buvid.trim().is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("buvid".to_string(), Value::String(buvid.trim().to_string()));
+        }
+    }
     encode_packet(
         PROTO_HEARTBEAT_INT,
         OP_AUTH,
@@ -118,6 +142,24 @@ fn decode_frames_inner(data: &[u8], depth: usize, out: &mut Vec<BilibiliFrame>) 
                     return Err(PrismError::Parse {
                         platform: "bilibili".to_string(),
                         message: "inflated frame exceeded 4 MiB safety cap".to_string(),
+                    });
+                }
+                decode_frames_inner(&inflated, depth + 1, out)?;
+            }
+            (PROTO_BROTLI, OP_MESSAGE) => {
+                let mut decoder = brotli_decompressor::Decompressor::new(body, 4096)
+                    .take((MAX_INFLATED_BYTES + 1) as u64);
+                let mut inflated = Vec::new();
+                decoder
+                    .read_to_end(&mut inflated)
+                    .map_err(|e| PrismError::Parse {
+                        platform: "bilibili".to_string(),
+                        message: format!("brotli decode error: {e}"),
+                    })?;
+                if inflated.len() > MAX_INFLATED_BYTES {
+                    return Err(PrismError::Parse {
+                        platform: "bilibili".to_string(),
+                        message: "brotli frame exceeded 4 MiB safety cap".to_string(),
                     });
                 }
                 decode_frames_inner(&inflated, depth + 1, out)?;
@@ -317,5 +359,46 @@ mod tests {
         // 3. Adversarial 0xFFFFFFFF / zero lengths never panic
         assert!(decode_frames(&[0xFF; 16]).is_err());
         assert!(decode_frames(&[0x00; 16]).is_err());
+    }
+
+    /// Wraps raw bytes in a valid RFC 7932 uncompressed Brotli metablock stream.
+    fn wrap_brotli_uncompressed(raw: &[u8]) -> Vec<u8> {
+        // WBITS=16 (1 bit: 0), ISLAST=0 (1 bit: 0), MNIBBLES=4 (2 bits: 00),
+        // MLEN-1 (16 bits LE), ISUNCOMPRESSED=1 (1 bit: 1), 3 zero pad bits -> 3 bytes.
+        let mlen_minus_1 = (raw.len() - 1) as u32;
+        let header_bits: u32 = (mlen_minus_1 << 4) | (1 << 20);
+        let mut out = Vec::with_capacity(4 + raw.len());
+        out.push((header_bits & 0xFF) as u8);
+        out.push(((header_bits >> 8) & 0xFF) as u8);
+        out.push(((header_bits >> 16) & 0xFF) as u8);
+        out.extend_from_slice(raw);
+        out.push(0x03); // ISLAST=1, ISLASTEMPTY=1
+        out
+    }
+
+    #[test]
+    fn encodes_auth_v3_and_decodes_brotli_frames_and_rejects_corrupt_brotli() {
+        let auth = encode_auth_packet_v3(21452505, 99, "tok_v3", "buv_test");
+        let auth_json: Value = serde_json::from_slice(&auth[HEADER_LEN..]).unwrap();
+        assert_eq!(auth_json["protover"], 3);
+        assert_eq!(auth_json["buvid"], "buv_test");
+
+        let chat_json =
+            r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1700000002000],"Brotli弹幕测试",[1,"测试观众"]]}"#
+                .as_bytes();
+        let inner = encode_packet(PROTO_PLAIN_JSON, OP_MESSAGE, 0, chat_json);
+        let brotli_body = wrap_brotli_uncompressed(&inner);
+        let outer = encode_packet(PROTO_BROTLI, OP_MESSAGE, 0, &brotli_body);
+
+        let frames = decode_frames(&outer).unwrap();
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            BilibiliFrame::Event(ev) => assert_eq!(ev.text, "Brotli弹幕测试"),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // Corrupt Brotli payload must fail cleanly without panic.
+        let bad = encode_packet(PROTO_BROTLI, OP_MESSAGE, 0, &[0xFF, 0xFE, 0xFD, 0xFC]);
+        assert!(decode_frames(&bad).is_err());
     }
 }

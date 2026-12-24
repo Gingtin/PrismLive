@@ -3,7 +3,13 @@ use std::sync::Arc;
 use prism_core_types::{PrismError, PrismResult};
 use serde::{Deserialize, Serialize};
 
-use crate::sites::{BilibiliSite, DouyinSite, DouyuSite, HuyaSite, TwitchSite, YouTubeSite};
+use crate::sites::{
+    AcfunSite, BaiduLiveSite, BigoSite, BilibiliSite, CcSite, ChzzkSite, DouyinSite, DouyuSite,
+    Fc2LiveSite, HuyaSite, InkeSite, JdLiveSite, KickSite, KilakilaSite, KuaishouSite,
+    KugouLiveSite, LiveMeSite, LookLiveSite, MissevanSite, NiconicoSite, PandaLiveSite,
+    PicartoSite, SeventeenLiveSite, ShowroomSite, SixRoomSite, SoopSite, SteamBroadcastSite,
+    TikTokSite, TwitcastingSite, TwitchSite, WeiboSite, XiaohongshuSite, YouTubeSite, YySite,
+};
 use crate::LiveSite;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +32,10 @@ impl Default for SiteRegistry {
 
 impl SiteRegistry {
     pub fn with_builtin_tier1() -> Self {
+        Self::with_builtin_all()
+    }
+
+    pub fn with_builtin_all() -> Self {
         Self {
             sites: vec![
                 Arc::new(BilibiliSite),
@@ -34,6 +44,34 @@ impl SiteRegistry {
                 Arc::new(HuyaSite),
                 Arc::new(TwitchSite),
                 Arc::new(YouTubeSite),
+                Arc::new(Fc2LiveSite),
+                Arc::new(PicartoSite),
+                Arc::new(ChzzkSite),
+                Arc::new(PandaLiveSite),
+                Arc::new(SoopSite),
+                Arc::new(KuaishouSite),
+                Arc::new(YySite),
+                Arc::new(CcSite),
+                Arc::new(AcfunSite),
+                Arc::new(MissevanSite),
+                Arc::new(InkeSite),
+                Arc::new(KilakilaSite),
+                Arc::new(XiaohongshuSite),
+                Arc::new(WeiboSite),
+                Arc::new(JdLiveSite),
+                Arc::new(KugouLiveSite),
+                Arc::new(BaiduLiveSite),
+                Arc::new(SixRoomSite),
+                Arc::new(LookLiveSite),
+                Arc::new(KickSite),
+                Arc::new(NiconicoSite),
+                Arc::new(TwitcastingSite),
+                Arc::new(ShowroomSite),
+                Arc::new(SeventeenLiveSite),
+                Arc::new(BigoSite),
+                Arc::new(SteamBroadcastSite),
+                Arc::new(LiveMeSite),
+                Arc::new(TikTokSite),
             ],
         }
     }
@@ -91,7 +129,7 @@ mod tests {
     #[test]
     fn resolves_urls_and_shorthand_across_all_six_tier1_sites() {
         let reg = SiteRegistry::with_builtin_tier1();
-        assert_eq!(reg.list_platforms().len(), 6);
+        assert_eq!(reg.list_platforms().len(), 34);
 
         let bili = reg
             .resolve_input("https://live.bilibili.com/21452505?spm_id_from=333")
