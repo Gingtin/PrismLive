@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../bridge/platform_bridge.dart';
 import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
 import '../state/multiview_controller.dart';
@@ -67,10 +68,12 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
 
   late List<LiveCardItem> _feed;
   late LiveCardItem _activeRoom;
+  bool _hasActiveStage = false;
   bool _stageOpen = false;
   StageLayoutMode _stageMode = StageLayoutMode.cinema;
   bool _miniVisible = true;
   bool _miniAudioOnly = false;
+  bool _miniPaused = false;
   double _probeProgress = 0.0;
   String? _notice;
   Timer? _noticeTimer;
@@ -335,6 +338,14 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
         _feed = merged;
         if (!_stageOpen) _activeRoom = merged.first;
       });
+      if (!_hasActiveStage) {
+        final limit = merged.length < _multiView.slots.length
+            ? merged.length
+            : _multiView.slots.length;
+        for (var i = 0; i < limit; i++) {
+          _multiView.replaceSlot(i, merged[i]);
+        }
+      }
       if (followsPage.items.isNotEmpty) {
         unawaited(
           _client.checkLiveBatch(
@@ -358,6 +369,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
       unawaited(_client.onAppPause());
+      if (_policy.allowNsfw && !PrismPlatformBridge.inPipMode.value) {
+        _lockPrivateSpaceNow();
+      }
     } else if (state == AppLifecycleState.resumed) {
       unawaited(_client.onAppResume());
     }
@@ -418,9 +432,11 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
           (item.aspect == AspectProfile.portrait9x16
               ? StageLayoutMode.vertical
               : StageLayoutMode.cinema);
+      _hasActiveStage = true;
       _stageOpen = true;
       _miniVisible = true;
       _miniAudioOnly = false;
+      _miniPaused = false;
     });
     widget.onDynamicSeedChanged?.call(Color(item.accentColorValue));
   }
@@ -489,10 +505,15 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       if (_selectedSpaceId == 'private') _selectedSpaceId = 'all';
       if (_activeRoom.contentRating == ContentRating.nsfw) {
         _stageOpen = false;
+        _hasActiveStage = false;
+        _miniVisible = false;
         _activeRoom = _feed.first;
       }
     });
     unawaited(_client.setContentFilterPolicy(nextPolicy));
+    unawaited(
+      _client.loadPluginsFromStore(policy: nextPolicy, isTvMode: _isTvMode),
+    );
     _showNotice('私密空间已清屏锁定');
   }
 
@@ -904,6 +925,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                 // Soft bottom fade scrim beneath floating dock so scrolled text settles cleanly
                 if (!useSideRail && !_stageOpen)
                   Positioned(
+                    key: const ValueKey<String>('dock_bottom_scrim'),
                     left: 0,
                     right: 0,
                     bottom: 0,
@@ -928,6 +950,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                 // Docked Dynamic-Island Live Capsule + 3+1 Optical Floating Dock (Mobile)
                 if (!useSideRail && !_stageOpen)
                   Positioned(
+                    key: const ValueKey<String>('dock_floating_shell'),
                     left: 14,
                     right: 14,
                     bottom: MediaQuery.paddingOf(context).bottom + 12,
@@ -938,16 +961,33 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                           _DynamicIslandMiniPlayer(
                             item: _activeRoom,
                             audioOnly: _miniAudioOnly,
+                            paused: _miniPaused,
+                            isLiveSession: _hasActiveStage,
                             animate: widget.animateArtwork,
                             onTapOpen: () => _openRoom(_activeRoom),
                             onToggleAudio: () {
                               HapticFeedback.selectionClick();
-                              setState(() => _miniAudioOnly = !_miniAudioOnly);
+                              setState(() {
+                                if (_hasActiveStage) {
+                                  _miniPaused = !_miniPaused;
+                                } else {
+                                  _miniAudioOnly = !_miniAudioOnly;
+                                }
+                              });
                               _showNotice(
-                                _miniAudioOnly ? '已切入纯音频省电听播' : '已恢复实时微缩画面',
+                                _hasActiveStage
+                                    ? (_miniPaused ? '已暂停后台听播' : '已恢复后台听播')
+                                    : (_miniAudioOnly
+                                          ? '已切入纯音频省电听播'
+                                          : '已恢复实时微缩画面'),
                               );
                             },
-                            onClose: () => setState(() => _miniVisible = false),
+                            onClose: () => setState(() {
+                              _miniVisible = false;
+                              _hasActiveStage = false;
+                              _stageOpen = false;
+                              _miniPaused = false;
+                            }),
                           ),
                           const SizedBox(height: 10),
                         ],
@@ -956,35 +996,47 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                     ),
                   ),
 
-                // Immersive 3-Mode Live Stage Overlay (keeps single state alive)
-                if (_stageOpen)
+                // Immersive 3-Mode Live Stage Overlay (keyed on Positioned.fill so toggling
+                // sibling dock widgets never unmounts PlayerScreen — live audio stays active
+                // with 0ms instant restore).
+                if (_hasActiveStage)
                   Positioned.fill(
-                    child: PlayerScreen(
-                      key: ValueKey<String>(
-                        '${_activeRoom.platformId}:${_activeRoom.roomId}',
+                    key: ValueKey<String>(
+                      'active_stage_${_activeRoom.platformId}:${_activeRoom.roomId}',
+                    ),
+                    child: Offstage(
+                      offstage: !_stageOpen,
+                      child: TickerMode(
+                        enabled: _stageOpen,
+                        child: PlayerScreen(
+                          item: _activeRoom,
+                          client: _client,
+                          appFilesDir: widget.appFilesDir,
+                          initialMode: _stageMode,
+                          queue: _policyAllowedFeed,
+                          multiViewController: _multiView,
+                          includePrivate: _policy.allowNsfw && !_isTvMode,
+                          isTvMode: _isTvMode,
+                          isCollapsed: !_stageOpen,
+                          isBackgroundPaused: _miniPaused,
+                          animateArtwork: widget.animateArtwork,
+                          onCollapseToMiniPlayer: _collapseStage,
+                          onToggleFollow: _toggleFollow,
+                          onRecordingChanged: _refreshRecordings,
+                          onPlayAudioOnlyCollapse: (item) {
+                            setState(() {
+                              _activeRoom = item;
+                              _hasActiveStage = true;
+                              _stageOpen = false;
+                              _miniVisible = true;
+                              _miniAudioOnly = true;
+                              _miniPaused = false;
+                            });
+                            _showNotice('已进入纯音频后台听播');
+                          },
+                          onNotify: _showNotice,
+                        ),
                       ),
-                      item: _activeRoom,
-                      client: _client,
-                      appFilesDir: widget.appFilesDir,
-                      initialMode: _stageMode,
-                      queue: _policyAllowedFeed,
-                      multiViewController: _multiView,
-                      includePrivate: _policy.allowNsfw && !_isTvMode,
-                      isTvMode: _isTvMode,
-                      animateArtwork: widget.animateArtwork,
-                      onCollapseToMiniPlayer: _collapseStage,
-                      onToggleFollow: _toggleFollow,
-                      onRecordingChanged: _refreshRecordings,
-                      onPlayAudioOnlyCollapse: (item) {
-                        setState(() {
-                          _activeRoom = item;
-                          _stageOpen = false;
-                          _miniVisible = true;
-                          _miniAudioOnly = true;
-                        });
-                        _showNotice('已进入纯音频后台听播');
-                      },
-                      onNotify: _showNotice,
                     ),
                   ),
 
@@ -1110,37 +1162,53 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Row(
-                      children: [
-                        const Text(
-                          'PRISM',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 2.4,
-                          ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0x88121218),
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
                         ),
-                        const SizedBox(width: 8),
-                        Container(
-                          width: 3.5,
-                          height: 3.5,
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.45),
-                            shape: BoxShape.circle,
-                          ),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.14),
                         ),
-                        const SizedBox(width: 8),
-                        Text(
-                          '${_policyAllowedFeed.length} 在线',
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.80),
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            fontFeatures: PrismTheme.tabularFeatures,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            'PRISM',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 2.2,
+                            ),
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 8),
+                          Container(
+                            width: 3.5,
+                            height: 3.5,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.50),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '${_policyAllowedFeed.length} 在线',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.88),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: PrismTheme.tabularFeatures,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                     Row(
                       children: [
@@ -1275,7 +1343,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                               ),
                             ),
                             child: Text(
-                              '${hero.specBadge} · ${hero.viewerLabel}在看',
+                              hero.viewerLabel == 'LIVE'
+                                  ? '${hero.specBadge} · 正在直播'
+                                  : '${hero.specBadge} · ${hero.viewerLabel}在看',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -1811,10 +1881,14 @@ class _DynamicIslandMiniPlayer extends StatelessWidget {
     required this.onTapOpen,
     required this.onToggleAudio,
     required this.onClose,
+    this.paused = false,
+    this.isLiveSession = false,
   });
 
   final LiveCardItem item;
   final bool audioOnly;
+  final bool paused;
+  final bool isLiveSession;
   final bool animate;
   final VoidCallback onTapOpen;
   final VoidCallback onToggleAudio;
@@ -1910,8 +1984,10 @@ class _DynamicIslandMiniPlayer extends StatelessWidget {
                             const SizedBox(width: 5),
                             Expanded(
                               child: Text(
-                                audioOnly
-                                    ? '${item.creatorName} · 纯音频听播中'
+                                paused
+                                    ? '${item.creatorName} · 已暂停'
+                                    : (audioOnly || isLiveSession)
+                                    ? '${item.creatorName} · 后台听播中'
                                     : '${item.creatorName} · ${item.displayPlatform}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -1936,19 +2012,29 @@ class _DynamicIslandMiniPlayer extends StatelessWidget {
             onTap: onToggleAudio,
             child: Semantics(
               button: true,
-              label: audioOnly ? '恢复画面' : '纯音频听播',
+              label: isLiveSession
+                  ? (paused ? '恢复听播' : '暂停听播')
+                  : (audioOnly ? '恢复画面' : '纯音频听播'),
               child: Container(
                 width: 32,
                 height: 32,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: audioOnly ? p.pillActiveBg : p.pillIdleBg,
+                  color: (audioOnly && !isLiveSession)
+                      ? p.pillActiveBg
+                      : p.pillIdleBg,
                   shape: BoxShape.circle,
                 ),
                 child: Icon(
-                  Icons.headphones_rounded,
+                  isLiveSession
+                      ? (paused
+                            ? Icons.play_arrow_rounded
+                            : Icons.pause_rounded)
+                      : Icons.headphones_rounded,
                   size: 16,
-                  color: audioOnly ? p.pillActiveFg : p.textPrimary,
+                  color: (audioOnly && !isLiveSession)
+                      ? p.pillActiveFg
+                      : p.textPrimary,
                 ),
               ),
             ),

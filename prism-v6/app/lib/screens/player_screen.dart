@@ -63,6 +63,8 @@ class PlayerScreen extends StatefulWidget {
     this.multiViewController,
     this.includePrivate = false,
     this.isTvMode = false,
+    this.isCollapsed = false,
+    this.isBackgroundPaused = false,
     this.onCollapseToMiniPlayer,
     this.onToggleFollow,
     this.onPlayAudioOnlyCollapse,
@@ -80,6 +82,8 @@ class PlayerScreen extends StatefulWidget {
   final MultiViewController? multiViewController;
   final bool includePrivate;
   final bool isTvMode;
+  final bool isCollapsed;
+  final bool isBackgroundPaused;
   final VoidCallback? onCollapseToMiniPlayer;
   final ValueChanged<LiveCardItem>? onToggleFollow;
   final ValueChanged<LiveCardItem>? onPlayAudioOnlyCollapse;
@@ -118,6 +122,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _fullscreen = false;
   bool _filterGiftSpam = true;
   bool _currentIsFlv = true;
+  bool _inPip = false;
   String? _statusLabel;
   String? _playbackError;
   List<PlayLineDto> _resolvedLines = const [];
@@ -150,9 +155,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
       widget.videoEngine == null &&
       widget.item.platformId != 'vault';
 
+  void _onPipChanged() {
+    if (!mounted) return;
+    setState(() => _inPip = PrismPlatformBridge.inPipMode.value);
+  }
+
   @override
   void initState() {
     super.initState();
+    PrismPlatformBridge.inPipMode.addListener(_onPipChanged);
+    _inPip = PrismPlatformBridge.inPipMode.value;
     _ownsVideoEngine = widget.videoEngine == null;
     _videoEngine = widget.videoEngine ?? StubPrismVideoEngine();
     _ownsMultiView = widget.multiViewController == null;
@@ -178,7 +190,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
 
     if (_useLiveBackend) {
-      unawaited(PrismPlatformBridge.setKeepScreenOn(true));
+      if (!widget.isCollapsed) {
+        unawaited(PrismPlatformBridge.setKeepScreenOn(true));
+      }
       _connectLiveSession();
     } else {
       _seedPreviewDanmaku();
@@ -723,10 +737,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (widget.initialMode != null && widget.initialMode != _mode) {
       _mode = widget.initialMode!;
     }
+    if (oldWidget.isCollapsed != widget.isCollapsed && _useLiveBackend) {
+      if (widget.isCollapsed) {
+        unawaited(PrismPlatformBridge.setKeepScreenOn(false));
+        unawaited(PrismPlatformBridge.resetScreenBrightness());
+        final eng = _boundEngine;
+        if (eng != null) {
+          unawaited(eng.setAudioOnly(true));
+        }
+      } else {
+        unawaited(PrismPlatformBridge.setKeepScreenOn(true));
+        final eng = _boundEngine;
+        if (eng != null) {
+          unawaited(eng.setAudioOnly(false));
+        }
+      }
+    }
+    if (oldWidget.isBackgroundPaused != widget.isBackgroundPaused &&
+        _liveVideoActive) {
+      unawaited(_videoEngine.setPlaying(!widget.isBackgroundPaused));
+    }
   }
 
   @override
   void dispose() {
+    PrismPlatformBridge.inPipMode.removeListener(_onPipChanged);
     _connectEpoch++;
     _demoDanmakuTimer?.cancel();
     _statsTimer?.cancel();
@@ -926,6 +961,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget build(BuildContext context) {
     final topPad = MediaQuery.paddingOf(context).top;
 
+    if (_inPip) {
+      final item = widget.item;
+      final lineFormat = _resolvedLines.isNotEmpty
+          ? _resolvedLines[_selectedLine.clamp(0, _resolvedLines.length - 1)]
+                .format
+                .toUpperCase()
+          : item.specBadge;
+      return ColoredBox(
+        color: Colors.black,
+        child: _buildVideoSurfaceLayer(item, lineFormat),
+      );
+    }
+
     if (_fullscreen && _mode == StageLayoutMode.cinema) {
       final item = widget.item;
       final lineFormat = _resolvedLines.isNotEmpty
@@ -978,32 +1026,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 },
                 onTap: () => _controller.dispatch(PlayerAction.tapCanvas),
               ),
-              Positioned(
-                top: 16,
-                left: 16,
-                child: SafeArea(
-                  child: ExpressivePressable(
-                    pressedScale: 0.92,
-                    onTap: () => unawaited(_setFullscreen(false)),
-                    child: Container(
-                      width: 38,
-                      height: 38,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.56),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.16),
+              ListenableBuilder(
+                listenable: _controller,
+                builder: (_, __) {
+                  if (_controller.overlayState != PlayerOverlayState.visible) {
+                    return const SizedBox.shrink();
+                  }
+                  return Positioned(
+                    top: 16,
+                    left: 16,
+                    child: SafeArea(
+                      child: ExpressivePressable(
+                        pressedScale: 0.92,
+                        onTap: () => unawaited(_setFullscreen(false)),
+                        child: Container(
+                          width: 38,
+                          height: 38,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.56),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.16),
+                            ),
+                          ),
+                          child: const Icon(
+                            Icons.fullscreen_exit_rounded,
+                            size: 20,
+                            color: Colors.white,
+                          ),
                         ),
                       ),
-                      child: const Icon(
-                        Icons.fullscreen_exit_rounded,
-                        size: 20,
-                        color: Colors.white,
-                      ),
                     ),
-                  ),
-                ),
+                  );
+                },
               ),
               ListenableBuilder(
                 listenable: _controller,
@@ -1493,6 +1549,34 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         const SizedBox(width: 6),
                         ExpressivePressable(
                           pressedScale: 0.90,
+                          onTap: () async {
+                            final sz = _boundEngine?.videoSize.value;
+                            final ok = await PrismPlatformBridge.enterPipMode(
+                              width: sz?.width ?? 16,
+                              height: sz?.height ?? 9,
+                            );
+                            if (!ok && mounted) {
+                              _controller.showFeedbackToast('当前设备暂不支持画中画');
+                            }
+                          },
+                          child: Container(
+                            width: 28,
+                            height: 28,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.56),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(
+                              Icons.picture_in_picture_alt_rounded,
+                              size: 15,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        ExpressivePressable(
+                          pressedScale: 0.90,
                           onTap: () => unawaited(_setFullscreen(true)),
                           child: Container(
                             width: 28,
@@ -1594,133 +1678,127 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ],
               ),
               const SizedBox(height: 12),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final sc in PlayerSceneMode.values.take(2)) ...[
-                      ExpressivePressable(
-                        pressedScale: 0.94,
-                        onTap: () {
-                          setState(() => _sceneMode = sc);
-                          _controller.syncDanmakuEnabled(sc.danmakuArea > 0);
-                          _danmakuConfig.value = _configFor(
-                            sc,
-                            enabled: sc.danmakuArea > 0,
-                          );
-                        },
-                        child: Container(
-                          height: 30,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: _sceneMode == sc
-                                ? Colors.white
-                                : Colors.white.withValues(alpha: 0.10),
-                            borderRadius: BorderRadius.circular(
-                              PrismTheme.pillRadius,
-                            ),
-                          ),
-                          child: Text(
-                            sc.label,
-                            style: TextStyle(
-                              color: _sceneMode == sc
-                                  ? Colors.black
-                                  : const Color(0xD0FFFFFF),
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                    ],
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  for (final sc in PlayerSceneMode.values.take(2))
                     ExpressivePressable(
                       pressedScale: 0.94,
                       onTap: () {
-                        if (widget.onPlayAudioOnlyCollapse != null) {
-                          widget.onPlayAudioOnlyCollapse!(item);
-                        } else {
-                          _collapse();
-                        }
-                      },
-                      child: Container(
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.10),
-                          borderRadius: BorderRadius.circular(
-                            PrismTheme.pillRadius,
-                          ),
-                        ),
-                        child: const Text(
-                          '纯音频收起',
-                          style: TextStyle(
-                            color: Color(0xD0FFFFFF),
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ExpressivePressable(
-                      pressedScale: 0.94,
-                      onTap: () {
-                        setState(() => _filterGiftSpam = !_filterGiftSpam);
-                        _controller.showFeedbackToast(
-                          _filterGiftSpam ? '已开启礼物弹幕过滤' : '已显示全部弹幕',
+                        setState(() => _sceneMode = sc);
+                        _controller.syncDanmakuEnabled(sc.danmakuArea > 0);
+                        _danmakuConfig.value = _configFor(
+                          sc,
+                          enabled: sc.danmakuArea > 0,
                         );
                       },
                       child: Container(
                         height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          color: _filterGiftSpam
-                              ? Colors.white.withValues(alpha: 0.22)
+                          color: _sceneMode == sc
+                              ? Colors.white
                               : Colors.white.withValues(alpha: 0.10),
                           borderRadius: BorderRadius.circular(
                             PrismTheme.pillRadius,
                           ),
                         ),
                         child: Text(
-                          _filterGiftSpam ? '已滤礼物' : '屏蔽礼物',
-                          style: const TextStyle(
-                            color: Color(0xD0FFFFFF),
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ExpressivePressable(
-                      pressedScale: 0.94,
-                      onTap: _openLineAndRecordSheet,
-                      child: Container(
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.10),
-                          borderRadius: BorderRadius.circular(
-                            PrismTheme.pillRadius,
-                          ),
-                        ),
-                        child: const Text(
-                          '线路与直录',
+                          sc == PlayerSceneMode.cleanStage ? '洁净' : '弹幕',
                           style: TextStyle(
-                            color: Color(0xD0FFFFFF),
+                            color: _sceneMode == sc
+                                ? Colors.black
+                                : const Color(0xD0FFFFFF),
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
                     ),
-                  ],
-                ),
+                  ExpressivePressable(
+                    pressedScale: 0.94,
+                    onTap: () {
+                      if (widget.onPlayAudioOnlyCollapse != null) {
+                        widget.onPlayAudioOnlyCollapse!(item);
+                      } else {
+                        _collapse();
+                      }
+                    },
+                    child: Container(
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: const Text(
+                        '听播',
+                        style: TextStyle(
+                          color: Color(0xD0FFFFFF),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  ExpressivePressable(
+                    pressedScale: 0.94,
+                    onTap: () {
+                      setState(() => _filterGiftSpam = !_filterGiftSpam);
+                      _controller.showFeedbackToast(
+                        _filterGiftSpam ? '已开启礼物弹幕过滤' : '已显示全部弹幕',
+                      );
+                    },
+                    child: Container(
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: _filterGiftSpam
+                            ? Colors.white.withValues(alpha: 0.22)
+                            : Colors.white.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        _filterGiftSpam ? '已滤礼' : '滤礼',
+                        style: const TextStyle(
+                          color: Color(0xD0FFFFFF),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  ExpressivePressable(
+                    pressedScale: 0.94,
+                    onTap: _openLineAndRecordSheet,
+                    child: Container(
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: const Text(
+                        '线路/直录',
+                        style: TextStyle(
+                          color: Color(0xD0FFFFFF),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

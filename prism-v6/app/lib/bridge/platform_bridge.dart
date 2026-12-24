@@ -13,6 +13,35 @@ class PrismPlatformBridge {
     'com.mystyle.prism/platform',
   );
 
+  /// Emits `true` while the Android Activity is displayed inside a native PiP window.
+  static final ValueNotifier<bool> inPipMode = ValueNotifier<bool>(false);
+  static bool _handlerRegistered = false;
+
+  static void _ensureHandler() {
+    if (_handlerRegistered || !Platform.isAndroid) return;
+    _handlerRegistered = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onPipModeChanged') {
+        inPipMode.value = call.arguments == true;
+      }
+    });
+  }
+
+  /// Requests native Android Picture-in-Picture mode (API 26+).
+  static Future<bool> enterPipMode({int width = 16, int height = 9}) async {
+    if (!Platform.isAndroid) return false;
+    _ensureHandler();
+    try {
+      return await _channel.invokeMethod<bool>('enterPipMode', {
+            'width': width,
+            'height': height,
+          }) ??
+          false;
+    } on Object {
+      return false;
+    }
+  }
+
   static Future<String?> getAppFilesDir() async {
     if (Platform.isAndroid) {
       try {

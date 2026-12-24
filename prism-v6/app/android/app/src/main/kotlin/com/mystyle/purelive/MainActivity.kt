@@ -1,14 +1,18 @@
 package com.mystyle.purelive
 
 import android.app.Dialog
+import android.app.PictureInPictureParams
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Rational
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
@@ -38,9 +42,13 @@ class MainActivity : FlutterActivity() {
         private const val PREF_KEY_IV = "vault_master_iv"
     }
 
+    private var platformChannel: MethodChannel? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        platformChannel = channel
+        channel
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "getAppFilesDir" -> {
@@ -103,9 +111,41 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
 
+                    "enterPipMode" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            try {
+                                val rawW = (call.argument<Int>("width") ?: 16).coerceAtLeast(1)
+                                val rawH = (call.argument<Int>("height") ?: 9).coerceAtLeast(1)
+                                // Android requires aspect ratio between 1:2.39 and 2.39:1
+                                val rawRatio = rawW.toFloat() / rawH.toFloat()
+                                val ratio = when {
+                                    rawRatio > 2.39f -> Rational(239, 100)
+                                    rawRatio < 1f / 2.39f -> Rational(100, 239)
+                                    else -> Rational(rawW, rawH)
+                                }
+                                val params = PictureInPictureParams.Builder()
+                                    .setAspectRatio(ratio)
+                                    .build()
+                                result.success(enterPictureInPictureMode(params))
+                            } catch (t: Throwable) {
+                                result.success(false)
+                            }
+                        } else {
+                            result.success(false)
+                        }
+                    }
+
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        platformChannel?.invokeMethod("onPipModeChanged", isInPictureInPictureMode)
     }
 
     private fun getOrCreateWrappingKey(): SecretKey {

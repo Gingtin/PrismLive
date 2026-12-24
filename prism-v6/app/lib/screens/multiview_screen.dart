@@ -357,7 +357,26 @@ class _DirectorTile extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            CinemaStageArtwork(scene: item.resolvedScene, animate: animate),
+            if (item.coverUrl != null &&
+                item.coverUrl!.startsWith('http') &&
+                item.contentRating != ContentRating.nsfw)
+              Image.network(
+                item.coverUrl!,
+                fit: BoxFit.cover,
+                frameBuilder: (_, child, frame, wasSync) =>
+                    wasSync || frame != null
+                    ? child
+                    : CinemaStageArtwork(
+                        scene: item.resolvedScene,
+                        animate: animate,
+                      ),
+                errorBuilder: (_, __, ___) => CinemaStageArtwork(
+                  scene: item.resolvedScene,
+                  animate: animate,
+                ),
+              )
+            else
+              CinemaStageArtwork(scene: item.resolvedScene, animate: animate),
             DecoratedBox(
               decoration: BoxDecoration(
                 gradient: LinearGradient(
@@ -446,7 +465,7 @@ class _DirectorTile extends StatelessWidget {
                           height: 26,
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.16),
+                            color: Colors.black.withValues(alpha: 0.48),
                             shape: BoxShape.circle,
                           ),
                           child: const Icon(

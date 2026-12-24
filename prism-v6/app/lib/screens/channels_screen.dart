@@ -141,52 +141,14 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
   }
 
   Future<void> _openAddSubDialog() async {
-    final p = PrismPalette.of(context);
-    final nameCtrl = TextEditingController();
-    final urlCtrl = TextEditingController();
-    final saved = await showDialog<bool>(
+    final result = await showDialog<({String name, String url})>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: p.sheet,
-        title: Text('添加 IPTV M3U 订阅', style: TextStyle(color: p.textPrimary)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameCtrl,
-              style: TextStyle(color: p.textPrimary, fontSize: 13),
-              decoration: InputDecoration(
-                hintText: '订阅名称',
-                hintStyle: TextStyle(color: p.textMuted),
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: urlCtrl,
-              style: TextStyle(color: p.textPrimary, fontSize: 13),
-              decoration: InputDecoration(
-                hintText: 'https://example.com/playlist.m3u',
-                hintStyle: TextStyle(color: p.textMuted),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text('取消', style: TextStyle(color: p.textMuted)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text('保存并拉取', style: TextStyle(color: p.textPrimary)),
-          ),
-        ],
-      ),
+      builder: (_) => const _AddIptvSubDialog(),
     );
-    if (saved != true) return;
-    final url = urlCtrl.text.trim();
+    if (result == null) return;
+    final url = result.url.trim();
     if (url.isEmpty) return;
-    final name = nameCtrl.text.trim().isEmpty ? '自定义订阅' : nameCtrl.text.trim();
+    final name = result.name.trim().isEmpty ? '自定义订阅' : result.name.trim();
     final now = DateTime.now().millisecondsSinceEpoch;
     final sub = IptvSubscriptionDto(
       id: 'iptv_$now',
@@ -196,9 +158,19 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
     );
     final c = widget.client;
     if (c != null) {
-      await c.upsertIptvSubscription(sub);
-      widget.onNotify?.call('已保存订阅：$name');
-      await _loadSubscriptions();
+      try {
+        await c.upsertIptvSubscription(sub);
+        widget.onNotify?.call('已保存订阅：$name');
+        await _loadSubscriptions();
+      } on AppErrorDto catch (e) {
+        if (!mounted) return;
+        setState(() => _error = e.detail);
+        widget.onNotify?.call('保存订阅失败：${e.detail}');
+      } on Object catch (e) {
+        if (!mounted) return;
+        setState(() => _error = e.toString());
+        widget.onNotify?.call('保存订阅失败：$e');
+      }
     }
   }
 
@@ -481,6 +453,68 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
             ),
             const SizedBox(height: 10),
           ],
+      ],
+    );
+  }
+}
+
+class _AddIptvSubDialog extends StatefulWidget {
+  const _AddIptvSubDialog();
+
+  @override
+  State<_AddIptvSubDialog> createState() => _AddIptvSubDialogState();
+}
+
+class _AddIptvSubDialogState extends State<_AddIptvSubDialog> {
+  final _nameCtrl = TextEditingController();
+  final _urlCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _urlCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return AlertDialog(
+      backgroundColor: p.sheet,
+      title: Text('添加 IPTV M3U 订阅', style: TextStyle(color: p.textPrimary)),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _nameCtrl,
+            style: TextStyle(color: p.textPrimary, fontSize: 13),
+            decoration: InputDecoration(
+              hintText: '订阅名称',
+              hintStyle: TextStyle(color: p.textMuted),
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _urlCtrl,
+            style: TextStyle(color: p.textPrimary, fontSize: 13),
+            decoration: InputDecoration(
+              hintText: 'https://example.com/playlist.m3u',
+              hintStyle: TextStyle(color: p.textMuted),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text('取消', style: TextStyle(color: p.textMuted)),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(
+            context,
+          ).pop((name: _nameCtrl.text, url: _urlCtrl.text)),
+          child: Text('保存并拉取', style: TextStyle(color: p.textPrimary)),
+        ),
       ],
     );
   }
