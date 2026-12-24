@@ -9,7 +9,9 @@ workspace = true
 
 [dependencies]
 prism-core-types.workspace = true
+brotli-decompressor.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true

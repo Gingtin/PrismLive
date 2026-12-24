@@ -10,18 +10,9 @@ enum ContentDomainKind {
   custom,
 }
 
-enum AspectProfile {
-  landscape16x9,
-  portrait9x16,
-  audioOnly,
-  auto,
-}
+enum AspectProfile { landscape16x9, portrait9x16, audioOnly, auto }
 
-enum ContentRating {
-  general,
-  mature,
-  nsfw,
-}
+enum ContentRating { general, mature, nsfw }
 
 /// Visual artwork preset rendered procedurally until live thumbnails load.
 enum ArtworkScene {
@@ -110,6 +101,7 @@ class LiveCardItem {
     this.specBadge = '原画 60fps',
     this.accentColorValue = 0xFF38BDF8,
     this.streamUrl,
+    this.coverUrl,
     this.isFollowed = true,
     this.scene,
   });
@@ -127,6 +119,7 @@ class LiveCardItem {
   final String specBadge;
   final int accentColorValue;
   final String? streamUrl;
+  final String? coverUrl;
   final bool isFollowed;
   final ArtworkScene? scene;
 
@@ -170,6 +163,7 @@ class LiveCardItem {
     String? specBadge,
     int? accentColorValue,
     String? streamUrl,
+    String? coverUrl,
     bool? isFollowed,
     ArtworkScene? scene,
   }) {
@@ -187,6 +181,7 @@ class LiveCardItem {
       specBadge: specBadge ?? this.specBadge,
       accentColorValue: accentColorValue ?? this.accentColorValue,
       streamUrl: streamUrl ?? this.streamUrl,
+      coverUrl: coverUrl ?? this.coverUrl,
       isFollowed: isFollowed ?? this.isFollowed,
       scene: scene ?? this.scene,
     );

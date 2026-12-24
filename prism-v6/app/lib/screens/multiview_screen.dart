@@ -61,13 +61,18 @@ class MultiViewDirectorBody extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(horizontal: 18),
                       decoration: BoxDecoration(
                         color: Colors.white,
-                        borderRadius:
-                            BorderRadius.circular(PrismTheme.pillRadius),
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
                       ),
                       child: const Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.add_rounded, size: 17, color: Colors.black),
+                          Icon(
+                            Icons.add_rounded,
+                            size: 17,
+                            color: Colors.black,
+                          ),
                           SizedBox(width: 4),
                           Text(
                             '添加机位',
@@ -205,11 +210,11 @@ class MultiViewDirectorBody extends StatelessWidget {
                     physics: const NeverScrollableScrollPhysics(),
                     gridDelegate:
                         const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 2,
-                      crossAxisSpacing: 12,
-                      mainAxisSpacing: 12,
-                      childAspectRatio: 1.08,
-                    ),
+                          crossAxisCount: 2,
+                          crossAxisSpacing: 12,
+                          mainAxisSpacing: 12,
+                          childAspectRatio: 1.08,
+                        ),
                     itemCount: subs.length,
                     itemBuilder: (_, idx) {
                       final sub = subs[idx];
@@ -397,13 +402,12 @@ class _DirectorTile extends StatelessWidget {
                             color: isMain
                                 ? Colors.white
                                 : Colors.black.withValues(alpha: 0.56),
-                            borderRadius:
-                                BorderRadius.circular(PrismTheme.pillRadius),
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
                           ),
                           child: Text(
-                            isMain
-                                ? '主声源 · ${item.creatorName}'
-                                : '静音机位',
+                            isMain ? '主声源 · ${item.creatorName}' : '静音机位',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -422,8 +426,9 @@ class _DirectorTile extends StatelessWidget {
                           ),
                           decoration: BoxDecoration(
                             color: Colors.black.withValues(alpha: 0.52),
-                            borderRadius:
-                                BorderRadius.circular(PrismTheme.pillRadius),
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
                           ),
                           child: const Text(
                             '60fps 硬解',

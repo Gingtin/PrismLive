@@ -57,9 +57,9 @@ class SpringValueController {
     double initialValue = 0.0,
     this.spring = PrismSprings.spatialDefault,
   }) : controller = AnimationController.unbounded(
-          vsync: vsync,
-          value: initialValue,
-        );
+         vsync: vsync,
+         value: initialValue,
+       );
 
   final AnimationController controller;
   final SpringDescription spring;

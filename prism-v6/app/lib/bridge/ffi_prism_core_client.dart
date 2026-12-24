@@ -1,0 +1,1702 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart';
+import 'package:flutter/material.dart';
+
+import '../models/prism_models.dart';
+import '../widgets/danmaku_canvas_overlay.dart';
+import 'prism_core_client.dart';
+
+typedef _RpcCallNative =
+    Pointer<Utf8> Function(Pointer<Utf8> method, Pointer<Utf8> paramsJson);
+typedef _RpcCallDart =
+    Pointer<Utf8> Function(Pointer<Utf8> method, Pointer<Utf8> paramsJson);
+typedef _RpcPollNative =
+    Pointer<Utf8> Function(Uint64 sinceSeq, Uint32 maxEvents);
+typedef _RpcPollDart = Pointer<Utf8> Function(int sinceSeq, int maxEvents);
+typedef _RpcFreeNative = Void Function(Pointer<Utf8> ptr);
+typedef _RpcFreeDart = void Function(Pointer<Utf8> ptr);
+
+class _WorkerInit {
+  const _WorkerInit({required this.replyPort, this.libraryPath});
+  final SendPort replyPort;
+  final String? libraryPath;
+}
+
+class _WorkerRequest {
+  const _WorkerRequest({
+    required this.id,
+    required this.method,
+    required this.paramsJson,
+  });
+  final int id;
+  final String method;
+  final String paramsJson;
+}
+
+class _WorkerReply {
+  const _WorkerReply({required this.id, required this.rawJson});
+  final int id;
+  final String rawJson;
+}
+
+class _WorkerEventBatch {
+  const _WorkerEventBatch(this.rawJson);
+  final String rawJson;
+}
+
+class _WorkerShutdown {
+  const _WorkerShutdown();
+}
+
+DynamicLibrary _openPrismLibrary(String? explicitPath) {
+  if (explicitPath != null && explicitPath.isNotEmpty) {
+    return DynamicLibrary.open(explicitPath);
+  }
+  final envOverride = Platform.environment['PRISM_FFI_LIB'];
+  if (envOverride != null && envOverride.isNotEmpty) {
+    return DynamicLibrary.open(envOverride);
+  }
+  if (Platform.isAndroid) {
+    return DynamicLibrary.open('libprism_ffi.so');
+  }
+  if (Platform.isWindows) {
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final adjacent = '$exeDir\\prism_ffi.dll';
+    if (File(adjacent).existsSync()) {
+      return DynamicLibrary.open(adjacent);
+    }
+    return DynamicLibrary.open('prism_ffi.dll');
+  }
+  if (Platform.isLinux) {
+    return DynamicLibrary.open('libprism_ffi.so');
+  }
+  if (Platform.isMacOS) {
+    return DynamicLibrary.open('libprism_ffi.dylib');
+  }
+  return DynamicLibrary.process();
+}
+
+void _ffiWorkerEntry(_WorkerInit init) {
+  final inbox = ReceivePort();
+  try {
+    final lib = _openPrismLibrary(init.libraryPath);
+    final rpcCall = lib.lookupFunction<_RpcCallNative, _RpcCallDart>(
+      'prism_rpc_call',
+    );
+    final rpcPoll = lib.lookupFunction<_RpcPollNative, _RpcPollDart>(
+      'prism_rpc_poll_events',
+    );
+    final rpcFree = lib.lookupFunction<_RpcFreeNative, _RpcFreeDart>(
+      'prism_rpc_free_string',
+    );
+
+    init.replyPort.send(inbox.sendPort);
+
+    var eventSeq = 0;
+    Timer? pollTimer;
+    var closed = false;
+
+    void pollEvents() {
+      if (closed) return;
+      final ptr = rpcPoll(eventSeq, 64);
+      if (ptr == nullptr) return;
+      try {
+        final raw = ptr.toDartString();
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, Object?> && decoded['ok'] == true) {
+          final data = decoded['data'];
+          if (data is Map<String, Object?>) {
+            final nextSeq = (data['next_seq'] as num?)?.toInt() ?? eventSeq;
+            final events = data['events'];
+            eventSeq = nextSeq;
+            if (events is List && events.isNotEmpty) {
+              init.replyPort.send(_WorkerEventBatch(raw));
+            }
+          }
+        }
+      } on Object {
+        // Ignore transient decode issue during background poll.
+      } finally {
+        rpcFree(ptr);
+      }
+    }
+
+    pollTimer = Timer.periodic(
+      const Duration(milliseconds: 220),
+      (_) => pollEvents(),
+    );
+
+    inbox.listen((msg) {
+      if (msg is _WorkerShutdown) {
+        closed = true;
+        pollTimer?.cancel();
+        inbox.close();
+        return;
+      }
+      if (msg is _WorkerRequest) {
+        final mPtr = msg.method.toNativeUtf8();
+        final pPtr = msg.paramsJson.toNativeUtf8();
+        Pointer<Utf8> outPtr = nullptr;
+        String raw;
+        try {
+          outPtr = rpcCall(mPtr, pPtr);
+          raw = outPtr == nullptr
+              ? '{"ok":false,"error":{"code":"io","detail":"null native response"}}'
+              : outPtr.toDartString();
+        } on Object catch (e) {
+          raw = jsonEncode({
+            'ok': false,
+            'error': {'code': 'io', 'detail': e.toString()},
+          });
+        } finally {
+          malloc.free(mPtr);
+          malloc.free(pPtr);
+          if (outPtr != nullptr) rpcFree(outPtr);
+        }
+        init.replyPort.send(_WorkerReply(id: msg.id, rawJson: raw));
+        // Flush any events emitted synchronously by this RPC immediately.
+        pollEvents();
+      }
+    });
+  } on Object catch (e) {
+    init.replyPort.send('ERR:$e');
+    inbox.close();
+  }
+}
+
+/// Non-blocking `dart:ffi` implementation of [PrismCoreClient] that executes
+/// every Rust RPC call inside a dedicated background [Isolate], keeping the
+/// Flutter 120Hz UI isolate completely free of synchronous native blocking.
+class FfiPrismCoreClient implements PrismCoreClient {
+  FfiPrismCoreClient._({
+    required Isolate isolate,
+    required SendPort workerPort,
+    required ReceivePort mainPort,
+    required StreamSubscription<Object?> mainSub,
+  }) : _isolate = isolate,
+       _workerPort = workerPort,
+       _mainPort = mainPort,
+       _mainSub = mainSub {
+    _mainSub.onData(_onWorkerMessage);
+  }
+
+  /// Spawns the FFI worker isolate and opens `libprism_ffi.so` / `prism_ffi.dll`.
+  static Future<FfiPrismCoreClient> open({String? libraryPath}) async {
+    final mainPort = ReceivePort();
+    final ready = Completer<SendPort>();
+    final sub = mainPort.listen((msg) {
+      if (msg is SendPort) {
+        if (!ready.isCompleted) ready.complete(msg);
+      } else if (msg is String && msg.startsWith('ERR:')) {
+        if (!ready.isCompleted) {
+          ready.completeError(
+            AppErrorDto(code: 'io', detail: msg.substring(4)),
+          );
+        }
+      }
+    });
+
+    final isolate = await Isolate.spawn(
+      _ffiWorkerEntry,
+      _WorkerInit(replyPort: mainPort.sendPort, libraryPath: libraryPath),
+      debugName: 'prism-ffi-worker',
+    );
+    try {
+      final workerPort = await ready.future.timeout(const Duration(seconds: 5));
+      return FfiPrismCoreClient._(
+        isolate: isolate,
+        workerPort: workerPort,
+        mainPort: mainPort,
+        mainSub: sub,
+      );
+    } on Object {
+      await sub.cancel();
+      mainPort.close();
+      isolate.kill(priority: Isolate.immediate);
+      rethrow;
+    }
+  }
+
+  final Isolate _isolate;
+  final SendPort _workerPort;
+  final ReceivePort _mainPort;
+  final StreamSubscription<Object?> _mainSub;
+  final StreamController<AppEventDto> _eventController =
+      StreamController<AppEventDto>.broadcast();
+  final Map<int, Completer<Object?>> _pending = {};
+  final Map<int, List<DanmakuItem>> _danmakuBuffers = {};
+  final Map<int, Timer> _danmakuTimers = {};
+  final Map<int, bool> _danmakuDraining = {};
+
+  int _nextId = 1;
+  bool _disposed = false;
+  String? _dbPath;
+
+  /// Persists all subsequent store RPC calls to the given SQLite WAL database path.
+  void configureDatabasePath(String dbPath) {
+    _dbPath = dbPath;
+  }
+
+  void _onWorkerMessage(Object? msg) {
+    if (msg is _WorkerReply) {
+      final completer = _pending.remove(msg.id);
+      if (completer == null || completer.isCompleted) return;
+      try {
+        final decoded = jsonDecode(msg.rawJson) as Map<String, Object?>;
+        if (decoded['ok'] == true) {
+          completer.complete(decoded['data']);
+        } else {
+          final err = decoded['error'];
+          if (err is Map<String, Object?>) {
+            final code = err['code']?.toString() ?? 'io';
+            final rawDetail = err['detail'];
+            final detail = rawDetail is Map
+                ? '${rawDetail['platform'] ?? ''}: ${rawDetail['message'] ?? rawDetail}'
+                : (rawDetail?.toString() ?? 'unknown error');
+            completer.completeError(AppErrorDto(code: code, detail: detail));
+          } else {
+            completer.completeError(
+              const AppErrorDto(code: 'io', detail: 'unknown native error'),
+            );
+          }
+        }
+      } on Object catch (e) {
+        completer.completeError(AppErrorDto(code: 'parse', detail: '$e'));
+      }
+      return;
+    }
+
+    if (msg is _WorkerEventBatch) {
+      try {
+        final decoded = jsonDecode(msg.rawJson) as Map<String, Object?>;
+        final data = decoded['data'] as Map<String, Object?>?;
+        final events = data?['events'] as List<Object?>? ?? const [];
+        for (final entry in events) {
+          if (entry is! Map<String, Object?>) continue;
+          final ev = entry['event'];
+          if (ev is! Map<String, Object?>) continue;
+          _eventController.add(_parseAppEvent(ev));
+        }
+      } on Object {
+        // Ignore malformed event batch.
+      }
+    }
+  }
+
+  Future<Object?> _call(
+    String method, [
+    Map<String, Object?> params = const {},
+  ]) {
+    if (_disposed) {
+      return Future.error(
+        const AppErrorDto(code: 'cancelled', detail: 'client disposed'),
+      );
+    }
+    final id = _nextId++;
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    _workerPort.send(
+      _WorkerRequest(id: id, method: method, paramsJson: jsonEncode(params)),
+    );
+    return completer.future;
+  }
+
+  Map<String, Object?> _policyJson(ContentFilterPolicy? policy) {
+    final p = policy ?? const ContentFilterPolicy();
+    return {
+      'allow_mature': p.allowMature,
+      'allow_nsfw': p.allowNsfw,
+      'blur_nsfw_thumbnails': p.blurNsfwThumbnails,
+      'tv_safe_lock': p.tvSafeLock,
+    };
+  }
+
+  ContentFilterPolicy _parsePolicy(Map<String, Object?>? map) {
+    if (map == null) return const ContentFilterPolicy();
+    return ContentFilterPolicy(
+      allowMature: map['allow_mature'] as bool? ?? true,
+      allowNsfw: map['allow_nsfw'] as bool? ?? false,
+      blurNsfwThumbnails: map['blur_nsfw_thumbnails'] as bool? ?? true,
+      tvSafeLock: map['tv_safe_lock'] as bool? ?? true,
+    );
+  }
+
+  ContentDomainKind _parseDomain(Object? raw) {
+    if (raw is Map<String, Object?>) {
+      return switch (raw['kind']?.toString()) {
+        'travel_outdoor' => ContentDomainKind.travelOutdoor,
+        'music_performance' => ContentDomainKind.musicPerformance,
+        'dance_stage' => ContentDomainKind.danceStage,
+        'gaming_esports' => ContentDomainKind.gamingEsports,
+        'talk_podcast' => ContentDomainKind.talkPodcast,
+        'live_tv' => ContentDomainKind.liveTv,
+        'slow_live' => ContentDomainKind.slowLive,
+        _ => ContentDomainKind.custom,
+      };
+    }
+    return ContentDomainKind.custom;
+  }
+
+  Map<String, Object?> _domainJson(ContentDomainKind domain) =>
+      switch (domain) {
+        ContentDomainKind.travelOutdoor => {'kind': 'travel_outdoor'},
+        ContentDomainKind.musicPerformance => {'kind': 'music_performance'},
+        ContentDomainKind.danceStage => {'kind': 'dance_stage'},
+        ContentDomainKind.gamingEsports => {'kind': 'gaming_esports'},
+        ContentDomainKind.talkPodcast => {'kind': 'talk_podcast'},
+        ContentDomainKind.liveTv => {'kind': 'live_tv'},
+        ContentDomainKind.slowLive => {'kind': 'slow_live'},
+        ContentDomainKind.custom => {'kind': 'custom', 'value': 'general'},
+      };
+
+  String _aspectJson(AspectProfile aspect) => switch (aspect) {
+    AspectProfile.landscape16x9 => 'landscape16x9',
+    AspectProfile.portrait9x16 => 'portrait9x16',
+    AspectProfile.audioOnly => 'audio_only',
+    AspectProfile.auto => 'auto',
+  };
+
+  ContentRating _parseRating(Object? raw) => switch (raw?.toString()) {
+    'mature' => ContentRating.mature,
+    'nsfw' => ContentRating.nsfw,
+    _ => ContentRating.general,
+  };
+
+  String _ratingJson(ContentRating r) => switch (r) {
+    ContentRating.general => 'general',
+    ContentRating.mature => 'mature',
+    ContentRating.nsfw => 'nsfw',
+  };
+
+  AuthSessionStatus _parseAuthStatus(Object? raw) => switch (raw?.toString()) {
+    'valid' => AuthSessionStatus.valid,
+    'expiring_soon' => AuthSessionStatus.expiringSoon,
+    'expired' => AuthSessionStatus.expired,
+    _ => AuthSessionStatus.missing,
+  };
+
+  AppEventDto _parseAppEvent(Map<String, Object?> ev) {
+    final kind = ev['kind']?.toString() ?? 'unknown';
+    final rawPayload = ev['payload'];
+    final payload = rawPayload is Map<String, Object?>
+        ? rawPayload
+        : const <String, Object?>{};
+    ProgressEventDto? progress;
+    if (kind == 'task_progress') {
+      progress = ProgressEventDto(
+        taskId: payload['task_id']?.toString() ?? '',
+        stage: payload['stage']?.toString() ?? '',
+        current: (payload['current'] as num?)?.toInt() ?? 0,
+        total: (payload['total'] as num?)?.toInt() ?? 0,
+        message: payload['message']?.toString() ?? '',
+        done: payload['done'] as bool? ?? false,
+      );
+    }
+    return AppEventDto(kind: kind, payload: payload, progress: progress);
+  }
+
+  MutationAckDto _parseAck(Object? raw) {
+    final m = raw as Map<String, Object?>;
+    return MutationAckDto(
+      id: m['id']?.toString() ?? '',
+      ok: m['ok'] as bool? ?? false,
+      updatedAtMs: (m['updated_at_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  RoomSummary _parseRoom(Map<String, Object?> m) {
+    final rawTags = m['tags'] as List<Object?>? ?? const [];
+    final rawMeta = m['metadata'] as Map<String, Object?>? ?? const {};
+    return RoomSummary(
+      platformId: m['platform_id']?.toString() ?? '',
+      roomId: m['room_id']?.toString() ?? '',
+      title: m['title']?.toString() ?? '',
+      creatorName: m['creator_name']?.toString() ?? '',
+      isLive: m['is_live'] as bool? ?? false,
+      coverUrl: m['cover_url']?.toString(),
+      language: m['language']?.toString(),
+      tags: rawTags.map((e) => e.toString()).toList(),
+      metadata: rawMeta.map((k, v) => MapEntry(k, v?.toString() ?? '')),
+    );
+  }
+
+  LiveRoomPageDto _parseRoomPage(Object? raw) {
+    final m = raw as Map<String, Object?>;
+    final rooms = (m['rooms'] as List<Object?>? ?? const [])
+        .whereType<Map<String, Object?>>()
+        .map(_parseRoom)
+        .toList();
+    return LiveRoomPageDto(
+      rooms: rooms,
+      hasMore: m['has_more'] as bool? ?? false,
+    );
+  }
+
+  PlayResolutionDto _parseResolution(Map<String, Object?> m) {
+    final quals = (m['qualities'] as List<Object?>? ?? const [])
+        .whereType<Map<String, Object?>>()
+        .map(
+          (q) => PlayQualityDto(
+            id: q['id']?.toString() ?? '',
+            label: q['label']?.toString() ?? '',
+            sortOrder: (q['sort_order'] as num?)?.toInt() ?? 0,
+            codec: q['codec']?.toString(),
+          ),
+        )
+        .toList();
+    final lines = (m['lines'] as List<Object?>? ?? const [])
+        .whereType<Map<String, Object?>>()
+        .map((l) {
+          final rawHdrs = l['headers'] as Map<String, Object?>? ?? const {};
+          return PlayLineDto(
+            lineId: l['line_id']?.toString() ?? '',
+            url: l['url']?.toString() ?? '',
+            format: l['format']?.toString() ?? 'hls',
+            codec: l['codec']?.toString(),
+            headers: rawHdrs.map((k, v) => MapEntry(k, v?.toString() ?? '')),
+            expiresAtMs: (l['expires_at_ms'] as num?)?.toInt(),
+          );
+        })
+        .toList();
+    return PlayResolutionDto(
+      platformId: m['platform_id']?.toString() ?? '',
+      roomId: m['room_id']?.toString() ?? '',
+      appliedQualityId: m['applied_quality_id']?.toString() ?? '',
+      qualities: quals,
+      lines: lines,
+    );
+  }
+
+  AuthLoginSpecDto? _parseLoginSpec(Object? raw) {
+    if (raw is! Map<String, Object?>) return null;
+    return AuthLoginSpecDto(
+      platformId: raw['platform_id']?.toString() ?? '',
+      loginUrl: raw['login_url']?.toString() ?? '',
+      cookieDomains: (raw['cookie_domains'] as List<Object?>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      requiredCookieNames:
+          (raw['required_cookie_names'] as List<Object?>? ?? const [])
+              .map((e) => e.toString())
+              .toList(),
+      successUrlHints: (raw['success_url_hints'] as List<Object?>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      userAgent: raw['user_agent']?.toString() ?? '',
+      privateModeRequired: raw['private_mode_required'] as bool? ?? false,
+    );
+  }
+
+  List<DanmakuItem> _parseDanmakuList(Object? raw) {
+    if (raw is! List<Object?>) return const [];
+    return raw.whereType<Map<String, Object?>>().map((e) {
+      final rgb = (e['color_rgb'] as num?)?.toInt() ?? 0xFFFFFF;
+      final kind = e['kind']?.toString() ?? 'chat';
+      return DanmakuItem(
+        id: (e['id'] as num?)?.toInt() ?? 0,
+        text: e['text']?.toString() ?? '',
+        color: Color(0xFF000000 | (rgb & 0xFFFFFF)),
+        isPriority:
+            kind == 'super_chat' || kind == 'highlight' || kind == 'gift',
+      );
+    }).toList();
+  }
+
+  void _startDanmakuPump(int sessionId) {
+    _danmakuBuffers.putIfAbsent(sessionId, () => <DanmakuItem>[]);
+    _danmakuTimers[sessionId]?.cancel();
+    _danmakuTimers[sessionId] = Timer.periodic(
+      const Duration(milliseconds: 50),
+      (_) async {
+        if (_disposed || _danmakuDraining[sessionId] == true) return;
+        final buf = _danmakuBuffers[sessionId];
+        if (buf == null) return;
+        _danmakuDraining[sessionId] = true;
+        try {
+          final raw = await _call('danmaku_session_drain_frame', {
+            'session_id': sessionId,
+            'max_batch': 24,
+          });
+          final items = _parseDanmakuList(raw);
+          if (items.isNotEmpty) {
+            buf.addAll(items);
+            if (buf.length > 240) {
+              buf.removeRange(0, buf.length - 240);
+            }
+          }
+        } on Object {
+          // Session closed or transient error; stop handled on close.
+        } finally {
+          _danmakuDraining[sessionId] = false;
+        }
+      },
+    );
+  }
+
+  PageCursorDto? _parseCursor(Object? raw) {
+    if (raw is! Map<String, Object?>) return null;
+    return PageCursorDto(
+      sortTsMs: (raw['sort_ts_ms'] as num?)?.toInt() ?? 0,
+      tieId: raw['tie_id']?.toString() ?? '',
+    );
+  }
+
+  Map<String, Object?>? _cursorJson(PageCursorDto? c) =>
+      c == null ? null : {'sort_ts_ms': c.sortTsMs, 'tie_id': c.tieId};
+
+  // --- Lifecycle & Event Bus ---
+
+  @override
+  Future<String> initCore() async => (await _call('init_core')).toString();
+
+  @override
+  Future<void> onAppPause() async => _call('on_app_pause');
+
+  @override
+  Future<void> onAppResume() async => _call('on_app_resume');
+
+  @override
+  Future<MutationAckDto> onAppShutdown() async =>
+      _parseAck(await _call('on_app_shutdown'));
+
+  @override
+  Stream<AppEventDto> events() => _eventController.stream;
+
+  @override
+  Future<bool> cancelRequest(String requestId) async =>
+      (await _call('cancel_request', {'request_id': requestId})) as bool? ??
+      false;
+
+  @override
+  Future<int> cancelAllRequests() async =>
+      ((await _call('cancel_all_requests')) as num?)?.toInt() ?? 0;
+
+  @override
+  Future<MutationAckDto> setNetworkProxy(String? defaultProxy) async =>
+      _parseAck(
+        await _call('set_network_proxy', {'default_proxy': defaultProxy}),
+      );
+
+  // --- Discovery, Batch Probe & Scene Presets ---
+
+  @override
+  Future<List<PlatformSummary>> listPlatforms() async {
+    final raw = await _call('list_platforms') as List<Object?>? ?? const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => PlatformSummary(
+            id: m['id']?.toString() ?? '',
+            name: m['name']?.toString() ?? '',
+          ),
+        )
+        .toList();
+  }
+
+  @override
+  Future<LiveRoomPageDto> fetchPopular(
+    String platformId, {
+    int page = 1,
+    int pageSize = 20,
+    bool includePrivate = false,
+    String? requestId,
+  }) async {
+    final raw = await _call('fetch_popular', {
+      'request_id': requestId,
+      'platform_id': platformId,
+      'page': page,
+      'page_size': pageSize,
+      'include_private': includePrivate,
+    });
+    return _parseRoomPage(raw);
+  }
+
+  @override
+  Future<LiveRoomPageDto> searchRooms(
+    String platformId,
+    String keyword, {
+    int page = 1,
+    bool includePrivate = false,
+    String? requestId,
+  }) async {
+    final raw = await _call('search_rooms', {
+      'request_id': requestId,
+      'platform_id': platformId,
+      'keyword': keyword,
+      'page': page,
+      'include_private': includePrivate,
+    });
+    return _parseRoomPage(raw);
+  }
+
+  @override
+  Future<RoomSummary> fetchRoomDetail(
+    String platformId,
+    String roomId, {
+    bool includePrivate = false,
+    bool isTvMode = false,
+    String? requestId,
+  }) async {
+    final raw = await _call('fetch_room_detail', {
+      'request_id': requestId,
+      'platform_id': platformId,
+      'room_id': roomId,
+      'include_private': includePrivate,
+      'is_tv_mode': isTvMode,
+    });
+    return _parseRoom(raw as Map<String, Object?>);
+  }
+
+  @override
+  Future<List<LiveStatusSnapshotDto>> checkLiveBatch(
+    List<FollowRefDto> targets, {
+    int maxConcurrency = 4,
+    String? requestId,
+  }) async {
+    final raw =
+        await _call('check_live_batch', {
+              'request_id': requestId,
+              'max_concurrency': maxConcurrency,
+              'targets': targets
+                  .map(
+                    (t) => {'platform_id': t.platformId, 'room_id': t.roomId},
+                  )
+                  .toList(),
+            })
+            as List<Object?>? ??
+        const [];
+    return raw.whereType<Map<String, Object?>>().map((m) {
+      final errMap = m['error'] as Map<String, Object?>?;
+      return LiveStatusSnapshotDto(
+        platformId: m['platform_id']?.toString() ?? '',
+        roomId: m['room_id']?.toString() ?? '',
+        isLive: m['is_live'] as bool? ?? false,
+        title: m['title']?.toString() ?? '',
+        creatorName: m['creator_name']?.toString() ?? '',
+        viewerCount: (m['viewer_count'] as num?)?.toInt() ?? 0,
+        coverUrl: m['cover_url']?.toString(),
+        checkedAtMs: (m['checked_at_ms'] as num?)?.toInt() ?? 0,
+        error: errMap == null
+            ? null
+            : AppErrorDto(
+                code: errMap['code']?.toString() ?? 'io',
+                detail: errMap['detail']?.toString() ?? '',
+              ),
+      );
+    }).toList();
+  }
+
+  @override
+  Future<Map<String, Object?>> resolveScenePreset(
+    String category, {
+    List<String> tags = const [],
+    AspectProfile aspect = AspectProfile.auto,
+  }) async {
+    final raw = await _call('resolve_scene_preset', {
+      'category': category,
+      'tags': tags,
+      'aspect': _aspectJson(aspect),
+    });
+    return (raw as Map<String, Object?>?) ?? const {};
+  }
+
+  // --- Spaces & Content Filter Policy ---
+
+  @override
+  Future<List<SpaceCollectionDto>> listSpaces({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('list_spaces', {
+              'db_path': _dbPath,
+              'policy': _policyJson(policy),
+              'is_tv_mode': isTvMode,
+            })
+            as List<Object?>? ??
+        const [];
+    return raw.whereType<Map<String, Object?>>().map((m) {
+      final doms = (m['domains'] as List<Object?>? ?? const [])
+          .map(_parseDomain)
+          .toList();
+      final pins = (m['pinned_room_keys'] as List<Object?>? ?? const [])
+          .map((e) => e.toString())
+          .toList();
+      return SpaceCollectionDto(
+        id: m['id']?.toString() ?? '',
+        name: m['name']?.toString() ?? '',
+        icon: m['icon']?.toString() ?? 'sparkles',
+        domains: doms,
+        pinnedRoomKeys: pins,
+        requiresNsfwOptIn: m['requires_nsfw_opt_in'] as bool? ?? false,
+      );
+    }).toList();
+  }
+
+  @override
+  Future<MutationAckDto> upsertSpace(
+    SpaceCollectionDto space, {
+    int sortOrder = 0,
+  }) async => _parseAck(
+    await _call('upsert_space', {
+      'db_path': _dbPath,
+      'sort_order': sortOrder,
+      'space': {
+        'id': space.id,
+        'name': space.name,
+        'icon': space.icon,
+        'domains': space.domains.map(_domainJson).toList(),
+        'pinned_room_keys': space.pinnedRoomKeys,
+        'requires_nsfw_opt_in': space.requiresNsfwOptIn,
+      },
+    }),
+  );
+
+  @override
+  Future<MutationAckDto> deleteSpace(String id) async =>
+      _parseAck(await _call('delete_space', {'db_path': _dbPath, 'id': id}));
+
+  @override
+  Future<ContentFilterPolicy> getContentFilterPolicy() async {
+    final raw = await _call('get_content_filter_policy', {'db_path': _dbPath});
+    return _parsePolicy(raw as Map<String, Object?>?);
+  }
+
+  @override
+  Future<MutationAckDto> setContentFilterPolicy(
+    ContentFilterPolicy policy,
+  ) async => _parseAck(
+    await _call('set_content_filter_policy', {
+      'db_path': _dbPath,
+      'policy': _policyJson(policy),
+    }),
+  );
+
+  // --- Follows & History ---
+
+  @override
+  Future<CursorPageDto<FollowSummaryDto>> listFollowsSummaryPage({
+    String? customSpaceId,
+    PageCursorDto? cursor,
+    int limit = 30,
+    bool includePrivate = false,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('list_follows_summary_page', {
+              'db_path': _dbPath,
+              'policy': _policyJson(
+                ContentFilterPolicy(allowNsfw: includePrivate),
+              ),
+              'is_tv_mode': isTvMode,
+              'custom_space_id': customSpaceId,
+              'cursor': _cursorJson(cursor),
+              'limit': limit,
+            })
+            as Map<String, Object?>;
+    final items = (raw['items'] as List<Object?>? ?? const [])
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => FollowSummaryDto(
+            platformId: m['platform_id']?.toString() ?? '',
+            roomId: m['room_id']?.toString() ?? '',
+            creatorName: m['creator_name']?.toString() ?? '',
+            title: m['title']?.toString() ?? '',
+            customSpaceId: m['custom_space_id']?.toString(),
+            followedAtMs: (m['followed_at_ms'] as num?)?.toInt() ?? 0,
+          ),
+        )
+        .toList();
+    return CursorPageDto(
+      items: items,
+      nextCursor: _parseCursor(raw['next_cursor']),
+      hasMore: raw['has_more'] as bool? ?? false,
+    );
+  }
+
+  @override
+  Future<MutationAckDto> upsertFollow(
+    FollowSummaryDto follow, {
+    ContentDomainKind domain = ContentDomainKind.custom,
+    AspectProfile aspect = AspectProfile.auto,
+    ContentRating contentRating = ContentRating.general,
+  }) async => _parseAck(
+    await _call('upsert_follow', {
+      'db_path': _dbPath,
+      'record': {
+        'platform_id': follow.platformId,
+        'room_id': follow.roomId,
+        'creator_name': follow.creatorName,
+        'title': follow.title,
+        'domain': _domainJson(domain),
+        'aspect': _aspectJson(aspect),
+        'language': null,
+        'content_rating': _ratingJson(contentRating),
+        'custom_space_id': follow.customSpaceId,
+        'metadata': const <String, String>{},
+        'followed_at_ms': follow.followedAtMs,
+      },
+    }),
+  );
+
+  @override
+  Future<MutationAckDto> removeFollow(String platformId, String roomId) async =>
+      _parseAck(
+        await _call('remove_follow', {
+          'db_path': _dbPath,
+          'platform_id': platformId,
+          'room_id': roomId,
+        }),
+      );
+
+  @override
+  Future<MutationAckDto> moveFollowsToSpace(
+    List<FollowRefDto> targets,
+    String? customSpaceId,
+  ) async => _parseAck(
+    await _call('move_follows_to_space', {
+      'db_path': _dbPath,
+      'targets': targets
+          .map((t) => {'platform_id': t.platformId, 'room_id': t.roomId})
+          .toList(),
+      'custom_space_id': customSpaceId,
+    }),
+  );
+
+  @override
+  Future<MutationAckDto> recordHistory(WatchHistoryEntryDto entry) async =>
+      _parseAck(
+        await _call('record_history', {
+          'db_path': _dbPath,
+          'entry': {
+            'id': entry.id,
+            'platform_id': entry.platformId,
+            'room_id': entry.roomId,
+            'title': entry.title,
+            'creator_name': entry.creatorName,
+            'watched_at_ms': entry.watchedAtMs,
+            'duration_secs': entry.durationSecs,
+          },
+        }),
+      );
+
+  @override
+  Future<CursorPageDto<WatchHistoryEntryDto>> listHistoryPage({
+    PageCursorDto? cursor,
+    int limit = 30,
+  }) async {
+    final raw =
+        await _call('list_history_page', {
+              'db_path': _dbPath,
+              'cursor': _cursorJson(cursor),
+              'limit': limit,
+            })
+            as Map<String, Object?>;
+    final items = (raw['items'] as List<Object?>? ?? const [])
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => WatchHistoryEntryDto(
+            id: m['id']?.toString() ?? '',
+            platformId: m['platform_id']?.toString() ?? '',
+            roomId: m['room_id']?.toString() ?? '',
+            title: m['title']?.toString() ?? '',
+            creatorName: m['creator_name']?.toString() ?? '',
+            watchedAtMs: (m['watched_at_ms'] as num?)?.toInt() ?? 0,
+            durationSecs: (m['duration_secs'] as num?)?.toInt() ?? 0,
+          ),
+        )
+        .toList();
+    return CursorPageDto(
+      items: items,
+      nextCursor: _parseCursor(raw['next_cursor']),
+      hasMore: raw['has_more'] as bool? ?? false,
+    );
+  }
+
+  @override
+  Future<MutationAckDto> deleteHistory(String id) async =>
+      _parseAck(await _call('delete_history', {'db_path': _dbPath, 'id': id}));
+
+  @override
+  Future<MutationAckDto> clearHistory() async =>
+      _parseAck(await _call('clear_history', {'db_path': _dbPath}));
+
+  @override
+  Future<String> exportFollowsJson({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async => (await _call('export_follows_json', {
+    'db_path': _dbPath,
+    'policy': _policyJson(policy),
+    'is_tv_mode': isTvMode,
+  })).toString();
+
+  @override
+  Future<({int imported, int skipped})> importV5FollowsJson(
+    String jsonPayload, {
+    String? dbPath,
+  }) async {
+    final raw =
+        await _call('import_v5_follows_json', {
+              'db_path': dbPath ?? _dbPath,
+              'json_payload': jsonPayload,
+            })
+            as Map<String, Object?>;
+    return (
+      imported: (raw['imported'] as num?)?.toInt() ?? 0,
+      skipped: (raw['skipped'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  @override
+  Future<({int imported, int skipped})> importV5FollowsChannel(
+    String jsonPayload, {
+    String taskId = 'import_v5',
+    String? requestId,
+  }) async {
+    final raw =
+        await _call('import_v5_follows_channel', {
+              'request_id': requestId,
+              'db_path': _dbPath,
+              'json_payload': jsonPayload,
+              'task_id': taskId,
+            })
+            as Map<String, Object?>;
+    return (
+      imported: (raw['imported'] as num?)?.toInt() ?? 0,
+      skipped: (raw['skipped'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  // --- IPTV & EPG ---
+
+  @override
+  Future<List<IptvSubscriptionDto>> listIptvSubscriptions({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('list_iptv_subscriptions', {
+              'db_path': _dbPath,
+              'policy': _policyJson(policy),
+              'is_tv_mode': isTvMode,
+            })
+            as List<Object?>? ??
+        const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => IptvSubscriptionDto(
+            id: m['id']?.toString() ?? '',
+            name: m['name']?.toString() ?? '',
+            m3uUrl: m['m3u_url']?.toString() ?? '',
+            epgUrl: m['epg_url']?.toString() ?? '',
+            contentRating: _parseRating(m['content_rating']),
+            updatedAtMs: (m['updated_at_ms'] as num?)?.toInt() ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  @override
+  Future<MutationAckDto> upsertIptvSubscription(
+    IptvSubscriptionDto subscription,
+  ) async => _parseAck(
+    await _call('upsert_iptv_subscription', {
+      'db_path': _dbPath,
+      'subscription': {
+        'id': subscription.id,
+        'name': subscription.name,
+        'm3u_url': subscription.m3uUrl,
+        'epg_url': subscription.epgUrl,
+        'content_rating': _ratingJson(subscription.contentRating),
+        'updated_at_ms': subscription.updatedAtMs,
+      },
+    }),
+  );
+
+  @override
+  Future<MutationAckDto> deleteIptvSubscription(String id) async => _parseAck(
+    await _call('delete_iptv_subscription', {'db_path': _dbPath, 'id': id}),
+  );
+
+  IptvChannelDto _parseIptvChannel(Map<String, Object?> m) => IptvChannelDto(
+    id: m['id']?.toString() ?? '',
+    name: m['name']?.toString() ?? '',
+    group: m['group']?.toString() ?? '',
+    streamUrl: m['stream_url']?.toString() ?? '',
+    tvgId: m['tvg_id']?.toString(),
+    logoUrl: m['logo_url']?.toString(),
+    contentRating: _parseRating(m['content_rating']),
+  );
+
+  @override
+  Future<IptvFetchResultDto> fetchIptvM3u(
+    String url, {
+    String? etag,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    String? requestId,
+  }) async {
+    final raw =
+        await _call('fetch_iptv_m3u', {
+              'request_id': requestId,
+              'url': url,
+              'etag': etag,
+              'policy': _policyJson(policy),
+              'is_tv_mode': isTvMode,
+            })
+            as Map<String, Object?>;
+    final channels = (raw['channels'] as List<Object?>? ?? const [])
+        .whereType<Map<String, Object?>>()
+        .map(_parseIptvChannel)
+        .toList();
+    return IptvFetchResultDto(
+      notModified: raw['not_modified'] as bool? ?? false,
+      etag: raw['etag']?.toString(),
+      channels: channels,
+    );
+  }
+
+  @override
+  Future<List<IptvChannelDto>> parseM3uFiltered(
+    String content, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('parse_m3u_filtered', {
+              'content': content,
+              'policy': _policyJson(policy),
+              'is_tv_mode': isTvMode,
+            })
+            as List<Object?>? ??
+        const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(_parseIptvChannel)
+        .toList();
+  }
+
+  @override
+  Future<({EpgProgrammeDto? now, EpgProgrammeDto? next})> parseXmltvNowNext(
+    String xml,
+    String channelId,
+    int nowKey,
+  ) async {
+    final raw =
+        await _call('parse_xmltv_now_next', {
+              'xml': xml,
+              'channel_id': channelId,
+              'now_key': nowKey,
+            })
+            as Map<String, Object?>;
+    EpgProgrammeDto? parseProg(Object? p) {
+      if (p is! Map<String, Object?>) return null;
+      return EpgProgrammeDto(
+        channelId: p['channel_id']?.toString() ?? '',
+        title: p['title']?.toString() ?? '',
+        description: p['description']?.toString(),
+        startKey: (p['start_key'] as num?)?.toInt() ?? 0,
+        stopKey: (p['stop_key'] as num?)?.toInt() ?? 0,
+      );
+    }
+
+    return (now: parseProg(raw['now']), next: parseProg(raw['next']));
+  }
+
+  // --- Plugins ---
+
+  PluginRecordDto _parsePluginRecord(Map<String, Object?> m) {
+    final manifestJson = m['manifest_json']?.toString() ?? '';
+    AuthLoginSpecDto? authSpec;
+    if (manifestJson.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(manifestJson);
+        if (decoded is Map<String, Object?>) {
+          authSpec = _parseLoginSpec(decoded['auth_spec']);
+        }
+      } on Object {
+        // Ignore malformed optional manifest preview.
+      }
+    }
+    return PluginRecordDto(
+      id: m['id']?.toString() ?? '',
+      name: m['name']?.toString() ?? '',
+      version: m['version']?.toString() ?? '',
+      sha256Hex: m['sha256_hex']?.toString() ?? '',
+      enabled: m['enabled'] as bool? ?? false,
+      sourceUrl: m['source_url']?.toString(),
+      contentRating: _parseRating(m['content_rating']?.toString()),
+      manifestJson: manifestJson,
+      scriptSource: m['script_source']?.toString() ?? '',
+      authSpec: authSpec,
+      updatedAtMs: (m['updated_at_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  @override
+  Future<List<PluginRecordDto>> listPlugins({
+    bool includePrivate = false,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('list_plugins', {
+              'db_path': _dbPath,
+              'policy': _policyJson(
+                ContentFilterPolicy(allowNsfw: includePrivate),
+              ),
+              'is_tv_mode': isTvMode,
+            })
+            as List<Object?>? ??
+        const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(_parsePluginRecord)
+        .toList();
+  }
+
+  @override
+  Future<List<PluginRecordDto>> loadPluginsFromStore({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('load_plugins_from_store', {
+              'db_path': _dbPath,
+              'policy': _policyJson(policy ?? const ContentFilterPolicy()),
+              'is_tv_mode': isTvMode,
+            })
+            as List<Object?>? ??
+        const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(_parsePluginRecord)
+        .toList();
+  }
+
+  @override
+  Future<PluginRecordDto> installPluginBundle(
+    String manifestJson,
+    Uint8List scriptBytes, {
+    List<String> trustedPubkeysHex = const [],
+    bool allowUnsignedLocalDev = false,
+    String? sourceUrl,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('install_plugin_bundle', {
+              'db_path': _dbPath,
+              'manifest_json': manifestJson,
+              'script_base64': base64Encode(scriptBytes),
+              'trusted_pubkeys_hex': trustedPubkeysHex,
+              'allow_unsigned_local_dev': allowUnsignedLocalDev,
+              'source_url': sourceUrl,
+              'policy': _policyJson(policy ?? const ContentFilterPolicy()),
+              'is_tv_mode': isTvMode,
+            })
+            as Map<String, Object?>;
+    return _parsePluginRecord(raw);
+  }
+
+  @override
+  Future<MutationAckDto> upsertPlugin(
+    PluginRecordDto plugin, {
+    ContentRating contentRating = ContentRating.general,
+  }) async => _parseAck(
+    await _call('upsert_plugin', {
+      'db_path': _dbPath,
+      'plugin': {
+        'id': plugin.id,
+        'name': plugin.name,
+        'version': plugin.version,
+        'sha256_hex': plugin.sha256Hex,
+        'enabled': plugin.enabled,
+        'source_url': plugin.sourceUrl,
+        'content_rating': _ratingJson(contentRating),
+        'manifest_json': plugin.manifestJson,
+        'script_source': plugin.scriptSource,
+        'updated_at_ms': plugin.updatedAtMs,
+      },
+    }),
+  );
+
+  @override
+  Future<MutationAckDto> setPluginEnabled(
+    String id,
+    bool enabled, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async => _parseAck(
+    await _call('set_plugin_enabled', {
+      'db_path': _dbPath,
+      'id': id,
+      'enabled': enabled,
+      'policy': _policyJson(policy ?? const ContentFilterPolicy()),
+      'is_tv_mode': isTvMode,
+    }),
+  );
+
+  @override
+  Future<MutationAckDto> deletePlugin(String id) async =>
+      _parseAck(await _call('delete_plugin', {'db_path': _dbPath, 'id': id}));
+
+  @override
+  Future<bool> verifyPluginBundle(
+    String manifestJson,
+    Uint8List scriptBytes, {
+    List<String> trustedPubkeysHex = const [],
+    bool allowUnsignedLocalDev = false,
+    bool allowPrivate = false,
+    bool isTvMode = false,
+  }) async {
+    try {
+      await _call('verify_plugin_bundle', {
+        'manifest_json': manifestJson,
+        'script_base64': base64Encode(scriptBytes),
+        'trusted_pubkeys_hex': trustedPubkeysHex,
+        'allow_unsigned_local_dev': allowUnsignedLocalDev,
+        'policy': _policyJson(ContentFilterPolicy(allowNsfw: allowPrivate)),
+        'is_tv_mode': isTvMode,
+      });
+      return true;
+    } on AppErrorDto {
+      return false;
+    }
+  }
+
+  @override
+  Future<String> probePlugin(
+    String manifestJson,
+    Uint8List scriptBytes,
+    String roomId, {
+    List<String> trustedPubkeysHex = const [],
+    bool allowUnsignedLocalDev = false,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    String? requestId,
+  }) async {
+    final raw = await _call('plugin_probe', {
+      'request_id': requestId,
+      'manifest_json': manifestJson,
+      'script_base64': base64Encode(scriptBytes),
+      'room_id': roomId,
+      'trusted_pubkeys_hex': trustedPubkeysHex,
+      'allow_unsigned_local_dev': allowUnsignedLocalDev,
+      'policy': _policyJson(policy),
+      'is_tv_mode': isTvMode,
+    });
+    return jsonEncode(raw);
+  }
+
+  // --- Playback Leases & Loopback Relay ---
+
+  @override
+  Future<PlayResolutionDto> fetchPlayResolution(
+    String platformId,
+    String roomId, {
+    String? qualityId,
+    bool includePrivate = false,
+    bool isTvMode = false,
+    String? requestId,
+  }) async {
+    final raw =
+        await _call('fetch_play_resolution', {
+              'request_id': requestId,
+              'platform_id': platformId,
+              'room_id': roomId,
+              'quality_id': qualityId,
+              'include_private': includePrivate,
+              'is_tv_mode': isTvMode,
+            })
+            as Map<String, Object?>;
+    return _parseResolution(raw);
+  }
+
+  @override
+  Future<StreamSessionLeaseDto> openStreamSession(
+    String platformId,
+    String roomId, {
+    String? qualityId,
+    bool includePrivate = false,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('open_stream_session', {
+              'platform_id': platformId,
+              'room_id': roomId,
+              'quality_id': qualityId,
+              'include_private': includePrivate,
+              'is_tv_mode': isTvMode,
+            })
+            as Map<String, Object?>;
+    return StreamSessionLeaseDto(
+      handleId: (raw['handle_id'] as num?)?.toInt(),
+      keepaliveActive: raw['keepalive_active'] as bool? ?? false,
+      messageServerUri: raw['message_server_uri']?.toString(),
+      resolution: _parseResolution(raw['resolution'] as Map<String, Object?>),
+    );
+  }
+
+  @override
+  Future<bool> isStreamSessionAlive(int handleId) async =>
+      (await _call('is_stream_session_alive', {'handle_id': handleId}))
+          as bool? ??
+      false;
+
+  @override
+  Future<String?> streamSessionLastError(int handleId) async => (await _call(
+    'stream_session_last_error',
+    {'handle_id': handleId},
+  ))?.toString();
+
+  @override
+  Future<bool> closeStreamSession(int handleId) async =>
+      (await _call('close_stream_session', {'handle_id': handleId})) as bool? ??
+      false;
+
+  @override
+  Future<int> connectDanmakuFromLease(
+    int handleId, {
+    int chatCap = 512,
+    int priorityCap = 128,
+    int dedupWindow = 256,
+  }) async {
+    final sid =
+        ((await _call('connect_danmaku_from_lease', {
+                  'handle_id': handleId,
+                  'chat_cap': chatCap,
+                  'priority_cap': priorityCap,
+                  'dedup_window': dedupWindow,
+                }))
+                as num)
+            .toInt();
+    _startDanmakuPump(sid);
+    return sid;
+  }
+
+  @override
+  Future<String> registerRelaySession({
+    required String sessionId,
+    required String upstreamUrl,
+    required String site,
+    required bool isFlv,
+    String? authToken,
+    Map<String, String> headers = const {},
+  }) async => (await _call('relay_register_session', {
+    'session_id': sessionId,
+    'upstream_url': upstreamUrl,
+    'site': site,
+    'is_flv': isFlv,
+    'auth_token': authToken,
+    'headers': headers,
+  })).toString();
+
+  @override
+  Future<String> registerRelayForLease({
+    required String sessionId,
+    required int leaseHandleId,
+    required String upstreamUrl,
+    required String site,
+    required bool isFlv,
+    List<String> backupUrls = const [],
+    Map<String, String> headers = const {},
+    String? authToken,
+    int? stallTimeoutMs,
+  }) async => (await _call('relay_register_for_lease', {
+    'session_id': sessionId,
+    'lease_handle_id': leaseHandleId,
+    'upstream_url': upstreamUrl,
+    'backup_urls': backupUrls,
+    'site': site,
+    'headers': headers,
+    'is_flv': isFlv,
+    'auth_token': authToken,
+    'stall_timeout_ms': stallTimeoutMs,
+  })).toString();
+
+  @override
+  Future<String> registerRelayWithConfig(
+    RelayRegisterRequestDto request,
+  ) async => (await _call('relay_register_with_config', {
+    'request': {
+      'session_id': request.sessionId,
+      'lease_handle_id': request.leaseHandleId,
+      'upstream_url': request.upstreamUrl,
+      'backup_urls': request.backupUrls,
+      'site': request.site,
+      'network_mode': request.networkMode,
+      'headers': request.headers,
+      'is_flv': request.isFlv,
+      'auth_token': request.authToken,
+      'stall_timeout_ms': request.stallTimeoutMs,
+      'min_bitrate_bps': request.minBitrateBps,
+      'expires_at_ms': request.expiresAtMs,
+      'lease_lead_ms': request.leaseLeadMs,
+    },
+  })).toString();
+
+  @override
+  Future<bool> relayUnregisterSession(String sessionId) async =>
+      (await _call('relay_unregister_session', {'session_id': sessionId}))
+          as bool? ??
+      false;
+
+  @override
+  Future<List<String>> listActiveRecordings() async {
+    final raw =
+        await _call('relay_active_recordings') as List<Object?>? ?? const [];
+    return raw.map((e) => e.toString()).toList();
+  }
+
+  @override
+  Future<RelayStatsDto?> getRelayStats(String sessionId) async {
+    final raw = await _call('relay_session_stats', {'session_id': sessionId});
+    if (raw is! Map<String, Object?>) return null;
+    return RelayStatsDto(
+      bytesTransferred: (raw['bytes_transferred'] as num?)?.toInt() ?? 0,
+      activeLineId: raw['active_line_id']?.toString() ?? 'primary',
+      failoverCount: (raw['failover_count'] as num?)?.toInt() ?? 0,
+      lastError: raw['last_error']?.toString(),
+    );
+  }
+
+  @override
+  Future<bool> startZeroCopyRecord({
+    required String sessionId,
+    required String outputDir,
+    required String filePrefix,
+  }) async =>
+      (await _call('relay_start_record', {
+            'session_id': sessionId,
+            'output_dir': outputDir,
+            'file_prefix': filePrefix,
+          }))
+          as bool? ??
+      false;
+
+  @override
+  Future<bool> stopZeroCopyRecord(String sessionId) async =>
+      (await _call('relay_stop_record', {'session_id': sessionId})) as bool? ??
+      false;
+
+  @override
+  Future<bool> isRelayRecording(String sessionId) async =>
+      (await _call('relay_is_recording', {'session_id': sessionId})) as bool? ??
+      false;
+
+  // --- Live Danmaku ---
+
+  @override
+  Future<int> connectLiveDanmaku(
+    String platformId,
+    String roomId, {
+    int chatCap = 512,
+    int priorityCap = 128,
+    int dedupWindow = 256,
+  }) async {
+    final sid =
+        ((await _call('danmaku_connect_live', {
+                  'platform_id': platformId,
+                  'room_id': roomId,
+                  'chat_cap': chatCap,
+                  'priority_cap': priorityCap,
+                  'dedup_window': dedupWindow,
+                }))
+                as num)
+            .toInt();
+    _startDanmakuPump(sid);
+    return sid;
+  }
+
+  @override
+  Future<bool> closeDanmakuSession(int sessionId) async {
+    _danmakuTimers.remove(sessionId)?.cancel();
+    _danmakuBuffers.remove(sessionId);
+    _danmakuDraining.remove(sessionId);
+    return (await _call('danmaku_session_close', {'session_id': sessionId}))
+            as bool? ??
+        false;
+  }
+
+  @override
+  Future<String?> getDanmakuLastError(int sessionId) async => (await _call(
+    'danmaku_session_last_error',
+    {'session_id': sessionId},
+  ))?.toString();
+
+  @override
+  List<DanmakuItem> drainDanmakuFrame(int sessionId, {int maxBatch = 6}) {
+    final buf = _danmakuBuffers[sessionId];
+    if (buf == null || buf.isEmpty) return const <DanmakuItem>[];
+    final take = buf.length < maxBatch ? buf.length : maxBatch;
+    final batch = buf.sublist(0, take);
+    buf.removeRange(0, take);
+    return batch;
+  }
+
+  @override
+  Future<List<DanmakuItem>> decodeDanmakuPacket(
+    String platformId,
+    Uint8List packet,
+  ) async {
+    final raw = await _call('decode_danmaku_packet', {
+      'platform_id': platformId,
+      'packet_base64': base64Encode(packet),
+    });
+    return _parseDanmakuList(raw);
+  }
+
+  // --- Encrypted Account Vault & Visible WebView Auth ---
+
+  @override
+  Future<void> configureAuthVault(String dbPath, String masterKeyHex) async {
+    _dbPath ??= dbPath;
+    await _call('auth_configure_vault', {
+      'db_path': dbPath,
+      'master_key_hex': masterKeyHex,
+    });
+  }
+
+  @override
+  Future<AuthLoginSpecDto?> getAuthLoginSpec(String platformId) async =>
+      _parseLoginSpec(
+        await _call('auth_login_spec', {'platform_id': platformId}),
+      );
+
+  @override
+  Future<void> setAuthCookie(
+    String platformId,
+    String rawCookie, {
+    String? profileId,
+  }) async {
+    await _call('auth_set_cookie', {
+      'platform_id': platformId,
+      'profile_id': profileId,
+      'raw_cookie': rawCookie,
+    });
+  }
+
+  @override
+  Future<int> importNetscapeCookies(
+    String platformId,
+    String cookiesTxt, {
+    String? extraDomain,
+    String? profileId,
+  }) async =>
+      ((await _call('auth_import_netscape_cookies', {
+                'platform_id': platformId,
+                'profile_id': profileId,
+                'cookies_txt': cookiesTxt,
+                'extra_domain': extraDomain,
+              }))
+              as num)
+          .toInt();
+
+  @override
+  Future<List<AccountSessionMetaDto>> listAuthSessions() async {
+    final raw = await _call('auth_list_sessions') as List<Object?>? ?? const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => AccountSessionMetaDto(
+            accountKey: m['account_key']?.toString() ?? '',
+            platformId: m['platform_id']?.toString() ?? '',
+            profileId: m['profile_id']?.toString() ?? 'default',
+            status: _parseAuthStatus(m['status']),
+            updatedAtMs: (m['updated_at_ms'] as num?)?.toInt() ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  @override
+  Future<bool> deleteAuthSession(String platformId, {String? profileId}) async {
+    final ack = _parseAck(
+      await _call('auth_delete_session', {
+        'platform_id': platformId,
+        'profile_id': profileId,
+      }),
+    );
+    return ack.ok;
+  }
+
+  @override
+  Future<AuthSessionStatus> getAuthStatus(
+    String platformId, {
+    String? profileId,
+  }) async => _parseAuthStatus(
+    await _call('auth_status', {
+      'platform_id': platformId,
+      'profile_id': profileId,
+    }),
+  );
+
+  @override
+  Future<AuthChallengeDto> getAuthChallenge(
+    String platformId,
+    String reason,
+  ) async {
+    final raw =
+        await _call('auth_challenge_for', {
+              'platform_id': platformId,
+              'reason': reason,
+            })
+            as Map<String, Object?>;
+    return AuthChallengeDto(
+      platformId: raw['platform_id']?.toString() ?? platformId,
+      status: _parseAuthStatus(raw['status']),
+      reason: raw['reason']?.toString() ?? reason,
+      loginSpec: _parseLoginSpec(raw['login_spec']),
+    );
+  }
+
+  // --- Utilities ---
+
+  @override
+  Future<({String platformId, String roomId})?> resolveLiveInput(
+    String raw,
+  ) async {
+    try {
+      final res = await _call('resolve_live_input', {'raw': raw});
+      if (res is! Map<String, Object?>) return null;
+      final pid = res['platform_id']?.toString() ?? '';
+      final rid = res['room_id']?.toString() ?? '';
+      if (pid.isEmpty || rid.isEmpty) return null;
+      return (platformId: pid, roomId: rid);
+    } on AppErrorDto {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    for (final t in _danmakuTimers.values) {
+      t.cancel();
+    }
+    _danmakuTimers.clear();
+    _danmakuBuffers.clear();
+    for (final c in _pending.values) {
+      if (!c.isCompleted) {
+        c.completeError(
+          const AppErrorDto(code: 'cancelled', detail: 'client disposed'),
+        );
+      }
+    }
+    _pending.clear();
+    _workerPort.send(const _WorkerShutdown());
+    await _mainSub.cancel();
+    _mainPort.close();
+    await _eventController.close();
+    _isolate.kill(priority: Isolate.beforeNextEvent);
+  }
+}

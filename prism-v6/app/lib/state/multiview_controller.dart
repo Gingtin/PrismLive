@@ -33,7 +33,10 @@ class MultiViewController extends ChangeNotifier {
   bool get canAddMore => _slots.length < maxSlots;
 
   bool isSlotAudioActive(int index) {
-    return !_allMuted && index >= 0 && index < _slots.length && index == _activeAudioIndex;
+    return !_allMuted &&
+        index >= 0 &&
+        index < _slots.length &&
+        index == _activeAudioIndex;
   }
 
   void setLayout(MultiViewLayout next) {

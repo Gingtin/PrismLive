@@ -181,6 +181,45 @@ fn snippet(body: &str) -> String {
     }
 }
 
+/// Extracts Douyu CDN codes from a `getH5PlayV1` JSON payload, putting reliable
+/// standard CDNs ahead of `scdn*` edge/P2P nodes (matching v5 `DouyuApi.cdns`).
+pub fn parse_cdn_codes(body: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(data) = root.get("data") else {
+        return Vec::new();
+    };
+    let mut codes = Vec::new();
+    if let Some(arr) = data.get("cdnsWithName").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(code) = item.get("cdn").and_then(Value::as_str) {
+                let trimmed = code.trim();
+                if !trimmed.is_empty() && !codes.iter().any(|c| c == trimmed) {
+                    codes.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if let Some(current) = data.get("rtmp_cdn").and_then(Value::as_str) {
+        let trimmed = current.trim();
+        if !trimmed.is_empty() && !codes.iter().any(|c| c == trimmed) {
+            codes.insert(0, trimmed.to_string());
+        }
+    }
+    let mut primary = Vec::new();
+    let mut scdn = Vec::new();
+    for code in codes {
+        if code.starts_with("scdn") {
+            scdn.push(code);
+        } else {
+            primary.push(code);
+        }
+    }
+    primary.extend(scdn);
+    primary
+}
+
 /// Parses a `getH5Play` / `getH5PlayV1` JSON response into `(qualities, lines, applied_rate)`.
 pub fn parse_h5_play_json(
     body: &str,
@@ -500,24 +539,23 @@ impl DouyuAdapter {
         DouyuSite::parse_betard_json(&text)
     }
 
-    pub async fn fetch_play_resolution(
+    async fn request_h5_play(
         &self,
-        room_id: &str,
-        quality_id: Option<&str>,
-        cookie: Option<&str>,
-    ) -> PrismResult<PlayResolution> {
-        let rid = DouyuSite.parse_room_id(room_id)?;
-        let ck = self.effective_cookie(cookie);
-        let desc = self.get_descriptor(&ck).await?;
+        rid: &str,
+        desc: &DouyuDescriptor,
+        rate: i64,
+        cdn: &str,
+        ck: &str,
+    ) -> PrismResult<String> {
         let tt = now_secs();
-        let auth = desc.auth(&rid, tt);
-        let rate = quality_id.and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
+        let auth = desc.auth(rid, tt);
         let form = format!(
-            "enc_data={}&tt={tt}&did={}&auth={auth}&cdn=&rate={rate}&hevc=0&fa=0&ive=0&ver=Douyu_new&iar=0",
+            "enc_data={}&tt={tt}&did={}&auth={auth}&cdn={}&rate={rate}&hevc=0&fa=0&ive=0&ver=Douyu_new&iar=0",
             percent_encode_component(&desc.enc_data),
             percent_encode_component(&self.device_id),
+            percent_encode_component(cdn),
         );
-        let mut headers = api_headers(&ck);
+        let mut headers = api_headers(ck);
         headers.insert(
             "content-type".to_string(),
             "application/x-www-form-urlencoded".to_string(),
@@ -535,17 +573,80 @@ impl DouyuAdapter {
                 NetworkMode::Direct,
             )
             .await?;
-        let text = String::from_utf8(resp.body.to_vec()).map_err(|e| PrismError::Parse {
+        String::from_utf8(resp.body.to_vec()).map_err(|e| PrismError::Parse {
             platform: "douyu".to_string(),
             message: format!("getH5PlayV1: invalid UTF-8: {e}"),
-        })?;
-        let (qualities, lines, applied_rate) = parse_h5_play_json(&text, &rid, "", &ck)?;
+        })
+    }
+
+    pub async fn fetch_play_resolution(
+        &self,
+        room_id: &str,
+        quality_id: Option<&str>,
+        cookie: Option<&str>,
+    ) -> PrismResult<PlayResolution> {
+        let rid = DouyuSite.parse_room_id(room_id)?;
+        let ck = self.effective_cookie(cookie);
+        let desc = self.get_descriptor(&ck).await?;
+        let rate = quality_id.and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
+        let initial_text = self.request_h5_play(&rid, &desc, rate, "", &ck).await?;
+        let (qualities, initial_lines, applied_rate) =
+            parse_h5_play_json(&initial_text, &rid, "", &ck)?;
+        let effective_rate = applied_rate.unwrap_or(rate);
+        let cdns = parse_cdn_codes(&initial_text);
+
+        // Fetch up to 4 reliable non-scdn CDNs ahead of scdn* edge nodes so relay
+        // failover recovers automatically when an edge IP refuses connections.
+        let mut preferred_lines: Vec<PlayLine> = Vec::new();
+        let mut fallback_lines: Vec<PlayLine> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_urls = std::collections::HashSet::new();
+
+        for cdn in cdns.into_iter().take(4) {
+            let candidate_lines = if initial_lines.iter().any(|l| l.line_id == cdn) {
+                initial_lines
+                    .iter()
+                    .filter(|l| l.line_id == cdn)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                match self
+                    .request_h5_play(&rid, &desc, effective_rate, &cdn, &ck)
+                    .await
+                {
+                    Ok(body) => parse_h5_play_json(&body, &rid, &cdn, &ck)
+                        .map(|(_, ls, _)| ls)
+                        .unwrap_or_default(),
+                    Err(_) => continue,
+                }
+            };
+            for line in candidate_lines {
+                if seen_ids.insert(line.line_id.clone()) && seen_urls.insert(line.url.clone()) {
+                    if line.line_id.starts_with("scdn") {
+                        fallback_lines.push(line);
+                    } else {
+                        preferred_lines.push(line);
+                    }
+                }
+            }
+        }
+        for line in initial_lines {
+            if seen_ids.insert(line.line_id.clone()) && seen_urls.insert(line.url.clone()) {
+                if line.line_id.starts_with("scdn") {
+                    fallback_lines.push(line);
+                } else {
+                    preferred_lines.push(line);
+                }
+            }
+        }
+        preferred_lines.extend(fallback_lines);
+
         Ok(PlayResolution {
             platform_id: "douyu".to_string(),
             room_id: rid,
-            applied_quality_id: applied_rate.unwrap_or(rate).to_string(),
+            applied_quality_id: effective_rate.to_string(),
             qualities,
-            lines,
+            lines: preferred_lines,
         })
     }
 
@@ -817,5 +918,25 @@ mod tests {
             "https://cdn.douyucdn.cn/live/9999.flv?expire=1800000000"
         );
         assert_eq!(lines[0].expires_at_ms, Some(1_800_000_000_000));
+    }
+
+    #[test]
+    fn orders_non_scdn_cdns_ahead_of_scdn_edges() {
+        let json = r#"{
+            "error": 0,
+            "data": {
+                "rtmp_cdn": "scdnctanhhf",
+                "cdnsWithName": [
+                    {"name": "线路A", "cdn": "scdnct"},
+                    {"name": "腾讯", "cdn": "tct-h5"},
+                    {"name": "华为", "cdn": "hw-h5"},
+                    {"name": "腾讯", "cdn": "tct-h5"}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            parse_cdn_codes(json),
+            vec!["tct-h5", "hw-h5", "scdnctanhhf", "scdnct"]
+        );
     }
 }

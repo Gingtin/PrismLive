@@ -3,7 +3,7 @@
 //! loopback relay + zero-copy recording, multi-CDN failover pools, frame-batched
 //! danmaku sessions, and stateless bridge entrypoints for Flutter UI shells.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -22,13 +22,13 @@ use prism_core_types::{
     LiveStatusSnapshot, MutationAck, PageCursor, PlayResolution, PrismError, PrismResult,
     ProgressEvent, RoomSnapshot, ScenePreset, SpaceCollection,
 };
-use prism_danmaku::protocol::{bilibili, douyu};
-use prism_danmaku::{DanmakuPipeline, LiveDanmakuHandle, PipelineStats};
+use prism_danmaku::{decode_raw_packet, DanmakuPipeline, LiveDanmakuHandle, PipelineStats};
 use prism_iptv::{filter_channels, parse_m3u, parse_xmltv, EpgProgramme, IptvChannel};
 use prism_net::ssrf::OutboundPolicy;
 use prism_net::tls_client::{Method, NetworkMode, ProxyConfig, StealthTlsClient};
 use prism_plugin::{
     verify_plugin_bundle, JsPluginLimits, JsPluginRuntime, PluginManifest, PluginVerifyOptions,
+    VerifiedPlugin,
 };
 use prism_record::failover::{CdnLine, FailoverPool};
 use prism_record::relay::{
@@ -43,9 +43,76 @@ use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+pub mod c_abi;
+pub mod rpc;
+
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const EVENT_RING_CAPACITY: usize = 512;
 const FOLLOW_CACHE_MAX_ENTRIES: usize = 64;
 const FOLLOW_CACHE_TTL_SECS: u64 = 30;
+
+/// Event envelope stored in the bounded ring buffer for poll-based FFI consumers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SequencedAppEvent {
+    pub seq: u64,
+    pub event: AppEvent,
+}
+
+/// Result returned by [`poll_events`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EventPollBatch {
+    pub events: Vec<SequencedAppEvent>,
+    pub next_seq: u64,
+    pub dropped: u64,
+}
+
+struct EventRing {
+    next_seq: u64,
+    items: VecDeque<SequencedAppEvent>,
+}
+
+impl EventRing {
+    fn new() -> Self {
+        Self {
+            next_seq: 1,
+            items: VecDeque::with_capacity(EVENT_RING_CAPACITY),
+        }
+    }
+
+    fn push(&mut self, event: AppEvent) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        if self.items.len() >= EVENT_RING_CAPACITY {
+            self.items.pop_front();
+        }
+        self.items.push_back(SequencedAppEvent { seq, event });
+    }
+
+    fn poll(&self, since_seq: u64, max_events: usize) -> EventPollBatch {
+        let limit = max_events.clamp(1, EVENT_RING_CAPACITY);
+        let earliest = self.items.front().map_or(self.next_seq, |e| e.seq);
+        let dropped = if since_seq > 0 && since_seq.saturating_add(1) < earliest {
+            earliest.saturating_sub(since_seq.saturating_add(1))
+        } else {
+            0
+        };
+        let events: Vec<SequencedAppEvent> = self
+            .items
+            .iter()
+            .filter(|e| e.seq > since_seq)
+            .take(limit)
+            .cloned()
+            .collect();
+        let next_seq = events
+            .last()
+            .map_or(since_seq.max(earliest.saturating_sub(1)), |e| e.seq);
+        EventPollBatch {
+            events,
+            next_seq,
+            dropped,
+        }
+    }
+}
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -153,9 +220,12 @@ struct CoreLifecycle {
     iptv_client: RwLock<Arc<StealthTlsClient>>,
     session_manager: Mutex<Option<Arc<SessionManager>>>,
     store_pool: Mutex<HashMap<String, Arc<PrismStore>>>,
+    plugin_runtime: Mutex<Option<Arc<JsPluginRuntime>>>,
+    loaded_plugins: RwLock<HashMap<String, VerifiedPlugin>>,
     in_flight: Mutex<HashMap<String, (u64, CancellationToken)>>,
     next_request_seq: AtomicU64,
     event_tx: broadcast::Sender<AppEvent>,
+    event_ring: Mutex<EventRing>,
     relay: Mutex<Option<Arc<LoopbackRelayEngine>>>,
     danmaku_sessions: Mutex<HashMap<u64, DanmakuPipeline>>,
     live_danmaku_sessions: Mutex<HashMap<u64, LiveDanmakuHandle>>,
@@ -191,9 +261,12 @@ fn lifecycle() -> PrismResult<&'static CoreLifecycle> {
             iptv_client: RwLock::new(iptv_client),
             session_manager: Mutex::new(None),
             store_pool: Mutex::new(HashMap::new()),
+            plugin_runtime: Mutex::new(None),
+            loaded_plugins: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             next_request_seq: AtomicU64::new(1),
             event_tx,
+            event_ring: Mutex::new(EventRing::new()),
             relay: Mutex::new(None),
             danmaku_sessions: Mutex::new(HashMap::new()),
             live_danmaku_sessions: Mutex::new(HashMap::new()),
@@ -215,7 +288,13 @@ fn current_iptv_client(lc: &CoreLifecycle) -> Arc<StealthTlsClient> {
 }
 
 fn emit_event(lc: &CoreLifecycle, event: AppEvent) {
+    lc.event_ring.lock().push(event.clone());
     let _ = lc.event_tx.send(event);
+}
+
+/// Polls buffered backend-to-UI events newer than `since_seq`.
+pub fn poll_events(since_seq: u64, max_events: usize) -> PrismResult<EventPollBatch> {
+    Ok(lifecycle()?.event_ring.lock().poll(since_seq, max_events))
 }
 
 fn register_request(
@@ -283,7 +362,48 @@ pub fn cancel_all_requests() -> Result<usize, AppError> {
     Ok(count)
 }
 
-/// Updates the runtime proxy configuration for both live platform adapters and IPTV fetching.
+fn ensure_plugin_runtime(lc: &CoreLifecycle) -> PrismResult<Arc<JsPluginRuntime>> {
+    let mut guard = lc.plugin_runtime.lock();
+    if let Some(rt) = guard.as_ref() {
+        return Ok(Arc::clone(rt));
+    }
+    let http = current_iptv_client(lc);
+    let rt = Arc::new(JsPluginRuntime::spawn(
+        http,
+        lc.runtime.handle().clone(),
+        JsPluginLimits::default(),
+    )?);
+    *guard = Some(Arc::clone(&rt));
+    Ok(rt)
+}
+
+fn loaded_plugin_meta(lc: &CoreLifecycle, platform: &str) -> Option<PluginManifest> {
+    let key = platform.trim().to_ascii_lowercase();
+    lc.loaded_plugins
+        .read()
+        .get(&key)
+        .map(|p| p.manifest.clone())
+}
+
+fn check_plugin_policy(
+    manifest: &PluginManifest,
+    include_private: bool,
+    is_tv_mode: bool,
+) -> Result<(), AppError> {
+    let policy = ContentFilterPolicy {
+        allow_nsfw: include_private,
+        ..ContentFilterPolicy::default()
+    };
+    if !policy.allows(manifest.content_rating, is_tv_mode) {
+        return Err(AppError::Validation(format!(
+            "plugin `{}` requires private mode unlocked (disabled on TV mode)",
+            manifest.id
+        )));
+    }
+    Ok(())
+}
+
+/// Updates the runtime proxy configuration for live adapters, IPTV fetching, and plugins.
 pub async fn set_network_proxy_async(
     default_proxy: Option<String>,
 ) -> Result<MutationAck, AppError> {
@@ -311,7 +431,33 @@ pub async fn set_network_proxy_async(
         .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
         .map_err(AppError::from)?;
     *lc.core_client.write() = new_core;
-    *lc.iptv_client.write() = new_iptv;
+    *lc.iptv_client.write() = Arc::clone(&new_iptv);
+
+    // Rebuild the persistent QuickJS runtime with the new proxy client so plugin requests follow it.
+    let active_plugins: Vec<VerifiedPlugin> = lc.loaded_plugins.read().values().cloned().collect();
+    if !active_plugins.is_empty() {
+        let rt_handle = lc.runtime.handle().clone();
+        let rebuilt = lc
+            .runtime
+            .spawn_blocking(move || {
+                let rt = Arc::new(JsPluginRuntime::spawn(
+                    new_iptv,
+                    rt_handle,
+                    JsPluginLimits::default(),
+                )?);
+                for p in active_plugins {
+                    rt.register(p)?;
+                }
+                Ok::<_, PrismError>(rt)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from)?;
+        *lc.plugin_runtime.lock() = Some(rebuilt);
+    } else {
+        *lc.plugin_runtime.lock() = None;
+    }
+
     Ok(MutationAck {
         id: "network_proxy".to_string(),
         ok: true,
@@ -884,9 +1030,17 @@ pub fn auth_configure_vault(db_path: &str, master_key_hex: &str) -> PrismResult<
     Ok(())
 }
 
-/// Returns the data-driven visible WebView login specification for a platform.
+/// Returns the data-driven visible WebView login specification for a built-in site or loaded plugin.
 pub fn auth_login_spec(platform: &str) -> Option<AuthLoginSpec> {
-    core_auth_login_spec(platform)
+    if let Some(spec) = core_auth_login_spec(platform) {
+        return Some(spec);
+    }
+    let lc = lifecycle().ok()?;
+    let key = platform.trim().to_ascii_lowercase();
+    lc.loaded_plugins
+        .read()
+        .get(&key)
+        .and_then(|p| p.manifest.auth_spec.clone())
 }
 
 /// Stores a sanitized session Cookie string captured from visible WebView login or user input.
@@ -904,6 +1058,24 @@ pub fn auth_import_netscape_cookies(
 ) -> PrismResult<usize> {
     let mgr = require_session_manager()?;
     let mut domains = cookie_domains_for_platform(platform);
+    if let Ok(lc) = lifecycle() {
+        let key = platform.trim().to_ascii_lowercase();
+        if let Some(spec) = lc
+            .loaded_plugins
+            .read()
+            .get(&key)
+            .and_then(|p| p.manifest.auth_spec.as_ref())
+        {
+            for d in &spec.cookie_domains {
+                if !domains
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(d))
+                {
+                    domains.push(d.to_ascii_lowercase());
+                }
+            }
+        }
+    }
     if let Some(d) = extra_domain.map(str::trim).filter(|s| !s.is_empty()) {
         if !domains
             .iter()
@@ -1599,13 +1771,57 @@ pub async fn store_set_plugin_enabled_async(
     db_path: Option<String>,
     id: String,
     enabled: bool,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
 ) -> Result<MutationAck, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
-    lc.runtime
-        .spawn_blocking(move || open_store_opt(db_path)?.set_plugin_enabled_ack(&id, enabled))
+    let key = id.trim().to_ascii_lowercase();
+    let (ack, record) = lc
+        .runtime
+        .spawn_blocking(move || {
+            let store = open_store_opt(db_path)?;
+            let ack = store.set_plugin_enabled_ack(&id, enabled)?;
+            let rec = if enabled {
+                let all = store.list_plugin_records(&policy, is_tv_mode)?;
+                all.into_iter().find(|p| p.id.eq_ignore_ascii_case(&id))
+            } else {
+                None
+            };
+            Ok::<_, PrismError>((ack, rec))
+        })
         .await
         .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
-        .map_err(AppError::from)
+        .map_err(AppError::from)?;
+
+    if enabled {
+        if let Some(rec) = record {
+            if !rec.manifest_json.is_empty() && !rec.script_source.is_empty() {
+                if let Ok(manifest) = serde_json::from_str::<PluginManifest>(&rec.manifest_json) {
+                    if let Ok(verified) = verify_plugin_bundle(
+                        manifest,
+                        rec.script_source.as_bytes(),
+                        &PluginVerifyOptions {
+                            allow_unsigned_local_dev: true,
+                            ..PluginVerifyOptions::default()
+                        },
+                        &policy,
+                        is_tv_mode,
+                    ) {
+                        if let Ok(rt) = ensure_plugin_runtime(lc) {
+                            let _ = rt.register(verified.clone());
+                            lc.loaded_plugins.write().insert(key, verified);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        lc.loaded_plugins.write().remove(&key);
+        if let Some(rt) = lc.plugin_runtime.lock().clone() {
+            rt.unregister(&key);
+        }
+    }
+    Ok(ack)
 }
 
 pub async fn store_list_plugins_async(
@@ -1626,11 +1842,145 @@ pub async fn store_delete_plugin_async(
     id: String,
 ) -> Result<MutationAck, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
+    let key = id.trim().to_ascii_lowercase();
+    lc.loaded_plugins.write().remove(&key);
+    if let Some(rt) = lc.plugin_runtime.lock().clone() {
+        rt.unregister(&key);
+    }
     lc.runtime
         .spawn_blocking(move || open_store_opt(db_path)?.delete_plugin_record_ack(&id))
         .await
         .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
         .map_err(AppError::from)
+}
+
+/// Verifies a QuickJS-NG plugin bundle, registers it in the persistent runtime,
+/// and persists its full manifest & script in the local store.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_plugin_bundle_async(
+    db_path: Option<String>,
+    manifest_json: String,
+    script_bytes: Vec<u8>,
+    trusted_pubkeys_hex: Vec<String>,
+    allow_unsigned_local_dev: bool,
+    source_url: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<PluginRecord, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let manifest: PluginManifest = serde_json::from_str(&manifest_json)
+        .map_err(|e| AppError::Validation(format!("invalid plugin manifest: {e}")))?;
+    let verified = verify_plugin_bundle(
+        manifest,
+        &script_bytes,
+        &PluginVerifyOptions {
+            trusted_pubkeys_hex,
+            allow_unsigned_local_dev,
+        },
+        &policy,
+        is_tv_mode,
+    )
+    .map_err(AppError::from)?;
+    let id_norm = verified.manifest.id.trim().to_ascii_lowercase();
+    let record = PluginRecord {
+        id: id_norm.clone(),
+        name: verified.manifest.name.clone(),
+        version: verified.manifest.version.clone(),
+        sha256_hex: verified.manifest.script_sha256_hex.clone(),
+        enabled: true,
+        source_url,
+        content_rating: verified.manifest.content_rating,
+        manifest_json,
+        script_source: verified.script_source.clone(),
+        updated_at_ms: now_epoch_ms(),
+    };
+    let rec_for_db = record.clone();
+    lc.runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.upsert_plugin_record_ack(&rec_for_db))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+    let rt = ensure_plugin_runtime(lc).map_err(AppError::from)?;
+    rt.register(verified.clone()).map_err(AppError::from)?;
+    lc.loaded_plugins.write().insert(id_norm, verified);
+    Ok(record)
+}
+
+/// Synchronizes the live QuickJS-NG plugin runtime with persisted records permitted
+/// under the current `ContentFilterPolicy` and TV-safe lock (immediately unloading
+/// restricted plugins when Private Space locks or TV mode turns on).
+pub async fn load_plugins_from_store_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<Vec<PluginRecord>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let rows = lc
+        .runtime
+        .spawn_blocking(move || open_store_opt(db_path)?.list_plugin_records(&policy, is_tv_mode))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+
+    let allowed_ids: std::collections::HashSet<String> = rows
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.trim().to_ascii_lowercase())
+        .collect();
+
+    // Unload any previously registered plugins that are now disabled or restricted.
+    let stale_ids: Vec<String> = lc
+        .loaded_plugins
+        .read()
+        .keys()
+        .filter(|k| !allowed_ids.contains(*k))
+        .cloned()
+        .collect();
+    if !stale_ids.is_empty() {
+        let mut loaded = lc.loaded_plugins.write();
+        let rt_opt = lc.plugin_runtime.lock().clone();
+        for sid in stale_ids {
+            loaded.remove(&sid);
+            if let Some(ref rt) = rt_opt {
+                rt.unregister(&sid);
+            }
+        }
+    }
+
+    // Register enabled records whose manifest & script payloads are stored locally.
+    let mut to_register = Vec::new();
+    for r in &rows {
+        if !r.enabled || r.manifest_json.is_empty() || r.script_source.is_empty() {
+            continue;
+        }
+        let Ok(manifest) = serde_json::from_str::<PluginManifest>(&r.manifest_json) else {
+            continue;
+        };
+        if let Ok(verified) = verify_plugin_bundle(
+            manifest,
+            r.script_source.as_bytes(),
+            &PluginVerifyOptions {
+                allow_unsigned_local_dev: true,
+                ..PluginVerifyOptions::default()
+            },
+            &policy,
+            is_tv_mode,
+        ) {
+            to_register.push(verified);
+        }
+    }
+    if !to_register.is_empty() {
+        let rt = ensure_plugin_runtime(lc).map_err(AppError::from)?;
+        let mut loaded = lc.loaded_plugins.write();
+        for verified in to_register {
+            let key = verified.manifest.id.trim().to_ascii_lowercase();
+            if rt.register(verified.clone()).is_ok() {
+                loaded.insert(key, verified);
+            }
+        }
+    }
+
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1717,6 +2067,20 @@ pub async fn fetch_popular_async(
     include_nsfw: bool,
 ) -> Result<LiveRoomPage, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
+    if let Some(meta) = loaded_plugin_meta(lc, &platform) {
+        check_plugin_policy(&meta, include_nsfw, false)?;
+        let rt = ensure_plugin_runtime(lc).map_err(AppError::from)?;
+        let (eff_cookie, _) = resolve_effective_cookie(&meta.id, None);
+        let pid = meta.id.clone();
+        return lc
+            .runtime
+            .spawn_blocking(move || {
+                rt.fetch_popular_with_cookie(&pid, page.max(1), eff_cookie.as_deref())
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from);
+    }
     let (token, _guard) = register_request(lc, request_id.as_deref());
     let client = current_core_client(lc);
     run_cancellable(&token, async move {
@@ -1736,6 +2100,20 @@ pub async fn search_rooms_async(
     include_nsfw: bool,
 ) -> Result<LiveRoomPage, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
+    if let Some(meta) = loaded_plugin_meta(lc, &platform) {
+        check_plugin_policy(&meta, include_nsfw, false)?;
+        let rt = ensure_plugin_runtime(lc).map_err(AppError::from)?;
+        let (eff_cookie, _) = resolve_effective_cookie(&meta.id, None);
+        let pid = meta.id.clone();
+        return lc
+            .runtime
+            .spawn_blocking(move || {
+                rt.search_rooms_with_cookie(&pid, &keyword, page.max(1), eff_cookie.as_deref())
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from);
+    }
     let (token, _guard) = register_request(lc, request_id.as_deref());
     let client = current_core_client(lc);
     run_cancellable(&token, async move {
@@ -1752,11 +2130,27 @@ pub async fn fetch_room_detail_async(
     platform: String,
     room_id: String,
     cookie: Option<String>,
+    include_private: bool,
+    is_tv_mode: bool,
 ) -> Result<RoomSnapshot, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
+    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
+    if let Some(meta) = loaded_plugin_meta(lc, &platform) {
+        check_plugin_policy(&meta, include_private, is_tv_mode)?;
+        let rt = ensure_plugin_runtime(lc).map_err(AppError::from)?;
+        let pid = meta.id.clone();
+        return lc
+            .runtime
+            .spawn_blocking(move || {
+                let res = rt.fetch_room_info_with_cookie(&pid, &room_id, eff_cookie.as_deref());
+                handle_auth_error(&pid, used_vault, res)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from);
+    }
     let (token, _guard) = register_request(lc, request_id.as_deref());
     let client = current_core_client(lc);
-    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
     run_cancellable(&token, async move {
         let res = client
             .fetch_room_detail(&platform, &room_id, eff_cookie.as_deref())
@@ -1772,11 +2166,28 @@ pub async fn fetch_play_resolution_async(
     room_id: String,
     quality_id: Option<String>,
     cookie: Option<String>,
+    include_private: bool,
+    is_tv_mode: bool,
 ) -> Result<PlayResolution, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
+    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
+    if let Some(meta) = loaded_plugin_meta(lc, &platform) {
+        check_plugin_policy(&meta, include_private, is_tv_mode)?;
+        let rt = ensure_plugin_runtime(lc).map_err(AppError::from)?;
+        let pid = meta.id.clone();
+        return lc
+            .runtime
+            .spawn_blocking(move || {
+                let res =
+                    rt.fetch_play_resolution_with_cookie(&pid, &room_id, eff_cookie.as_deref());
+                handle_auth_error(&pid, used_vault, res)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from);
+    }
     let (token, _guard) = register_request(lc, request_id.as_deref());
     let client = current_core_client(lc);
-    let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
     run_cancellable(&token, async move {
         let res = client
             .fetch_play_resolution(
@@ -1797,12 +2208,35 @@ pub async fn stream_session_open_async(
     room_id: String,
     quality_id: Option<String>,
     cookie: Option<String>,
+    include_private: bool,
+    is_tv_mode: bool,
 ) -> Result<StreamSessionLease, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
     let (token, _guard) = register_request(lc, request_id.as_deref());
     let client = current_core_client(lc);
     let (eff_cookie, used_vault) = resolve_effective_cookie(&platform, cookie.as_deref());
     let norm = platform.trim().to_ascii_lowercase();
+    if let Some(meta) = loaded_plugin_meta(lc, &norm) {
+        check_plugin_policy(&meta, include_private, is_tv_mode)?;
+        let rt = ensure_plugin_runtime(lc).map_err(AppError::from)?;
+        let pid = meta.id.clone();
+        let resolution = lc
+            .runtime
+            .spawn_blocking(move || {
+                let res =
+                    rt.fetch_play_resolution_with_cookie(&pid, &room_id, eff_cookie.as_deref());
+                handle_auth_error(&pid, used_vault, res)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+            .map_err(AppError::from)?;
+        return Ok(StreamSessionLease {
+            handle_id: None,
+            resolution,
+            message_server_uri: None,
+            keepalive_active: false,
+        });
+    }
     run_cancellable(&token, async move {
         match norm.as_str() {
             "niconico" => {
@@ -2164,7 +2598,27 @@ pub fn list_tier1_platforms() -> Vec<(String, String)> {
 }
 
 pub fn resolve_live_input(raw: &str) -> PrismResult<ResolvedTarget> {
-    SiteRegistry::with_builtin_tier1().resolve_input(raw)
+    if let Ok(target) = SiteRegistry::with_builtin_tier1().resolve_input(raw) {
+        return Ok(target);
+    }
+    if let Some((prefix, rest)) = raw.trim().split_once(':') {
+        let pid = prefix.trim().to_ascii_lowercase();
+        let rid = rest.trim();
+        if !pid.is_empty() && !rid.is_empty() {
+            if let Ok(lc) = lifecycle() {
+                if lc.loaded_plugins.read().contains_key(&pid) {
+                    return Ok(ResolvedTarget {
+                        display_name: pid.clone(),
+                        platform_id: pid,
+                        room_id: rid.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Err(PrismError::InvalidArgument(format!(
+        "unrecognized live link or room id: {raw}"
+    )))
 }
 
 pub fn list_spaces_filtered(
@@ -2227,19 +2681,7 @@ pub fn resolve_scene_preset_json(
 }
 
 pub fn decode_danmaku_packet(platform: &str, packet: &[u8]) -> PrismResult<Vec<DanmakuEvent>> {
-    match platform.trim().to_ascii_lowercase().as_str() {
-        "bilibili" => Ok(bilibili::decode_frames(packet)?
-            .into_iter()
-            .filter_map(|f| match f {
-                bilibili::BilibiliFrame::Event(ev) => Some(ev),
-                _ => None,
-            })
-            .collect()),
-        "douyu" => douyu::decode_frames(packet),
-        other => Err(PrismError::InvalidArgument(format!(
-            "unsupported danmaku protocol `{other}`"
-        ))),
-    }
+    decode_raw_packet(platform, packet)
 }
 
 pub fn verify_plugin_manifest_json(
@@ -2329,6 +2771,7 @@ pub fn plugin_probe_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prism_danmaku::protocol::douyu;
 
     #[test]
     fn lifecycle_relay_failover_and_danmaku_ffi_succeed() {
@@ -2571,6 +3014,8 @@ mod tests {
                         enabled: true,
                         source_url: None,
                         content_rating: prism_core_types::ContentRating::General,
+                        manifest_json: String::new(),
+                        script_source: String::new(),
                         updated_at_ms: 10,
                     },
                 )
@@ -2579,10 +3024,16 @@ mod tests {
                 .ok
             );
             assert!(
-                store_set_plugin_enabled_async(Some(db_str.clone()), "demo.p".to_string(), false)
-                    .await
-                    .unwrap()
-                    .ok
+                store_set_plugin_enabled_async(
+                    Some(db_str.clone()),
+                    "demo.p".to_string(),
+                    false,
+                    policy,
+                    false,
+                )
+                .await
+                .unwrap()
+                .ok
             );
             assert_eq!(
                 store_list_plugins_async(Some(db_str.clone()), policy, false)

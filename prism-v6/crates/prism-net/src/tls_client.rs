@@ -1,15 +1,73 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+use brotli_decompressor::Decompressor as BrotliDecoder;
 use bytes::Bytes;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use prism_core_types::PrismError;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, CONTENT_ENCODING, SET_COOKIE, USER_AGENT,
+};
 use reqwest::redirect::Policy as RedirectPolicy;
 pub use reqwest::Method;
 use reqwest::{Client, Proxy, Response};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+const MAX_DECOMPRESSED_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, std::io::Error> {
+    let mut out = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decompressed response exceeds {limit} bytes"),
+        ));
+    }
+    Ok(out)
+}
+
+fn decompress_body_if_needed(bytes: Bytes, content_encoding: Option<&str>) -> Bytes {
+    let enc = content_encoding.unwrap_or("").trim().to_ascii_lowercase();
+    let is_gzip = enc.contains("gzip")
+        || enc.contains("x-gzip")
+        || (enc.is_empty() && bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b);
+    if is_gzip {
+        if let Ok(decoded) =
+            read_bounded(GzDecoder::new(bytes.as_ref()), MAX_DECOMPRESSED_BODY_BYTES)
+        {
+            return Bytes::from(decoded);
+        }
+        return bytes;
+    }
+    if enc.contains("br") {
+        if let Ok(decoded) = read_bounded(
+            BrotliDecoder::new(bytes.as_ref(), 4096),
+            MAX_DECOMPRESSED_BODY_BYTES,
+        ) {
+            return Bytes::from(decoded);
+        }
+        return bytes;
+    }
+    if enc.contains("deflate") {
+        if let Ok(decoded) = read_bounded(
+            ZlibDecoder::new(bytes.as_ref()),
+            MAX_DECOMPRESSED_BODY_BYTES,
+        ) {
+            return Bytes::from(decoded);
+        }
+        if let Ok(decoded) = read_bounded(
+            DeflateDecoder::new(bytes.as_ref()),
+            MAX_DECOMPRESSED_BODY_BYTES,
+        ) {
+            return Bytes::from(decoded);
+        }
+    }
+    bytes
+}
 
 use crate::ssrf::{validate_outbound_url_with_policy, OutboundPolicy, SafeDnsResolver};
 
@@ -314,7 +372,13 @@ impl StealthTlsClient {
             .filter_map(|v| v.to_str().ok().map(ToString::to_string))
             .collect();
 
-        let bytes = resp.bytes().await?;
+        let content_encoding = resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let raw_bytes = resp.bytes().await?;
+        let bytes = decompress_body_if_needed(raw_bytes, content_encoding.as_deref());
         Ok(HttpResponse {
             status,
             headers: resp_headers,
@@ -444,5 +508,35 @@ Connection: close\r\n\r\nok";
             .iter()
             .any(|c| c.starts_with("UIFID_TEMP=xyz789")));
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn decompresses_gzip_deflate_and_raw_gzip_magic() {
+        use flate2::write::{GzEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write;
+
+        let payload = br#"{"code":0,"data":{"datas":[{"profileRoom":"660000"}]}}"#;
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(payload).unwrap();
+        let gz_bytes = Bytes::from(gz.finish().unwrap());
+        assert_eq!(
+            decompress_body_if_needed(gz_bytes.clone(), Some("gzip")),
+            Bytes::from_static(payload)
+        );
+        // Even if server omitted Content-Encoding, gzip magic is decoded safely.
+        assert_eq!(
+            decompress_body_if_needed(gz_bytes, None),
+            Bytes::from_static(payload)
+        );
+
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(payload).unwrap();
+        let zl_bytes = Bytes::from(zl.finish().unwrap());
+        assert_eq!(
+            decompress_body_if_needed(zl_bytes, Some("deflate")),
+            Bytes::from_static(payload)
+        );
     }
 }

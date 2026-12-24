@@ -110,15 +110,13 @@ void main() {
       await tester.tap(find.text('流光莫奈'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
-      final monetPalette =
-          PrismPalette.of(tester.element(find.text('片库与中继')));
+      final monetPalette = PrismPalette.of(tester.element(find.text('片库与中继')));
       expect(monetPalette.aesthetic, PrismAesthetic.monetExpressive);
 
       await tester.tap(find.text('极昼钛白'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
-      final lightPalette =
-          PrismPalette.of(tester.element(find.text('片库与中继')));
+      final lightPalette = PrismPalette.of(tester.element(find.text('片库与中继')));
       expect(lightPalette.isLight, isTrue);
 
       await tester.tap(find.text('暗曜棱镜'));
@@ -151,7 +149,9 @@ void main() {
     },
   );
 
-  testWidgets('Wide foldable layout switches cleanly to side rail', (tester) async {
+  testWidgets('Wide foldable layout switches cleanly to side rail', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(960, 720);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() {

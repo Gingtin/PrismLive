@@ -84,7 +84,8 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
   }
 
   void _handleActivate() {
-    final veiled = widget.item.contentRating == ContentRating.nsfw &&
+    final veiled =
+        widget.item.contentRating == ContentRating.nsfw &&
         widget.policy.blurNsfwThumbnails &&
         !_revealed;
     if (veiled) {
@@ -98,11 +99,13 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
   @override
   Widget build(BuildContext context) {
     final p = PrismPalette.of(context);
-    final veiled = widget.item.contentRating == ContentRating.nsfw &&
+    final veiled =
+        widget.item.contentRating == ContentRating.nsfw &&
         widget.policy.blurNsfwThumbnails &&
         !_revealed;
-    final coverHeight =
-        widget.item.aspect == AspectProfile.portrait9x16 ? 212.0 : 158.0;
+    final coverHeight = widget.item.aspect == AspectProfile.portrait9x16
+        ? 212.0
+        : 158.0;
 
     return FocusableActionDetector(
       onShowFocusHighlight: (hasFocus) => setState(() => _focused = hasFocus),
@@ -120,16 +123,14 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
           final t = _expandCtrl.value;
           final clampedT = t.clamp(0.0, 1.0);
           final radius =
-              PrismTheme.cardRadius + (PrismTheme.expandedCardRadius - PrismTheme.cardRadius) * clampedT;
+              PrismTheme.cardRadius +
+              (PrismTheme.expandedCardRadius - PrismTheme.cardRadius) *
+                  clampedT;
           final cardBg = Color.lerp(p.card, p.cardElevated, clampedT) ?? p.card;
           final borderColor = _focused
               ? p.pillActiveBg
-              : Color.lerp(
-                    p.specularBorder,
-                    p.specularTop,
-                    clampedT * 0.45,
-                  ) ??
-                  p.specularBorder;
+              : Color.lerp(p.specularBorder, p.specularTop, clampedT * 0.45) ??
+                    p.specularBorder;
 
           return Transform.scale(
             scale: _focused ? (widget.isTvMode ? 1.04 : 1.02) : 1.0,
@@ -156,11 +157,31 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                         child: Stack(
                           fit: StackFit.expand,
                           children: [
-                            CinemaStageArtwork(
-                              scene: widget.item.resolvedScene,
-                              animate: widget.animateArtwork,
-                              pixelVeil: veiled,
-                            ),
+                            if (!veiled &&
+                                widget.item.coverUrl != null &&
+                                widget.item.coverUrl!.startsWith('https://'))
+                              Image.network(
+                                widget.item.coverUrl!,
+                                fit: BoxFit.cover,
+                                frameBuilder: (_, child, frame, __) =>
+                                    frame == null
+                                    ? CinemaStageArtwork(
+                                        scene: widget.item.resolvedScene,
+                                        animate: widget.animateArtwork,
+                                      )
+                                    : child,
+                                errorBuilder: (_, __, ___) =>
+                                    CinemaStageArtwork(
+                                      scene: widget.item.resolvedScene,
+                                      animate: widget.animateArtwork,
+                                    ),
+                              )
+                            else
+                              CinemaStageArtwork(
+                                scene: widget.item.resolvedScene,
+                                animate: widget.animateArtwork,
+                                pixelVeil: veiled,
+                              ),
                             // Smooth editorial bottom scrim
                             DecoratedBox(
                               decoration: BoxDecoration(
@@ -204,9 +225,14 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                                           Flexible(
                                             child: Text(
                                               widget.item.isLive
-                                                  ? (widget.item.viewerLabel.isEmpty
-                                                      ? 'LIVE'
-                                                      : widget.item.viewerLabel)
+                                                  ? (widget
+                                                            .item
+                                                            .viewerLabel
+                                                            .isEmpty
+                                                        ? 'LIVE'
+                                                        : widget
+                                                              .item
+                                                              .viewerLabel)
                                                   : '离线',
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
@@ -325,8 +351,9 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                                   children: [
                                     _MonogramAvatar(
                                       label: widget.item.creatorName,
-                                      accent:
-                                          Color(widget.item.accentColorValue),
+                                      accent: Color(
+                                        widget.item.accentColorValue,
+                                      ),
                                     ),
                                     const SizedBox(width: 8),
                                     Expanded(
@@ -349,8 +376,9 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                             ),
                             const SizedBox(width: 6),
                             _IconCircleButton(
-                              semanticLabel:
-                                  widget.item.isFollowed ? '取消关注' : '关注',
+                              semanticLabel: widget.item.isFollowed
+                                  ? '取消关注'
+                                  : '关注',
                               background: p.pillIdleBg,
                               icon: widget.item.isFollowed
                                   ? Icons.favorite_rounded
@@ -362,8 +390,9 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                             ),
                             const SizedBox(width: 6),
                             _IconCircleButton(
-                              semanticLabel:
-                                  widget.isExpanded ? '收起快捷操作' : '展开快捷操作',
+                              semanticLabel: widget.isExpanded
+                                  ? '收起快捷操作'
+                                  : '展开快捷操作',
                               background: widget.isExpanded
                                   ? p.pillActiveBg
                                   : p.pillIdleBg,
@@ -537,10 +566,7 @@ class _IconCircleButton extends StatelessWidget {
           width: 34,
           height: 34,
           alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: background,
-            shape: BoxShape.circle,
-          ),
+          decoration: BoxDecoration(color: background, shape: BoxShape.circle),
           child: Icon(icon, size: 17, color: iconColor),
         ),
       ),

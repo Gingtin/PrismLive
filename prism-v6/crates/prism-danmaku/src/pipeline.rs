@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::buffer::DanmakuRingBuffer;
 use crate::protocol::{
     acfun, bigo, bilibili, cc, chzzk, douyin, douyu, fc2live, huya, jdlive, kick, kilakila,
-    kugoulive, looklive, pandalive, picarto, seventeenlive, showroom, sixroom, soop, twitcasting,
-    twitch, xiaohongshu,
+    kugoulive, looklive, missevan, pandalive, picarto, seventeenlive, showroom, sixroom, soop,
+    twitcasting, twitch, xiaohongshu,
 };
 use crate::simhash::DanmakuDedupFilter;
 
@@ -26,6 +26,55 @@ pub struct DanmakuPipeline {
     buffer: DanmakuRingBuffer,
     total_ingested: u64,
     total_deduped: u64,
+}
+
+/// Decodes a raw protocol packet directly into normalized [`DanmakuEvent`] items
+/// without applying pipeline deduplication or ring-buffer queuing.
+pub fn decode_raw_packet(platform: &str, packet: &[u8]) -> PrismResult<Vec<DanmakuEvent>> {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "bilibili" => Ok(bilibili::decode_frames(packet)?
+            .into_iter()
+            .filter_map(|f| match f {
+                bilibili::BilibiliFrame::Event(ev) => Some(ev),
+                _ => None,
+            })
+            .collect()),
+        "douyu" => douyu::decode_frames(packet),
+        "huya" => huya::decode_frames(packet),
+        "douyin" => Ok(douyin::decode_frame(packet)?.1),
+        "twitch" => Ok(twitch::decode_events(packet)),
+        "fc2live" => Ok(fc2live::decode_events(packet)),
+        "picarto" => Ok(picarto::decode_events(packet)),
+        "chzzk" => Ok(chzzk::decode_events(packet)),
+        "pandalive" => Ok(pandalive::decode_events(packet)),
+        "soop" => Ok(soop::decode_events(packet)),
+        "kick" => Ok(kick::decode_events(packet)),
+        "showroom" => Ok(showroom::decode_events(packet)),
+        "twitcasting" => Ok(twitcasting::decode_events(packet)),
+        "xiaohongshu" => Ok(xiaohongshu::decode_events(packet)),
+        "jdlive" => Ok(jdlive::decode_events(packet)),
+        "kilakila" => Ok(kilakila::decode_events(packet)),
+        "sixroom" => Ok(sixroom::decode_events(packet)),
+        "bigo" => Ok(bigo::decode_events(packet)),
+        "seventeenlive" => Ok(seventeenlive::decode_events(packet)),
+        "looklive" => Ok(looklive::decode_events(packet)),
+        "cc" => Ok(cc::decode_events(packet)),
+        "kugoulive" => Ok(kugoulive::decode_events(packet)),
+        "acfun" => Ok(acfun::decode_push(packet).events),
+        "missevan" => {
+            if let Ok(text) = std::str::from_utf8(packet) {
+                Ok(missevan::decode_json_text(text))
+            } else {
+                missevan::decode_binary_frame(packet).map_err(|message| PrismError::Parse {
+                    platform: "missevan".to_string(),
+                    message,
+                })
+            }
+        }
+        other => Err(PrismError::InvalidArgument(format!(
+            "unsupported danmaku protocol `{other}`"
+        ))),
+    }
 }
 
 impl DanmakuPipeline {
@@ -49,45 +98,10 @@ impl DanmakuPipeline {
         self.buffer.push(event);
     }
 
-    /// Decodes a raw binary frame from `bilibili` or `douyu` directly inside Rust and
-    /// enqueues surviving events into the bounded ring buffer.
+    /// Decodes a raw protocol frame directly inside Rust and enqueues surviving events
+    /// into the bounded ring buffer.
     pub fn ingest_raw_packet(&mut self, platform: &str, packet: &[u8]) -> PrismResult<usize> {
-        let events: Vec<DanmakuEvent> = match platform.trim().to_ascii_lowercase().as_str() {
-            "bilibili" => bilibili::decode_frames(packet)?
-                .into_iter()
-                .filter_map(|f| match f {
-                    bilibili::BilibiliFrame::Event(ev) => Some(ev),
-                    _ => None,
-                })
-                .collect(),
-            "douyu" => douyu::decode_frames(packet)?,
-            "huya" => huya::decode_frames(packet)?,
-            "douyin" => douyin::decode_frame(packet)?.1,
-            "twitch" => twitch::decode_events(packet),
-            "fc2live" => fc2live::decode_events(packet),
-            "picarto" => picarto::decode_events(packet),
-            "chzzk" => chzzk::decode_events(packet),
-            "pandalive" => pandalive::decode_events(packet),
-            "soop" => soop::decode_events(packet),
-            "kick" => kick::decode_events(packet),
-            "showroom" => showroom::decode_events(packet),
-            "twitcasting" => twitcasting::decode_events(packet),
-            "xiaohongshu" => xiaohongshu::decode_events(packet),
-            "jdlive" => jdlive::decode_events(packet),
-            "kilakila" => kilakila::decode_events(packet),
-            "sixroom" => sixroom::decode_events(packet),
-            "bigo" => bigo::decode_events(packet),
-            "seventeenlive" => seventeenlive::decode_events(packet),
-            "looklive" => looklive::decode_events(packet),
-            "cc" => cc::decode_events(packet),
-            "kugoulive" => kugoulive::decode_events(packet),
-            "acfun" => acfun::decode_push(packet).events,
-            other => {
-                return Err(PrismError::InvalidArgument(format!(
-                    "unsupported danmaku protocol `{other}`"
-                )));
-            }
-        };
+        let events = decode_raw_packet(platform, packet)?;
         let count = events.len();
         for ev in events {
             self.push_event(ev);

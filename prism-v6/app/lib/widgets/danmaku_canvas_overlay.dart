@@ -81,10 +81,7 @@ class ActiveDanmaku {
 
 /// Pure, widget-free track collision scheduler tested independently of Flutter rendering.
 class DanmakuTrackScheduler {
-  DanmakuTrackScheduler({
-    this.maxActive = 120,
-    this.minGapPx = 28.0,
-  });
+  DanmakuTrackScheduler({this.maxActive = 120, this.minGapPx = 28.0});
 
   final int maxActive;
   final double minGapPx;
@@ -239,8 +236,9 @@ class _DanmakuCanvasOverlayState extends State<DanmakuCanvasOverlay>
 
     if (_viewport.width > 0 && _viewport.height > 0) {
       final lineHeight = cfg.fontSize * 1.45;
-      final trackCount =
-          ((_viewport.height * cfg.areaFraction) / lineHeight).floor().clamp(1, 18);
+      final trackCount = ((_viewport.height * cfg.areaFraction) / lineHeight)
+          .floor()
+          .clamp(1, 18);
 
       final incoming = widget.drainFrameBatch(6);
       for (final item in incoming) {
@@ -250,7 +248,8 @@ class _DanmakuCanvasOverlayState extends State<DanmakuCanvasOverlay>
         final width = paragraph.maxIntrinsicWidth;
         final height = paragraph.height;
         final speed =
-            (_viewport.width + width) / cfg.scrollDurationSeconds.clamp(3.0, 15.0);
+            (_viewport.width + width) /
+            cfg.scrollDurationSeconds.clamp(3.0, 15.0);
 
         final track = _scheduler.allocateTrack(
           viewportWidth: _viewport.width,
@@ -284,24 +283,25 @@ class _DanmakuCanvasOverlayState extends State<DanmakuCanvasOverlay>
   }
 
   ui.Paragraph _buildParagraph(DanmakuItem item, DanmakuRenderConfig cfg) {
-    final builder = ui.ParagraphBuilder(
-      ui.ParagraphStyle(
-        maxLines: 1,
-        fontSize: item.isPriority ? cfg.fontSize + 1.5 : cfg.fontSize,
-        fontWeight: item.isPriority ? FontWeight.w700 : FontWeight.w600,
-      ),
-    )..pushStyle(
-        ui.TextStyle(
-          color: item.color.withValues(alpha: cfg.opacity.clamp(0.1, 1.0)),
-          shadows: const [
-            Shadow(
-              offset: Offset(0, 1),
-              blurRadius: 2.5,
-              color: Color(0xCC000000),
-            ),
-          ],
-        ),
-      );
+    final builder =
+        ui.ParagraphBuilder(
+          ui.ParagraphStyle(
+            maxLines: 1,
+            fontSize: item.isPriority ? cfg.fontSize + 1.5 : cfg.fontSize,
+            fontWeight: item.isPriority ? FontWeight.w700 : FontWeight.w600,
+          ),
+        )..pushStyle(
+          ui.TextStyle(
+            color: item.color.withValues(alpha: cfg.opacity.clamp(0.1, 1.0)),
+            shadows: const [
+              Shadow(
+                offset: Offset(0, 1),
+                blurRadius: 2.5,
+                color: Color(0xCC000000),
+              ),
+            ],
+          ),
+        );
     builder.addText(item.text);
     final paragraph = builder.build();
     paragraph.layout(const ui.ParagraphConstraints(width: double.infinity));
@@ -370,7 +370,12 @@ class _DanmakuPainter extends CustomPainter {
 
       if (entry.item.isPriority) {
         final rrect = RRect.fromRectAndRadius(
-          Rect.fromLTWH(entry.x - 10, y - 3, entry.width + 20, entry.height + 6),
+          Rect.fromLTWH(
+            entry.x - 10,
+            y - 3,
+            entry.width + 20,
+            entry.height + 6,
+          ),
           const Radius.circular(999),
         );
         canvas.drawRRect(rrect, _priorityFillPaint);

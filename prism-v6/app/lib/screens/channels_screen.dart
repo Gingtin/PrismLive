@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
 import '../theme/prism_spring.dart';
 import '../theme/prism_theme.dart';
@@ -12,6 +13,7 @@ class ChannelEpgItem {
     required this.nowTitle,
     required this.nextTitle,
     required this.progress,
+    this.streamUrl,
     this.contentRating = ContentRating.general,
   });
 
@@ -21,10 +23,12 @@ class ChannelEpgItem {
   final String nowTitle;
   final String nextTitle;
   final double progress;
+  final String? streamUrl;
   final ContentRating contentRating;
 }
 
-/// Optical IPTV & XMLTV EPG guide honoring private-space & TV safe-lock policy.
+/// Optical IPTV & XMLTV EPG guide backed by `PrismCoreClient` subscriptions
+/// (`list/upsert/deleteIptvSubscription`, SSRF-guarded `fetchIptvM3u`).
 class ChannelsScreen extends StatefulWidget {
   const ChannelsScreen({
     super.key,
@@ -32,12 +36,16 @@ class ChannelsScreen extends StatefulWidget {
     required this.isTvMode,
     required this.onOpenChannel,
     required this.onOpenSettings,
+    this.client,
+    this.onNotify,
   });
 
   final ContentFilterPolicy policy;
   final bool isTvMode;
   final ValueChanged<LiveCardItem> onOpenChannel;
   final VoidCallback onOpenSettings;
+  final PrismCoreClient? client;
+  final ValueChanged<String>? onNotify;
 
   @override
   State<ChannelsScreen> createState() => _ChannelsScreenState();
@@ -45,44 +53,162 @@ class ChannelsScreen extends StatefulWidget {
 
 class _ChannelsScreenState extends State<ChannelsScreen> {
   String _selectedGroup = '全部';
+  List<IptvSubscriptionDto> _subs = const [];
+  List<ChannelEpgItem> _channels = const [];
+  bool _loading = false;
+  String? _error;
 
-  static const _groups = ['全部', '央视', '4K 超高清', '纪录与慢直播', '自定义私密源'];
+  @override
+  void initState() {
+    super.initState();
+    _loadSubscriptions();
+  }
 
-  static const _channels = [
-    ChannelEpgItem(
-      id: 'cctv1',
-      name: 'CCTV-1 综合 HD',
-      group: '央视',
-      nowTitle: '晚间新闻',
-      nextTitle: '航拍中国 · 精选',
-      progress: 0.62,
-    ),
-    ChannelEpgItem(
-      id: 'cctv4k',
-      name: 'CCTV-4K 超高清',
-      group: '4K 超高清',
-      nowTitle: '国家地理 · 冰川纪行',
-      nextTitle: '交响乐团新年音乐会',
-      progress: 0.35,
-    ),
-    ChannelEpgItem(
-      id: 'scenic_alps',
-      name: '阿尔卑斯慢直播 24/7',
-      group: '纪录与慢直播',
-      nowTitle: '伯尔尼纳快车实时车头视角',
-      nextTitle: '全天候风景流',
-      progress: 0.80,
-    ),
-    ChannelEpgItem(
-      id: 'private_ext_1',
-      name: '自用加密订阅频道',
-      group: '自定义私密源',
-      nowTitle: '私密 M3U 测试源',
-      nextTitle: '加密循环流',
-      progress: 0.50,
-      contentRating: ContentRating.nsfw,
-    ),
-  ];
+  Future<void> _loadSubscriptions() async {
+    final c = widget.client;
+    if (c == null || c is StubPrismCoreClient) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final subs = await c.listIptvSubscriptions(
+        policy: widget.policy,
+        isTvMode: widget.isTvMode,
+      );
+      if (!mounted) return;
+      setState(() => _subs = subs);
+      if (subs.isNotEmpty) {
+        await _fetchM3u(subs.first);
+      } else {
+        setState(() => _loading = false);
+      }
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.toString();
+      });
+    }
+  }
+
+  Future<void> _fetchM3u(IptvSubscriptionDto sub) async {
+    final c = widget.client;
+    if (c == null) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final res = await c.fetchIptvM3u(
+        sub.m3uUrl,
+        policy: widget.policy,
+        isTvMode: widget.isTvMode,
+        requestId: 'iptv_fetch_${sub.id}',
+      );
+      if (!mounted) return;
+      final items = res.channels
+          .map(
+            (ch) => ChannelEpgItem(
+              id: ch.id,
+              name: ch.name,
+              group: ch.group.isEmpty ? '默认分组' : ch.group,
+              nowTitle: sub.name,
+              nextTitle: '点击直连播放',
+              progress: 0.5,
+              streamUrl: ch.streamUrl,
+              contentRating: ch.contentRating,
+            ),
+          )
+          .toList();
+      setState(() {
+        _channels = items;
+        _loading = false;
+      });
+    } on AppErrorDto catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.detail;
+      });
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.toString();
+      });
+    }
+  }
+
+  Future<void> _openAddSubDialog() async {
+    final p = PrismPalette.of(context);
+    final nameCtrl = TextEditingController();
+    final urlCtrl = TextEditingController();
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: p.sheet,
+        title: Text('添加 IPTV M3U 订阅', style: TextStyle(color: p.textPrimary)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtrl,
+              style: TextStyle(color: p.textPrimary, fontSize: 13),
+              decoration: InputDecoration(
+                hintText: '订阅名称',
+                hintStyle: TextStyle(color: p.textMuted),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: urlCtrl,
+              style: TextStyle(color: p.textPrimary, fontSize: 13),
+              decoration: InputDecoration(
+                hintText: 'https://example.com/playlist.m3u',
+                hintStyle: TextStyle(color: p.textMuted),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text('取消', style: TextStyle(color: p.textMuted)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text('保存并拉取', style: TextStyle(color: p.textPrimary)),
+          ),
+        ],
+      ),
+    );
+    if (saved != true) return;
+    final url = urlCtrl.text.trim();
+    if (url.isEmpty) return;
+    final name = nameCtrl.text.trim().isEmpty ? '自定义订阅' : nameCtrl.text.trim();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final sub = IptvSubscriptionDto(
+      id: 'iptv_$now',
+      name: name,
+      m3uUrl: url,
+      updatedAtMs: now,
+    );
+    final c = widget.client;
+    if (c != null) {
+      await c.upsertIptvSubscription(sub);
+      widget.onNotify?.call('已保存订阅：$name');
+      await _loadSubscriptions();
+    }
+  }
+
+  List<String> get _groups {
+    final set = <String>{'全部'};
+    for (final ch in _channels) {
+      set.add(ch.group);
+    }
+    return set.toList();
+  }
 
   List<ChannelEpgItem> get _visibleChannels {
     return _channels.where((ch) {
@@ -103,54 +229,177 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
       key: const PageStorageKey<String>('channels_v3_scroll'),
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 140),
       children: [
-        Text('电视频道 · EPG', style: Theme.of(context).textTheme.headlineMedium),
-        const SizedBox(height: 14),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              for (final g in _groups) ...[
-                ExpressivePressable(
-                  pressedScale: 0.94,
-                  onTap: () => setState(() => _selectedGroup = g),
-                  child: Container(
-                    height: 32,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: g == _selectedGroup
-                          ? p.pillActiveBg
-                          : p.pillIdleBg,
-                      borderRadius:
-                          BorderRadius.circular(PrismTheme.pillRadius),
-                    ),
-                    child: Text(
-                      g,
-                      style: TextStyle(
-                        color: g == _selectedGroup
-                            ? p.pillActiveFg
-                            : p.pillIdleFg,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Text(
+                '电视频道 · EPG',
+                style: Theme.of(context).textTheme.headlineMedium,
+              ),
+            ),
+            ExpressivePressable(
+              pressedScale: 0.92,
+              onTap: _openAddSubDialog,
+              child: Container(
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: p.pillActiveBg,
+                  borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+                ),
+                child: Text(
+                  '添加源',
+                  style: TextStyle(
+                    color: p.pillActiveFg,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (_subs.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final s in _subs) ...[
+                  ExpressivePressable(
+                    onTap: () => _fetchM3u(s),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                        border: Border.all(color: p.specularBorder),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            s.name,
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          GestureDetector(
+                            onTap: () async {
+                              await widget.client?.deleteIptvSubscription(s.id);
+                              await _loadSubscriptions();
+                            },
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 14,
+                              color: p.textMuted,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
+                  const SizedBox(width: 8),
+                ],
               ],
-            ],
+            ),
           ),
-        ),
+        ],
+        const SizedBox(height: 14),
+        if (_channels.isNotEmpty)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final g in _groups) ...[
+                  ExpressivePressable(
+                    pressedScale: 0.94,
+                    onTap: () => setState(() => _selectedGroup = g),
+                    child: Container(
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: g == _selectedGroup
+                            ? p.pillActiveBg
+                            : p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        g,
+                        style: TextStyle(
+                          color: g == _selectedGroup
+                              ? p.pillActiveFg
+                              : p.pillIdleFg,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ],
+            ),
+          ),
         const SizedBox(height: 16),
-        if (channels.isEmpty)
+        if (_loading)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 40),
+            child: Center(
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: p.textPrimary,
+              ),
+            ),
+          )
+        else if (_error != null)
+          PrismOpticalSurface(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              children: [
+                Icon(Icons.shield_outlined, size: 28, color: p.warnAmber),
+                const SizedBox(height: 8),
+                Text(
+                  '订阅拉取失败（受 SSRF 安全策略保护）',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: p.textMuted, fontSize: 12),
+                ),
+              ],
+            ),
+          )
+        else if (channels.isEmpty)
           PrismOpticalSurface(
             padding: const EdgeInsets.all(24),
             child: Column(
               children: [
-                Icon(Icons.lock_outline_rounded, size: 34, color: p.warnAmber),
+                Icon(Icons.live_tv_rounded, size: 34, color: p.textMuted),
                 const SizedBox(height: 10),
                 Text(
-                  widget.isTvMode ? '客厅电视安全锁已隐藏私密订阅' : '当前分组受私密空间策略隐藏',
+                  _subs.isEmpty
+                      ? '尚未配置 IPTV 订阅源'
+                      : (widget.isTvMode ? '客厅电视安全锁已隐藏私密订阅' : '当前分组暂无可播频道'),
                   style: TextStyle(
                     color: p.textPrimary,
                     fontSize: 15,
@@ -159,30 +408,9 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '可在「片库 → 私密空间」中解锁后查看，切后台自动隐身。',
+                  '点击右上角「添加源」输入公网 HTTPS M3U 地址，Rust 引擎将自动校验 SSRF 并解析节目单。',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: p.textMuted, fontSize: 12.5),
-                ),
-                const SizedBox(height: 14),
-                ExpressivePressable(
-                  onTap: widget.onOpenSettings,
-                  child: Container(
-                    height: 38,
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
-                    decoration: BoxDecoration(
-                      color: p.pillActiveBg,
-                      borderRadius:
-                          BorderRadius.circular(PrismTheme.pillRadius),
-                    ),
-                    child: Text(
-                      '前往片库设置',
-                      style: TextStyle(
-                        color: p.pillActiveFg,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
                 ),
               ],
             ),
@@ -194,12 +422,14 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
                 LiveCardItem(
                   platformId: 'iptv',
                   roomId: ch.id,
-                  title: '${ch.name} · ${ch.nowTitle}',
+                  title: ch.name,
                   creatorName: ch.group,
                   domain: ContentDomainKind.liveTv,
                   aspect: AspectProfile.landscape16x9,
                   contentRating: ch.contentRating,
                   platformLabel: 'IPTV',
+                  streamUrl: ch.streamUrl,
+                  isFollowed: false,
                 ),
               ),
               child: PrismOpticalSurface(
@@ -235,32 +465,16 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
                           ),
                           const SizedBox(height: 3),
                           Text(
-                            '正在播出：${ch.nowTitle}',
+                            '${ch.group} · ${ch.nowTitle}',
                             style: TextStyle(
                               color: p.textMuted,
                               fontSize: 12.5,
                             ),
                           ),
-                          const SizedBox(height: 8),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(99),
-                            child: LinearProgressIndicator(
-                              value: ch.progress,
-                              minHeight: 3,
-                              backgroundColor: p.pillIdleBg,
-                              valueColor: AlwaysStoppedAnimation(
-                                p.pillActiveBg,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '即将播出：${ch.nextTitle}',
-                            style: TextStyle(color: p.textMuted, fontSize: 12),
-                          ),
                         ],
                       ),
                     ),
+                    Icon(Icons.play_arrow_rounded, color: p.textPrimary),
                   ],
                 ),
               ),

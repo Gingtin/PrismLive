@@ -1,20 +1,10 @@
 import '../models/prism_models.dart';
 
 /// Supported native playback platforms for hardware decoder and output tuning.
-enum DecoderPlatform {
-  android,
-  ios,
-  windows,
-  macos,
-  linux,
-}
+enum DecoderPlatform { android, ios, windows, macos, linux }
 
 /// Live stream buffering profile balancing first-frame latency vs stall resilience.
-enum LiveBufferProfile {
-  ultraLow,
-  balanced,
-  antiStall,
-}
+enum LiveBufferProfile { ultraLow, balanced, antiStall }
 
 /// Proven libmpv / `media_kit` decoder and buffer configuration carried over
 /// from v5 measurements (`1 MiB / 1s` fast probe, bounded RAM-only live cache,
@@ -54,10 +44,8 @@ class DecoderPolicyConfig {
   }) {
     final profile = switch (domain) {
       ContentDomainKind.gamingEsports ||
-      ContentDomainKind.liveTv =>
-        LiveBufferProfile.ultraLow,
-      ContentDomainKind.travelOutdoor ||
-      ContentDomainKind.slowLive =>
+      ContentDomainKind.liveTv => LiveBufferProfile.ultraLow,
+      ContentDomainKind.travelOutdoor || ContentDomainKind.slowLive =>
         isLowMemory ? LiveBufferProfile.balanced : LiveBufferProfile.antiStall,
       _ => LiveBufferProfile.balanced,
     };
@@ -65,7 +53,8 @@ class DecoderPolicyConfig {
       platform: platform,
       hardwareDecoding: !isLowMemory || !isMultiView,
       bufferProfile: profile,
-      audioLoudnorm: domain == ContentDomainKind.talkPodcast ||
+      audioLoudnorm:
+          domain == ContentDomainKind.talkPodcast ||
           domain == ContentDomainKind.musicPerformance,
       audioOnly: audioOnly,
     );
@@ -83,7 +72,9 @@ class DecoderPolicyConfig {
     }
     return switch (platform) {
       DecoderPlatform.windows => 'd3d11va,auto-safe',
-      DecoderPlatform.android => 'mediacodec-copy,auto-safe',
+      // Match v5's proven Android default (`auto-safe`); emulators override to `no`
+      // inside `MediaKitVideoEngine.create` via `Utils.IsEmulator`.
+      DecoderPlatform.android => 'auto-safe',
       DecoderPlatform.ios => 'videotoolbox',
       DecoderPlatform.linux => 'vaapi,auto-safe',
       DecoderPlatform.macos => 'no',
@@ -104,30 +95,30 @@ class DecoderPolicyConfig {
 
   /// Platform default audio driver fallback chain.
   String? get audioOutput => switch (platform) {
-        DecoderPlatform.android => 'audiotrack,aaudio,opensles,',
-        DecoderPlatform.linux => 'alsa',
-        _ => null,
-      };
+    DecoderPlatform.android => 'audiotrack,aaudio,opensles,',
+    DecoderPlatform.linux => 'alsa',
+    _ => null,
+  };
 
   /// Returns `(cacheSecs, readaheadSecs, maxBytes)` bounded RAM-only cache values.
   static ({String cacheSecs, String readaheadSecs, String maxBytes})
-      bufferValues(LiveBufferProfile profile) => switch (profile) {
-            LiveBufferProfile.ultraLow => (
-                cacheSecs: '3',
-                readaheadSecs: '1.5',
-                maxBytes: '${16 * 1024 * 1024}',
-              ),
-            LiveBufferProfile.antiStall => (
-                cacheSecs: '24',
-                readaheadSecs: '10',
-                maxBytes: '${64 * 1024 * 1024}',
-              ),
-            LiveBufferProfile.balanced => (
-                cacheSecs: '12',
-                readaheadSecs: '5',
-                maxBytes: '${48 * 1024 * 1024}',
-              ),
-          };
+  bufferValues(LiveBufferProfile profile) => switch (profile) {
+    LiveBufferProfile.ultraLow => (
+      cacheSecs: '3',
+      readaheadSecs: '1.5',
+      maxBytes: '${16 * 1024 * 1024}',
+    ),
+    LiveBufferProfile.antiStall => (
+      cacheSecs: '24',
+      readaheadSecs: '10',
+      maxBytes: '${64 * 1024 * 1024}',
+    ),
+    LiveBufferProfile.balanced => (
+      cacheSecs: '12',
+      readaheadSecs: '5',
+      maxBytes: '${48 * 1024 * 1024}',
+    ),
+  };
 
   /// Generates ready-to-apply `libmpv` properties for `MediaKitVideoEngine`.
   Map<String, String> buildMpvProperties({bool softwareFallback = false}) {
@@ -138,6 +129,8 @@ class DecoderPolicyConfig {
     final clampedDelayMs = audioDelayMs.clamp(-500, 500);
 
     final props = <String, String>{
+      // Suppress live-stream `Cannot seek in this stream` errors from libmpv.
+      'force-seekable': 'yes',
       // Fast live probe (1 MiB / 1s) cuts cold first-frame wait vs 2 MiB / 2s.
       'demuxer-lavf-probesize': '1048576',
       'demuxer-lavf-analyzeduration': '1',
@@ -190,6 +183,33 @@ class DecoderPolicyConfig {
   }
 }
 
+/// Detects native `mpv` / Android decoder / EGL log messages that indicate a
+/// hardware decode or surface failure warranting automatic software fallback.
+bool isHardwareDecoderFailureLog(String message) {
+  final lower = message.toLowerCase();
+  return lower.contains('egl_bad_') ||
+      lower.contains('bufferqueue has been abandoned') ||
+      lower.contains('error opening decoder') ||
+      lower.contains('could not open codec') ||
+      lower.contains('failed to initialize decoder') ||
+      lower.contains('hwdec') && lower.contains('fail') ||
+      lower.contains('mediacodec') &&
+          (lower.contains('fail') ||
+              lower.contains('error') ||
+              lower.contains('unsupported'));
+}
+
+/// Picks the safest initial play line index, preferring H.264/AVC lines over
+/// HEVC/AV1 when available so devices without HEVC hardware decode start cleanly.
+int selectPreferredLineIndex(List<({String format, String codec})> lines) {
+  if (lines.isEmpty) return 0;
+  final avcIdx = lines.indexWhere((l) {
+    final c = l.codec.toLowerCase();
+    return c.contains('avc') || c.contains('264');
+  });
+  return avcIdx >= 0 ? avcIdx : 0;
+}
+
 /// LRU hardware decoder budget scheduler protecting focused/audible multi-view cells
 /// from exhausting physical `MediaCodec` instances on Android phones and TV boxes.
 class DecoderBudgetScheduler {
@@ -206,7 +226,8 @@ class DecoderBudgetScheduler {
     bool isTv = false,
     bool lowMemory = false,
   }) {
-    if (platform == DecoderPlatform.android || platform == DecoderPlatform.ios) {
+    if (platform == DecoderPlatform.android ||
+        platform == DecoderPlatform.ios) {
       if (lowMemory) return 2;
       if (isTv) return 3;
       return 4;

@@ -3,12 +3,7 @@ import 'package:flutter/foundation.dart';
 
 /// Single source of truth for player overlay, gesture-lock, transient gesture HUD,
 /// zero-copy recording session state, and multi-device controls.
-enum PlayerOverlayState {
-  hidden,
-  visible,
-  locked,
-  sheetOpen,
-}
+enum PlayerOverlayState { hidden, visible, locked, sheetOpen }
 
 enum PlayerAction {
   tapCanvas,
@@ -26,11 +21,7 @@ enum PlayerAction {
   adjustBrightness,
 }
 
-enum GestureFeedbackKind {
-  volume,
-  brightness,
-  statusToast,
-}
+enum GestureFeedbackKind { volume, brightness, statusToast }
 
 enum RecordingFormat {
   flv('FLV', '零拷贝直出，兼容全部国内直播流'),
@@ -110,10 +101,7 @@ class PlayerInteractionController extends ChangeNotifier {
         : '${two(mins)}:${two(secs)}';
   }
 
-  void configureRecording({
-    RecordingFormat? format,
-    int? splitMinutes,
-  }) {
+  void configureRecording({RecordingFormat? format, int? splitMinutes}) {
     if (format != null) _recordingFormat = format;
     if (splitMinutes != null) _recordingSplitMinutes = splitMinutes;
     notifyListeners();
@@ -306,10 +294,7 @@ class PlayerInteractionController extends ChangeNotifier {
     }
   }
 
-  void _setOverlay(
-    PlayerOverlayState next, {
-    bool scheduleAutoHide = false,
-  }) {
+  void _setOverlay(PlayerOverlayState next, {bool scheduleAutoHide = false}) {
     _hideTimer?.cancel();
     _overlayState = next;
     if (scheduleAutoHide) {

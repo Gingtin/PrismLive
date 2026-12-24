@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
@@ -10,7 +11,8 @@ import 'decoder_policy.dart';
 import 'prism_video_engine.dart';
 
 /// Maps Flutter's [TargetPlatform] to [DecoderPlatform].
-DecoderPlatform decoderPlatformOf(TargetPlatform platform) => switch (platform) {
+DecoderPlatform decoderPlatformOf(TargetPlatform platform) =>
+    switch (platform) {
       TargetPlatform.android => DecoderPlatform.android,
       TargetPlatform.iOS => DecoderPlatform.ios,
       TargetPlatform.windows => DecoderPlatform.windows,
@@ -19,21 +21,53 @@ DecoderPlatform decoderPlatformOf(TargetPlatform platform) => switch (platform) 
       TargetPlatform.fuchsia => DecoderPlatform.linux,
     };
 
+/// Rotation-aware display dimensions from an mpv [VideoParams] event.
+({int width, int height})? displaySizeOfVideoParams(VideoParams params) {
+  var width = params.dw ?? params.w ?? 0;
+  var height = params.dh ?? params.h ?? 0;
+  if (width <= 0 || height <= 0) return null;
+  final rotate = (params.rotate ?? 0) % 180;
+  if (rotate == 90) {
+    (width, height) = (height, width);
+  }
+  return (width: width, height: height);
+}
+
 /// Production `libmpv` playback engine backed by the vendored `media_kit` fork.
 ///
 /// Consumes [DecoderPolicyConfig] for fast live probing (`1 MiB / 1s`), bounded
-/// RAM-only caching, hardware-decoder fallback (including Android
-/// `mediacodec_embed` → `gpu` when dropping to software), and integrates with
-/// [DecoderBudgetScheduler] for multi-view hardware slot eviction.
+/// RAM-only caching, emulator detection (via `Utils.IsEmulator` so Android
+/// emulators use software decode instead of crashing `c2.goldfish`), runtime
+/// hardware → software fallback, and clean `stop()`-before-`dispose()` teardown
+/// so EGL/Surface buffers are never abandoned mid-frame.
 class MediaKitVideoEngine implements PrismVideoEngine {
   MediaKitVideoEngine._({
     required this.player,
     required this.controller,
     required DecoderPolicyConfig policy,
     required Map<String, String> defaultHeaders,
-  })  : _policy = policy,
-        _defaultHeaders = Map.unmodifiable(defaultHeaders),
-        _audioOnly = policy.audioOnly;
+    required bool softwareActive,
+  }) : _policy = policy,
+       _defaultHeaders = Map.unmodifiable(defaultHeaders),
+       _audioOnly = policy.audioOnly,
+       _softwareActive = softwareActive {
+    _bindStreams();
+  }
+
+  static const _mediaKitVideoChannel = MethodChannel(
+    'com.alexmercerind/media_kit_video',
+  );
+
+  static Future<bool> _detectAndroidEmulator() async {
+    try {
+      return await _mediaKitVideoChannel.invokeMethod<bool>(
+            'Utils.IsEmulator',
+          ) ??
+          false;
+    } on Object {
+      return false;
+    }
+  }
 
   /// Creates and configures a [MediaKitVideoEngine]. Must be called after Flutter
   /// bindings are initialized. Disposes the underlying [Player] if setup fails.
@@ -42,19 +76,37 @@ class MediaKitVideoEngine implements PrismVideoEngine {
     Map<String, String> defaultHeaders = const {},
     @visibleForTesting FutureOr<Player> Function()? createPlayer,
   }) async {
-    final resolved = policy ??
-        DecoderPolicyConfig(
-          platform: decoderPlatformOf(defaultTargetPlatform),
-        );
+    final resolved =
+        policy ??
+        DecoderPolicyConfig(platform: decoderPlatformOf(defaultTargetPlatform));
+
+    final isAndroidEmulator =
+        createPlayer == null && resolved.platform == DecoderPlatform.android
+        ? await _detectAndroidEmulator()
+        : false;
+    final startSoftware = !resolved.hardwareDecoding || isAndroidEmulator;
+    if (isAndroidEmulator) {
+      debugPrint(
+        'MediaKitVideoEngine: Android emulator detected, enforcing hwdec=no',
+      );
+    }
 
     MediaKit.ensureInitialized();
-    final player = await (createPlayer?.call() ??
-        Player(configuration: const PlayerConfiguration(title: 'PrismLive')));
+    final player =
+        await (createPlayer?.call() ??
+            Player(
+              configuration: const PlayerConfiguration(
+                title: 'PrismLive',
+                logLevel: MPVLogLevel.warn,
+              ),
+            ));
     try {
       final native = player.platform;
       if (native is NativePlayer) {
         await native.waitForPlayerInitialization;
-        final initialProps = resolved.buildMpvProperties();
+        final initialProps = resolved.buildMpvProperties(
+          softwareFallback: startSoftware,
+        );
         await Future.wait([
           for (final entry in initialProps.entries)
             native.setPropertyAsync(entry.key, entry.value),
@@ -62,15 +114,15 @@ class MediaKitVideoEngine implements PrismVideoEngine {
       }
 
       final macos = resolved.platform == DecoderPlatform.macos;
-      final hwdec = resolved.hwdecFor(software: false);
+      final hwdec = resolved.hwdecFor(software: startSoftware);
       final controller = VideoController(
         player,
         configuration: VideoControllerConfiguration(
-          vo: resolved.voFor(software: false),
+          vo: resolved.voFor(software: startSoftware),
           hwdec: hwdec,
           enableHardwareAcceleration: !macos && hwdec != 'no',
           androidAttachSurfaceAfterVideoParameters:
-              resolved.androidCompatMode ? null : false,
+              resolved.androidCompatMode && !startSoftware ? null : false,
         ),
       );
 
@@ -79,6 +131,7 @@ class MediaKitVideoEngine implements PrismVideoEngine {
         controller: controller,
         policy: resolved,
         defaultHeaders: defaultHeaders,
+        softwareActive: startSoftware,
       );
     } on Object {
       try {
@@ -98,33 +151,95 @@ class MediaKitVideoEngine implements PrismVideoEngine {
     bool isLowMemory = false,
     bool audioOnly = false,
     Map<String, String> defaultHeaders = const {},
-  }) =>
-      create(
-        policy: DecoderPolicyConfig.forDomain(
-          domain,
-          platform: platform ?? decoderPlatformOf(defaultTargetPlatform),
-          isMultiView: isMultiView,
-          isLowMemory: isLowMemory,
-          audioOnly: audioOnly,
-        ),
-        defaultHeaders: defaultHeaders,
-      );
+  }) => create(
+    policy: DecoderPolicyConfig.forDomain(
+      domain,
+      platform: platform ?? decoderPlatformOf(defaultTargetPlatform),
+      isMultiView: isMultiView,
+      isLowMemory: isLowMemory,
+      audioOnly: audioOnly,
+    ),
+    defaultHeaders: defaultHeaders,
+  );
 
   final Player player;
   final VideoController controller;
   final Map<String, String> _defaultHeaders;
   final Map<String, String> _appliedProps = {};
+  final List<StreamSubscription<Object?>> _subscriptions = [];
+
+  /// Non-null once decoded video dimensions are reported by `libmpv`.
+  final ValueNotifier<({int width, int height})?> videoSize =
+      ValueNotifier<({int width, int height})?>(null);
+
+  /// True once audio output parameters have been negotiated for the current open.
+  final ValueNotifier<bool> hasAudio = ValueNotifier<bool>(false);
+
+  /// Latest fatal/stream error text reported by `libmpv`.
+  final ValueNotifier<String?> lastError = ValueNotifier<String?>(null);
+
+  /// Latest hardware decoder or EGL/Surface failure log warranting fallback.
+  final ValueNotifier<String?> decoderFailure = ValueNotifier<String?>(null);
 
   DecoderPolicyConfig _policy;
   double _volume01 = 1.0;
   bool _muted = false;
   bool _audioOnly;
+  bool _softwareActive;
   bool _disposed = false;
+  String? _lastUrl;
+  bool _lastIsHls = false;
 
   DecoderPolicyConfig get policy => _policy;
   bool get isAudioOnly => _audioOnly;
+  bool get isUsingSoftwareDecoder => _softwareActive;
 
   bool get _isAndroid => _policy.platform == DecoderPlatform.android;
+
+  void _bindStreams() {
+    final s = player.stream;
+    _subscriptions
+      ..add(
+        s.videoParams.listen((params) {
+          if (_disposed) return;
+          final size = displaySizeOfVideoParams(params);
+          if (size == null) return;
+          lastError.value = null;
+          videoSize.value = size;
+        }),
+      )
+      ..add(
+        s.audioParams.listen((params) {
+          if (_disposed) return;
+          if ((params.format?.isNotEmpty ?? false) ||
+              (params.sampleRate ?? 0) > 0) {
+            hasAudio.value = true;
+          }
+        }),
+      )
+      ..add(
+        s.error.listen((err) {
+          if (_disposed || err.trim().isEmpty) return;
+          debugPrint('[MediaKitVideoEngine] error: $err');
+          lastError.value = err.trim();
+        }),
+      )
+      ..add(
+        s.log.listen((log) {
+          if (_disposed) return;
+          final lvl = log.level.toLowerCase();
+          if (lvl == 'fatal' || lvl == 'error' || lvl == 'warn') {
+            final msg = '[mpv $lvl/${log.prefix}] ${log.text.trim()}';
+            debugPrint(msg);
+            if (isHardwareDecoderFailureLog(log.text) && !_softwareActive) {
+              decoderFailure.value = log.text.trim();
+            } else if (lvl == 'fatal' && videoSize.value == null) {
+              lastError.value = log.text.trim();
+            }
+          }
+        }),
+      );
+  }
 
   Future<void> _setProp(String key, String value) async {
     if (_disposed || _appliedProps[key] == value) return;
@@ -136,16 +251,81 @@ class MediaKitVideoEngine implements PrismVideoEngine {
   }
 
   @override
-  Future<void> open(String loopbackStreamUrl) async {
+  Future<void> open(String loopbackStreamUrl, {bool isHls = false}) async {
     if (_disposed) return;
+    _lastUrl = loopbackStreamUrl;
+    _lastIsHls = isHls;
+    videoSize.value = null;
+    hasAudio.value = false;
+    lastError.value = null;
+    decoderFailure.value = null;
+
+    final native = player.platform;
+    if (native is NativePlayer) {
+      await native.waitForPlayerInitialization;
+      await native.waitForVideoControllerInitializationIfAttached.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {},
+      );
+    }
+
+    // Segmented HLS emits normal HTTP EOFs between segments; omit
+    // `reconnect_streamed=1` for HLS so FFmpeg doesn't spam reconnect loops.
+    final lavfOpts = isHls
+        ? 'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000'
+        : 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000';
+    await Future.wait([
+      _setProp('stream-lavf-o', lavfOpts),
+      _setProp('demuxer-lavf-o', lavfOpts),
+    ]);
+
     final uri = Uri.tryParse(loopbackStreamUrl);
     if (uri != null &&
-        (uri.host == '127.0.0.1' || uri.host == 'localhost' || uri.host == '::1')) {
+        (uri.host == '127.0.0.1' ||
+            uri.host == 'localhost' ||
+            uri.host == '::1')) {
       await _setProp('http-proxy', '');
     }
-    await player.open(
-      Media(loopbackStreamUrl, httpHeaders: _defaultHeaders),
+    if (_softwareActive) {
+      await _setProp('hwdec', 'no');
+    }
+    await player.open(Media(loopbackStreamUrl, httpHeaders: _defaultHeaders));
+  }
+
+  /// Downgrades from hardware decode to CPU software decode (`hwdec=no`, plus
+  /// `vo=gpu` when leaving `mediacodec_embed`) and reopens the current stream.
+  /// Returns `false` if already running software decode, disposed, or no URL is open.
+  Future<bool> fallbackToSoftwareAndReopen() async {
+    final url = _lastUrl;
+    if (_disposed || _softwareActive || url == null) return false;
+    _softwareActive = true;
+    debugPrint(
+      'MediaKitVideoEngine: falling back to software decode (hwdec=no)',
     );
+    try {
+      await player.stop().timeout(const Duration(milliseconds: 1200));
+    } on Object {
+      // Best-effort stop before switching decoder properties.
+    }
+    if (_disposed) return false;
+    await _setProp('hwdec', 'no');
+    if (_isAndroid && _policy.androidCompatMode) {
+      await controller.setVideoOutput('gpu');
+      await _setProp('vo', 'gpu');
+    }
+    final lavfOpts = _lastIsHls
+        ? 'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000'
+        : 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,rw_timeout=15000000';
+    await Future.wait([
+      _setProp('stream-lavf-o', lavfOpts),
+      _setProp('demuxer-lavf-o', lavfOpts),
+    ]);
+    videoSize.value = null;
+    hasAudio.value = false;
+    lastError.value = null;
+    decoderFailure.value = null;
+    await player.open(Media(url, httpHeaders: _defaultHeaders));
+    return true;
   }
 
   @override
@@ -221,10 +401,14 @@ class MediaKitVideoEngine implements PrismVideoEngine {
   Future<void> setHardwareDecoding(bool enabled) async {
     if (_disposed) return;
     final software = !enabled;
+    _softwareActive = software;
     final hwdec = _policy.hwdecFor(software: software);
     final vo = _policy.voFor(software: software);
     await _setProp('hwdec', hwdec);
     if (vo != null) {
+      if (_isAndroid && _policy.androidCompatMode) {
+        await controller.setVideoOutput(vo);
+      }
       await _setProp('vo', vo);
     }
   }
@@ -233,7 +417,26 @@ class MediaKitVideoEngine implements PrismVideoEngine {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    await player.dispose();
+    for (final sub in _subscriptions) {
+      await sub.cancel();
+    }
+    _subscriptions.clear();
+    // Stop playback before destroying the video output Surface to avoid
+    // `BufferQueue has been abandoned` / `EGL_BAD_SURFACE` races.
+    try {
+      await player.stop().timeout(const Duration(milliseconds: 1200));
+    } on Object {
+      // Already stopped or never opened.
+    }
+    try {
+      await player.dispose().timeout(const Duration(milliseconds: 2500));
+    } on Object {
+      // Native teardown already finished or timed out.
+    }
+    videoSize.dispose();
+    hasAudio.dispose();
+    lastError.dispose();
+    decoderFailure.dispose();
   }
 
   @override
@@ -244,16 +447,11 @@ class MediaKitVideoEngine implements PrismVideoEngine {
   }) {
     // Keep VideoController texture uploads decoupled from Flutter raster ticks
     // so <60fps streams never stall 120Hz UI/danmaku overlays (Linux media_kit #1439).
-    return ColoredBox(
-      color: Colors.black,
-      child: Center(
-        child: Video(
-          controller: controller,
-          controls: NoVideoControls,
-          fill: Colors.black,
-          fit: BoxFit.contain,
-        ),
-      ),
+    return Video(
+      controller: controller,
+      controls: NoVideoControls,
+      fill: Colors.black,
+      fit: BoxFit.contain,
     );
   }
 }

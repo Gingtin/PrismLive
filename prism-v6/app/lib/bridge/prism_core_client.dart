@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
+import '../models/prism_models.dart';
 import '../widgets/danmaku_canvas_overlay.dart';
 
 /// Platform entry returned by `listTier1Platforms`.
@@ -293,6 +295,10 @@ class PluginRecordDto {
     required this.enabled,
     required this.updatedAtMs,
     this.sourceUrl,
+    this.contentRating = ContentRating.general,
+    this.manifestJson = '',
+    this.scriptSource = '',
+    this.authSpec,
   });
 
   final String id;
@@ -301,6 +307,10 @@ class PluginRecordDto {
   final String sha256Hex;
   final bool enabled;
   final String? sourceUrl;
+  final ContentRating contentRating;
+  final String manifestJson;
+  final String scriptSource;
+  final AuthLoginSpecDto? authSpec;
   final int updatedAtMs;
 }
 
@@ -358,22 +368,137 @@ class ProgressEventDto {
 
 /// Unified asynchronous backend-to-UI event envelope mirrored from Rust `AppEvent`.
 class AppEventDto {
-  const AppEventDto({required this.kind, this.payload = const {}, this.progress});
+  const AppEventDto({
+    required this.kind,
+    this.payload = const {},
+    this.progress,
+  });
 
   final String kind;
   final Map<String, Object?> payload;
   final ProgressEventDto? progress;
 }
 
-/// 1:1 Dart interface matching `crates/prism-ffi/src/lib.rs`.
-/// After installing `flutter_rust_bridge_codegen` and running
-/// `flutter_rust_bridge_codegen generate`, implement this interface
-/// by delegating directly to the generated FRB bindings in `lib/bridge/generated/`.
+/// Space collection DTO mirrored from Rust `SpaceCollection`.
+class SpaceCollectionDto {
+  const SpaceCollectionDto({
+    required this.id,
+    required this.name,
+    required this.icon,
+    this.domains = const [],
+    this.pinnedRoomKeys = const [],
+    this.requiresNsfwOptIn = false,
+  });
+
+  final String id;
+  final String name;
+  final String icon;
+  final List<ContentDomainKind> domains;
+  final List<String> pinnedRoomKeys;
+  final bool requiresNsfwOptIn;
+}
+
+/// Persisted IPTV subscription record mirrored from Rust `IptvSubscriptionRecord`.
+class IptvSubscriptionDto {
+  const IptvSubscriptionDto({
+    required this.id,
+    required this.name,
+    required this.m3uUrl,
+    required this.updatedAtMs,
+    this.epgUrl = '',
+    this.contentRating = ContentRating.general,
+  });
+
+  final String id;
+  final String name;
+  final String m3uUrl;
+  final String epgUrl;
+  final ContentRating contentRating;
+  final int updatedAtMs;
+}
+
+/// Parsed IPTV channel entry mirrored from Rust `IptvChannel`.
+class IptvChannelDto {
+  const IptvChannelDto({
+    required this.id,
+    required this.name,
+    required this.group,
+    required this.streamUrl,
+    this.tvgId,
+    this.logoUrl,
+    this.contentRating = ContentRating.general,
+  });
+
+  final String id;
+  final String name;
+  final String group;
+  final String streamUrl;
+  final String? tvgId;
+  final String? logoUrl;
+  final ContentRating contentRating;
+}
+
+/// Conditional-GET result returned by `fetchIptvM3u`.
+class IptvFetchResultDto {
+  const IptvFetchResultDto({
+    required this.notModified,
+    this.etag,
+    this.channels = const [],
+  });
+
+  final bool notModified;
+  final String? etag;
+  final List<IptvChannelDto> channels;
+}
+
+/// XMLTV programme descriptor mirrored from Rust `EpgProgramme`.
+class EpgProgrammeDto {
+  const EpgProgrammeDto({
+    required this.channelId,
+    required this.title,
+    required this.startKey,
+    required this.stopKey,
+    this.description,
+  });
+
+  final String channelId;
+  final String title;
+  final String? description;
+  final int startKey;
+  final int stopKey;
+}
+
+/// Watch history record mirrored from Rust `WatchHistoryEntry`.
+class WatchHistoryEntryDto {
+  const WatchHistoryEntryDto({
+    required this.id,
+    required this.platformId,
+    required this.roomId,
+    required this.title,
+    required this.creatorName,
+    required this.watchedAtMs,
+    this.durationSecs = 0,
+  });
+
+  final String id;
+  final String platformId;
+  final String roomId;
+  final String title;
+  final String creatorName;
+  final int watchedAtMs;
+  final int durationSecs;
+}
+
+/// 1:1 Dart interface matching `crates/prism-ffi/src/lib.rs` and `src/rpc.rs`.
+/// Implemented by [FfiPrismCoreClient] (dedicated background `dart:ffi` worker
+/// isolate talking to `libprism_ffi.so` / `prism_ffi.dll`) and [StubPrismCoreClient]
+/// (in-memory preview / widget-test implementation).
 abstract class PrismCoreClient {
   Future<String> initCore();
   Future<void> onAppPause();
   Future<void> onAppResume();
   Future<MutationAckDto> onAppShutdown();
+  Future<void> dispose();
 
   // --- Cancellation, Proxy & Unified Event Bus ---
   Stream<AppEventDto> events();
@@ -400,6 +525,8 @@ abstract class PrismCoreClient {
   Future<RoomSummary> fetchRoomDetail(
     String platformId,
     String roomId, {
+    bool includePrivate = false,
+    bool isTvMode = false,
     String? requestId,
   });
   Future<List<LiveStatusSnapshotDto>> checkLiveBatch(
@@ -407,6 +534,19 @@ abstract class PrismCoreClient {
     int maxConcurrency = 4,
     String? requestId,
   });
+
+  // --- Spaces & Content Filter Policy ---
+  Future<List<SpaceCollectionDto>> listSpaces({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<MutationAckDto> upsertSpace(
+    SpaceCollectionDto space, {
+    int sortOrder = 0,
+  });
+  Future<MutationAckDto> deleteSpace(String id);
+  Future<ContentFilterPolicy> getContentFilterPolicy();
+  Future<MutationAckDto> setContentFilterPolicy(ContentFilterPolicy policy);
 
   // --- Optimistic Store CRUD (Summary/Detail Separated) ---
   Future<CursorPageDto<FollowSummaryDto>> listFollowsSummaryPage({
@@ -416,27 +556,119 @@ abstract class PrismCoreClient {
     bool includePrivate = false,
     bool isTvMode = false,
   });
-  Future<MutationAckDto> upsertFollow(FollowSummaryDto follow);
+  Future<MutationAckDto> upsertFollow(
+    FollowSummaryDto follow, {
+    ContentDomainKind domain = ContentDomainKind.custom,
+    AspectProfile aspect = AspectProfile.auto,
+    ContentRating contentRating = ContentRating.general,
+  });
   Future<MutationAckDto> removeFollow(String platformId, String roomId);
   Future<MutationAckDto> moveFollowsToSpace(
     List<FollowRefDto> targets,
     String? customSpaceId,
   );
+  Future<MutationAckDto> recordHistory(WatchHistoryEntryDto entry);
+  Future<CursorPageDto<WatchHistoryEntryDto>> listHistoryPage({
+    PageCursorDto? cursor,
+    int limit = 30,
+  });
   Future<MutationAckDto> deleteHistory(String id);
   Future<MutationAckDto> clearHistory();
+  Future<String> exportFollowsJson({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<({int imported, int skipped})> importV5FollowsChannel(
+    String jsonPayload, {
+    String taskId = 'import_v5',
+    String? requestId,
+  });
+
+  // --- IPTV & XMLTV EPG ---
+  Future<List<IptvSubscriptionDto>> listIptvSubscriptions({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<MutationAckDto> upsertIptvSubscription(
+    IptvSubscriptionDto subscription,
+  );
+  Future<MutationAckDto> deleteIptvSubscription(String id);
+  Future<IptvFetchResultDto> fetchIptvM3u(
+    String url, {
+    String? etag,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    String? requestId,
+  });
+  Future<List<IptvChannelDto>> parseM3uFiltered(
+    String content, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<({EpgProgrammeDto? now, EpgProgrammeDto? next})> parseXmltvNowNext(
+    String xml,
+    String channelId,
+    int nowKey,
+  );
+
+  // --- Plugins ---
   Future<List<PluginRecordDto>> listPlugins({
     bool includePrivate = false,
     bool isTvMode = false,
   });
-  Future<MutationAckDto> setPluginEnabled(String id, bool enabled);
+  Future<List<PluginRecordDto>> loadPluginsFromStore({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<PluginRecordDto> installPluginBundle(
+    String manifestJson,
+    Uint8List scriptBytes, {
+    List<String> trustedPubkeysHex = const [],
+    bool allowUnsignedLocalDev = false,
+    String? sourceUrl,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<MutationAckDto> upsertPlugin(
+    PluginRecordDto plugin, {
+    ContentRating contentRating = ContentRating.general,
+  });
+  Future<MutationAckDto> setPluginEnabled(
+    String id,
+    bool enabled, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<MutationAckDto> deletePlugin(String id);
+  Future<String> probePlugin(
+    String manifestJson,
+    Uint8List scriptBytes,
+    String roomId, {
+    List<String> trustedPubkeysHex = const [],
+    bool allowUnsignedLocalDev = false,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    String? requestId,
+  });
 
   // --- Playback Leases & Loopback Relay ---
+  Future<PlayResolutionDto> fetchPlayResolution(
+    String platformId,
+    String roomId, {
+    String? qualityId,
+    bool includePrivate = false,
+    bool isTvMode = false,
+    String? requestId,
+  });
   Future<StreamSessionLeaseDto> openStreamSession(
     String platformId,
     String roomId, {
     String? qualityId,
+    bool includePrivate = false,
+    bool isTvMode = false,
   });
   Future<bool> isStreamSessionAlive(int handleId);
+  Future<String?> streamSessionLastError(int handleId);
   Future<bool> closeStreamSession(int handleId);
   Future<int> connectDanmakuFromLease(
     int handleId, {
@@ -453,6 +685,7 @@ abstract class PrismCoreClient {
     required String site,
     required bool isFlv,
     String? authToken,
+    Map<String, String> headers = const {},
   });
 
   /// Registers a relay session bound to an active keep-alive lease so dynamic
@@ -470,6 +703,7 @@ abstract class PrismCoreClient {
   });
 
   Future<String> registerRelayWithConfig(RelayRegisterRequestDto request);
+  Future<bool> relayUnregisterSession(String sessionId);
   Future<List<String>> listActiveRecordings();
 
   Future<RelayStatsDto?> getRelayStats(String sessionId);
@@ -481,6 +715,7 @@ abstract class PrismCoreClient {
   });
 
   Future<bool> stopZeroCopyRecord(String sessionId);
+  Future<bool> isRelayRecording(String sessionId);
 
   // --- Live Danmaku ---
   Future<int> connectLiveDanmaku(
@@ -495,6 +730,10 @@ abstract class PrismCoreClient {
 
   /// Pulls a single prioritized frame batch from Rust `DanmakuPipeline`.
   List<DanmakuItem> drainDanmakuFrame(int sessionId, {int maxBatch = 6});
+  Future<List<DanmakuItem>> decodeDanmakuPacket(
+    String platformId,
+    Uint8List packet,
+  );
 
   // --- Encrypted Account Vault & Visible WebView Auth ---
   Future<void> configureAuthVault(String dbPath, String masterKeyHex);
@@ -512,10 +751,19 @@ abstract class PrismCoreClient {
   });
   Future<List<AccountSessionMetaDto>> listAuthSessions();
   Future<bool> deleteAuthSession(String platformId, {String? profileId});
+  Future<AuthSessionStatus> getAuthStatus(
+    String platformId, {
+    String? profileId,
+  });
   Future<AuthChallengeDto> getAuthChallenge(String platformId, String reason);
 
-  // --- Utilities & Plugins ---
+  // --- Utilities & Scene Presets ---
   Future<({String platformId, String roomId})?> resolveLiveInput(String raw);
+  Future<Map<String, Object?>> resolveScenePreset(
+    String category, {
+    List<String> tags = const [],
+    AspectProfile aspect = AspectProfile.auto,
+  });
   Future<({int imported, int skipped})> importV5FollowsJson(
     String jsonPayload, {
     String? dbPath,
@@ -538,6 +786,10 @@ class StubPrismCoreClient implements PrismCoreClient {
   final Map<String, AccountSessionMetaDto> _sessions = {};
   final Map<String, FollowSummaryDto> _follows = {};
   final Map<String, PluginRecordDto> _plugins = {};
+  final Map<String, SpaceCollectionDto> _spaces = {};
+  final Map<String, IptvSubscriptionDto> _iptvSubs = {};
+  final List<WatchHistoryEntryDto> _history = [];
+  ContentFilterPolicy _policy = const ContentFilterPolicy();
   final StreamController<AppEventDto> _eventController =
       StreamController<AppEventDto>.broadcast();
   int _nextId = 1;
@@ -563,6 +815,11 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<void> dispose() async {
+    await _eventController.close();
+  }
+
+  @override
   Stream<AppEventDto> events() => _eventController.stream;
 
   @override
@@ -581,13 +838,13 @@ class StubPrismCoreClient implements PrismCoreClient {
 
   @override
   Future<List<PlatformSummary>> listPlatforms() async => const [
-        PlatformSummary(id: 'bilibili', name: 'Bilibili'),
-        PlatformSummary(id: 'douyu', name: '斗鱼'),
-        PlatformSummary(id: 'huya', name: '虎牙'),
-        PlatformSummary(id: 'douyin', name: '抖音'),
-        PlatformSummary(id: 'twitch', name: 'Twitch'),
-        PlatformSummary(id: 'youtube', name: 'YouTube'),
-      ];
+    PlatformSummary(id: 'bilibili', name: 'Bilibili'),
+    PlatformSummary(id: 'douyu', name: '斗鱼'),
+    PlatformSummary(id: 'huya', name: '虎牙'),
+    PlatformSummary(id: 'douyin', name: '抖音'),
+    PlatformSummary(id: 'twitch', name: 'Twitch'),
+    PlatformSummary(id: 'youtube', name: 'YouTube'),
+  ];
 
   @override
   Future<LiveRoomPageDto> fetchPopular(
@@ -596,8 +853,7 @@ class StubPrismCoreClient implements PrismCoreClient {
     int pageSize = 20,
     bool includePrivate = false,
     String? requestId,
-  }) async =>
-      const LiveRoomPageDto(rooms: [], hasMore: false);
+  }) async => const LiveRoomPageDto(rooms: [], hasMore: false);
 
   @override
   Future<LiveRoomPageDto> searchRooms(
@@ -606,22 +862,22 @@ class StubPrismCoreClient implements PrismCoreClient {
     int page = 1,
     bool includePrivate = false,
     String? requestId,
-  }) async =>
-      const LiveRoomPageDto(rooms: [], hasMore: false);
+  }) async => const LiveRoomPageDto(rooms: [], hasMore: false);
 
   @override
   Future<RoomSummary> fetchRoomDetail(
     String platformId,
     String roomId, {
+    bool includePrivate = false,
+    bool isTvMode = false,
     String? requestId,
-  }) async =>
-      RoomSummary(
-        platformId: platformId,
-        roomId: roomId,
-        title: '$platformId:$roomId',
-        creatorName: roomId,
-        isLive: false,
-      );
+  }) async => RoomSummary(
+    platformId: platformId,
+    roomId: roomId,
+    title: '$platformId:$roomId',
+    creatorName: roomId,
+    isLive: false,
+  );
 
   @override
   Future<List<LiveStatusSnapshotDto>> checkLiveBatch(
@@ -659,6 +915,47 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<List<SpaceCollectionDto>> listSpaces({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async => List.unmodifiable(_spaces.values);
+
+  @override
+  Future<MutationAckDto> upsertSpace(
+    SpaceCollectionDto space, {
+    int sortOrder = 0,
+  }) async {
+    _spaces[space.id] = space;
+    return MutationAckDto(
+      id: space.id,
+      ok: true,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
+  Future<MutationAckDto> deleteSpace(String id) async => MutationAckDto(
+    id: id,
+    ok: _spaces.remove(id) != null,
+    updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+  );
+
+  @override
+  Future<ContentFilterPolicy> getContentFilterPolicy() async => _policy;
+
+  @override
+  Future<MutationAckDto> setContentFilterPolicy(
+    ContentFilterPolicy policy,
+  ) async {
+    _policy = policy;
+    return MutationAckDto(
+      id: 'content_filter_policy',
+      ok: true,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
   Future<CursorPageDto<FollowSummaryDto>> listFollowsSummaryPage({
     String? customSpaceId,
     PageCursorDto? cursor,
@@ -666,16 +963,24 @@ class StubPrismCoreClient implements PrismCoreClient {
     bool includePrivate = false,
     bool isTvMode = false,
   }) async {
-    final filtered = _follows.values
-        .where((f) => customSpaceId == null || f.customSpaceId == customSpaceId)
-        .toList()
-      ..sort((a, b) => b.followedAtMs.compareTo(a.followedAtMs));
+    final filtered =
+        _follows.values
+            .where(
+              (f) => customSpaceId == null || f.customSpaceId == customSpaceId,
+            )
+            .toList()
+          ..sort((a, b) => b.followedAtMs.compareTo(a.followedAtMs));
     final items = filtered.take(limit.clamp(1, 200)).toList();
     return CursorPageDto(items: items, hasMore: filtered.length > items.length);
   }
 
   @override
-  Future<MutationAckDto> upsertFollow(FollowSummaryDto follow) async {
+  Future<MutationAckDto> upsertFollow(
+    FollowSummaryDto follow, {
+    ContentDomainKind domain = ContentDomainKind.custom,
+    AspectProfile aspect = AspectProfile.auto,
+    ContentRating contentRating = ContentRating.general,
+  }) async {
     final key = '${follow.platformId}:${follow.roomId}';
     _follows[key] = follow;
     return MutationAckDto(id: key, ok: true, updatedAtMs: follow.followedAtMs);
@@ -720,28 +1025,184 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
-  Future<MutationAckDto> deleteHistory(String id) async => MutationAckDto(
+  Future<MutationAckDto> recordHistory(WatchHistoryEntryDto entry) async {
+    _history.removeWhere((e) => e.id == entry.id);
+    _history.insert(0, entry);
+    return MutationAckDto(
+      id: entry.id,
+      ok: true,
+      updatedAtMs: entry.watchedAtMs,
+    );
+  }
+
+  @override
+  Future<CursorPageDto<WatchHistoryEntryDto>> listHistoryPage({
+    PageCursorDto? cursor,
+    int limit = 30,
+  }) async => CursorPageDto(
+    items: _history.take(limit.clamp(1, 200)).toList(),
+    hasMore: _history.length > limit,
+  );
+
+  @override
+  Future<MutationAckDto> deleteHistory(String id) async {
+    _history.removeWhere((e) => e.id == id);
+    return MutationAckDto(
+      id: id,
+      ok: true,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
+  Future<MutationAckDto> clearHistory() async {
+    _history.clear();
+    return MutationAckDto(
+      id: 'watch_history',
+      ok: true,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
+  Future<String> exportFollowsJson({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async => '[]';
+
+  @override
+  Future<({int imported, int skipped})> importV5FollowsChannel(
+    String jsonPayload, {
+    String taskId = 'import_v5',
+    String? requestId,
+  }) async {
+    _eventController.add(
+      AppEventDto(
+        kind: 'task_progress',
+        progress: ProgressEventDto(
+          taskId: taskId,
+          stage: 'completed',
+          current: 0,
+          total: 0,
+          message: '预览模式跳过导入',
+          done: true,
+        ),
+      ),
+    );
+    return (imported: 0, skipped: 0);
+  }
+
+  @override
+  Future<List<IptvSubscriptionDto>> listIptvSubscriptions({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async => List.unmodifiable(_iptvSubs.values);
+
+  @override
+  Future<MutationAckDto> upsertIptvSubscription(
+    IptvSubscriptionDto subscription,
+  ) async {
+    _iptvSubs[subscription.id] = subscription;
+    return MutationAckDto(
+      id: subscription.id,
+      ok: true,
+      updatedAtMs: subscription.updatedAtMs,
+    );
+  }
+
+  @override
+  Future<MutationAckDto> deleteIptvSubscription(String id) async =>
+      MutationAckDto(
         id: id,
-        ok: true,
+        ok: _iptvSubs.remove(id) != null,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
 
   @override
-  Future<MutationAckDto> clearHistory() async => MutationAckDto(
-        id: 'watch_history',
-        ok: true,
-        updatedAtMs: DateTime.now().millisecondsSinceEpoch,
-      );
+  Future<IptvFetchResultDto> fetchIptvM3u(
+    String url, {
+    String? etag,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    String? requestId,
+  }) async => const IptvFetchResultDto(notModified: false, channels: []);
+
+  @override
+  Future<List<IptvChannelDto>> parseM3uFiltered(
+    String content, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async => const [];
+
+  @override
+  Future<({EpgProgrammeDto? now, EpgProgrammeDto? next})> parseXmltvNowNext(
+    String xml,
+    String channelId,
+    int nowKey,
+  ) async => (now: null, next: null);
 
   @override
   Future<List<PluginRecordDto>> listPlugins({
     bool includePrivate = false,
     bool isTvMode = false,
-  }) async =>
-      List.unmodifiable(_plugins.values);
+  }) async => List.unmodifiable(_plugins.values);
 
   @override
-  Future<MutationAckDto> setPluginEnabled(String id, bool enabled) async {
+  Future<List<PluginRecordDto>> loadPluginsFromStore({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final allow = (policy?.allowNsfw ?? false) && !isTvMode;
+    return _plugins.values
+        .where((p) => allow || p.contentRating != ContentRating.nsfw)
+        .toList();
+  }
+
+  @override
+  Future<PluginRecordDto> installPluginBundle(
+    String manifestJson,
+    Uint8List scriptBytes, {
+    List<String> trustedPubkeysHex = const [],
+    bool allowUnsignedLocalDev = false,
+    String? sourceUrl,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final rec = PluginRecordDto(
+      id: 'stub_plugin',
+      name: 'Stub Plugin',
+      version: '0.1.0',
+      sha256Hex: '',
+      enabled: true,
+      sourceUrl: sourceUrl,
+      manifestJson: manifestJson,
+      scriptSource: utf8.decode(scriptBytes, allowMalformed: true),
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    _plugins[rec.id] = rec;
+    return rec;
+  }
+
+  @override
+  Future<MutationAckDto> upsertPlugin(
+    PluginRecordDto plugin, {
+    ContentRating contentRating = ContentRating.general,
+  }) async {
+    _plugins[plugin.id] = plugin;
+    return MutationAckDto(
+      id: plugin.id,
+      ok: true,
+      updatedAtMs: plugin.updatedAtMs,
+    );
+  }
+
+  @override
+  Future<MutationAckDto> setPluginEnabled(
+    String id,
+    bool enabled, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
     final prev = _plugins[id];
     if (prev != null) {
       _plugins[id] = PluginRecordDto(
@@ -751,6 +1212,10 @@ class StubPrismCoreClient implements PrismCoreClient {
         sha256Hex: prev.sha256Hex,
         enabled: enabled,
         sourceUrl: prev.sourceUrl,
+        contentRating: prev.contentRating,
+        manifestJson: prev.manifestJson,
+        scriptSource: prev.scriptSource,
+        authSpec: prev.authSpec,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
     }
@@ -762,10 +1227,47 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<MutationAckDto> deletePlugin(String id) async => MutationAckDto(
+    id: id,
+    ok: _plugins.remove(id) != null,
+    updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+  );
+
+  @override
+  Future<String> probePlugin(
+    String manifestJson,
+    Uint8List scriptBytes,
+    String roomId, {
+    List<String> trustedPubkeysHex = const [],
+    bool allowUnsignedLocalDev = false,
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    String? requestId,
+  }) async => '{}';
+
+  @override
+  Future<PlayResolutionDto> fetchPlayResolution(
+    String platformId,
+    String roomId, {
+    String? qualityId,
+    bool includePrivate = false,
+    bool isTvMode = false,
+    String? requestId,
+  }) async => PlayResolutionDto(
+    platformId: platformId,
+    roomId: roomId,
+    appliedQualityId: qualityId ?? 'default',
+    qualities: const [],
+    lines: const [],
+  );
+
+  @override
   Future<StreamSessionLeaseDto> openStreamSession(
     String platformId,
     String roomId, {
     String? qualityId,
+    bool includePrivate = false,
+    bool isTvMode = false,
   }) async {
     final id = _nextId++;
     _openLeases.add(id);
@@ -787,6 +1289,9 @@ class StubPrismCoreClient implements PrismCoreClient {
       _openLeases.contains(handleId);
 
   @override
+  Future<String?> streamSessionLastError(int handleId) async => null;
+
+  @override
   Future<bool> closeStreamSession(int handleId) async =>
       _openLeases.remove(handleId);
 
@@ -796,8 +1301,7 @@ class StubPrismCoreClient implements PrismCoreClient {
     int chatCap = 512,
     int priorityCap = 128,
     int dedupWindow = 256,
-  }) async =>
-      _nextId++;
+  }) async => _nextId++;
 
   @override
   Future<String> registerRelaySession({
@@ -806,6 +1310,7 @@ class StubPrismCoreClient implements PrismCoreClient {
     required String site,
     required bool isFlv,
     String? authToken,
+    Map<String, String> headers = const {},
   }) async {
     final suffix = (authToken != null && authToken.isNotEmpty)
         ? '?token=$authToken'
@@ -824,14 +1329,14 @@ class StubPrismCoreClient implements PrismCoreClient {
     Map<String, String> headers = const {},
     String? authToken,
     int? stallTimeoutMs,
-  }) =>
-      registerRelaySession(
-        sessionId: sessionId,
-        upstreamUrl: upstreamUrl,
-        site: site,
-        isFlv: isFlv,
-        authToken: authToken,
-      );
+  }) => registerRelaySession(
+    sessionId: sessionId,
+    upstreamUrl: upstreamUrl,
+    site: site,
+    isFlv: isFlv,
+    authToken: authToken,
+    headers: headers,
+  );
 
   @override
   Future<String> registerRelayWithConfig(RelayRegisterRequestDto request) =>
@@ -841,7 +1346,11 @@ class StubPrismCoreClient implements PrismCoreClient {
         site: request.site,
         isFlv: request.isFlv,
         authToken: request.authToken,
+        headers: request.headers,
       );
+
+  @override
+  Future<bool> relayUnregisterSession(String sessionId) async => true;
 
   @override
   Future<List<String>> listActiveRecordings() async =>
@@ -871,14 +1380,17 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<bool> isRelayRecording(String sessionId) async =>
+      _recordingSessions.contains(sessionId);
+
+  @override
   Future<int> connectLiveDanmaku(
     String platformId,
     String roomId, {
     int chatCap = 512,
     int priorityCap = 128,
     int dedupWindow = 256,
-  }) async =>
-      _nextId++;
+  }) async => _nextId++;
 
   @override
   Future<bool> closeDanmakuSession(int sessionId) async => true;
@@ -890,6 +1402,12 @@ class StubPrismCoreClient implements PrismCoreClient {
   List<DanmakuItem> drainDanmakuFrame(int sessionId, {int maxBatch = 6}) {
     return const <DanmakuItem>[];
   }
+
+  @override
+  Future<List<DanmakuItem>> decodeDanmakuPacket(
+    String platformId,
+    Uint8List packet,
+  ) async => const [];
 
   @override
   Future<void> configureAuthVault(String dbPath, String masterKeyHex) async {}
@@ -942,6 +1460,18 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<AuthSessionStatus> getAuthStatus(
+    String platformId, {
+    String? profileId,
+  }) async {
+    final norm = platformId.trim().toLowerCase();
+    final prof = (profileId == null || profileId.trim().isEmpty)
+        ? 'default'
+        : profileId.trim();
+    return _sessions['$norm::$prof']?.status ?? AuthSessionStatus.missing;
+  }
+
+  @override
   Future<AuthChallengeDto> getAuthChallenge(
     String platformId,
     String reason,
@@ -970,6 +1500,13 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<Map<String, Object?>> resolveScenePreset(
+    String category, {
+    List<String> tags = const [],
+    AspectProfile aspect = AspectProfile.auto,
+  }) async => const {};
+
+  @override
   Future<({int imported, int skipped})> importV5FollowsJson(
     String jsonPayload, {
     String? dbPath,
@@ -985,6 +1522,5 @@ class StubPrismCoreClient implements PrismCoreClient {
     bool allowUnsignedLocalDev = false,
     bool allowPrivate = false,
     bool isTvMode = false,
-  }) async =>
-      allowUnsignedLocalDev && scriptBytes.isNotEmpty;
+  }) async => allowUnsignedLocalDev && scriptBytes.isNotEmpty;
 }

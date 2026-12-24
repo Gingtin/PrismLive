@@ -161,6 +161,10 @@ pub struct PluginRecord {
     pub enabled: bool,
     pub source_url: Option<String>,
     pub content_rating: ContentRating,
+    #[serde(default)]
+    pub manifest_json: String,
+    #[serde(default)]
+    pub script_source: String,
     pub updated_at_ms: i64,
 }
 
@@ -353,12 +357,33 @@ impl PrismStore {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 source_url TEXT,
                 content_rating_json TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '',
+                script_source TEXT NOT NULL DEFAULT '',
                 updated_at_ms INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_plugins_updated
                 ON plugins (updated_at_ms DESC, id ASC);",
         )
         .map_err(db_err)?;
+
+        // Lossless migration: add manifest_json / script_source columns on older plugins tables.
+        for col in ["manifest_json", "script_source"] {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM pragma_table_info('plugins') WHERE name = ?1",
+                    params![col],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if exists.is_none() {
+                conn.execute(
+                    &format!("ALTER TABLE plugins ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
+                    [],
+                )
+                .map_err(db_err)?;
+            }
+        }
 
         // Lossless v2 -> v3 migration: convert legacy INTEGER watch_history.id to TEXT UUID/ULID key.
         let id_col_type: Option<String> = conn
@@ -1348,8 +1373,9 @@ impl PrismStore {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO plugins (
-                id, name, version, sha256_hex, enabled, source_url, content_rating_json, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                id, name, version, sha256_hex, enabled, source_url, content_rating_json,
+                manifest_json, script_source, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 version = excluded.version,
@@ -1357,6 +1383,8 @@ impl PrismStore {
                 enabled = excluded.enabled,
                 source_url = excluded.source_url,
                 content_rating_json = excluded.content_rating_json,
+                manifest_json = excluded.manifest_json,
+                script_source = excluded.script_source,
                 updated_at_ms = excluded.updated_at_ms",
             params![
                 plugin.id,
@@ -1366,6 +1394,8 @@ impl PrismStore {
                 i64::from(plugin.enabled),
                 plugin.source_url,
                 rating_json,
+                plugin.manifest_json,
+                plugin.script_source,
                 plugin.updated_at_ms
             ],
         )
@@ -1401,7 +1431,8 @@ impl PrismStore {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare_cached(
-                "SELECT id, name, version, sha256_hex, enabled, source_url, content_rating_json, updated_at_ms
+                "SELECT id, name, version, sha256_hex, enabled, source_url, content_rating_json,
+                        manifest_json, script_source, updated_at_ms
                  FROM plugins ORDER BY updated_at_ms DESC, id ASC",
             )
             .map_err(db_err)?;
@@ -1415,14 +1446,26 @@ impl PrismStore {
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, i64>(9)?,
                 ))
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, name, version, sha256_hex, enabled, source_url, rating_json, updated_at_ms) =
-                row.map_err(db_err)?;
+            let (
+                id,
+                name,
+                version,
+                sha256_hex,
+                enabled,
+                source_url,
+                rating_json,
+                manifest_json,
+                script_source,
+                updated_at_ms,
+            ) = row.map_err(db_err)?;
             let content_rating: ContentRating =
                 serde_json::from_str(&rating_json).map_err(json_err)?;
             if !policy.allows(content_rating, is_tv_mode) {
@@ -1436,6 +1479,8 @@ impl PrismStore {
                 enabled: enabled != 0,
                 source_url,
                 content_rating,
+                manifest_json,
+                script_source,
                 updated_at_ms,
             });
         }
@@ -1952,6 +1997,8 @@ mod tests {
                 enabled: true,
                 source_url: Some("https://example.com/plugin.json".to_string()),
                 content_rating: ContentRating::General,
+                manifest_json: r#"{"id":"demo.public"}"#.to_string(),
+                script_source: "globalThis.getRoomInfo = (r) => ({title: r});".to_string(),
                 updated_at_ms: 100,
             })
             .unwrap();
@@ -1964,10 +2011,15 @@ mod tests {
                 enabled: true,
                 source_url: None,
                 content_rating: ContentRating::Nsfw,
+                manifest_json: String::new(),
+                script_source: String::new(),
                 updated_at_ms: 200,
             })
             .unwrap();
-        assert_eq!(store.list_plugin_records(&policy, false).unwrap().len(), 1);
+        let pub_plugins = store.list_plugin_records(&policy, false).unwrap();
+        assert_eq!(pub_plugins.len(), 1);
+        assert_eq!(pub_plugins[0].manifest_json, r#"{"id":"demo.public"}"#);
+        assert!(!pub_plugins[0].script_source.is_empty());
         assert!(
             store
                 .set_plugin_enabled_ack("demo.public", false)

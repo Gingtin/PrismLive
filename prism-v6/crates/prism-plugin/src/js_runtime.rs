@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prism_core_types::{
-    AspectProfile, ContentDomain, ContentRating, PlayLine, PlayQuality, PlayResolution, PrismError,
-    PrismResult, RoomSnapshot, StreamFormat,
+    AspectProfile, ContentDomain, ContentRating, LiveRoomPage, PlayLine, PlayQuality,
+    PlayResolution, PrismError, PrismResult, RoomSnapshot, StreamFormat,
 };
 use prism_net::tls_client::{NetworkMode, StealthTlsClient};
 use reqwest::Method;
@@ -73,6 +73,10 @@ enum JsCmd {
         plugin: Box<VerifiedPlugin>,
         reply: Sender<PrismResult<()>>,
     },
+    Unregister {
+        plugin_id: String,
+        reply: Sender<bool>,
+    },
     List {
         reply: Sender<Vec<PluginManifest>>,
     },
@@ -125,6 +129,21 @@ impl JsPluginRuntime {
             .map_err(|_| PrismError::Plugin("QuickJS register timed out".to_string()))?
     }
 
+    pub fn unregister(&self, plugin_id: &str) -> bool {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(JsCmd::Unregister {
+                plugin_id: plugin_id.to_string(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.recv_timeout(self.caller_timeout).unwrap_or(false)
+    }
+
     pub fn list_loaded(&self) -> PrismResult<Vec<PluginManifest>> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
@@ -162,27 +181,18 @@ impl JsPluginRuntime {
             .map_err(|_| PrismError::Plugin("QuickJS execution timed out".to_string()))?
     }
 
-    /// Calls `globalThis.getRoomInfo(roomId)` inside the verified plugin script.
-    pub fn fetch_room_info(&self, plugin_id: &str, room_id: &str) -> PrismResult<RoomSnapshot> {
-        self.fetch_room_info_with_cookie(plugin_id, room_id, None)
-    }
-
-    pub fn fetch_room_info_with_cookie(
-        &self,
+    fn parse_room_object(
         plugin_id: &str,
-        room_id: &str,
-        session_cookie: Option<&str>,
-    ) -> PrismResult<RoomSnapshot> {
-        let arg = serde_json::to_string(room_id)
-            .map_err(|e| PrismError::InvalidArgument(e.to_string()))?;
-        let val = self.call_json_with_cookie(
-            plugin_id,
-            &format!("globalThis.getRoomInfo({arg})"),
-            session_cookie,
-        )?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| PrismError::Plugin("getRoomInfo must return an object".to_string()))?;
+        fallback_room_id: &str,
+        obj: &serde_json::Map<String, Value>,
+    ) -> RoomSnapshot {
+        let room_id = obj
+            .get("room_id")
+            .or_else(|| obj.get("roomId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_room_id)
+            .to_string();
         let title = obj
             .get("title")
             .and_then(Value::as_str)
@@ -192,7 +202,7 @@ impl JsPluginRuntime {
             .get("creator_name")
             .or_else(|| obj.get("creatorName"))
             .and_then(Value::as_str)
-            .unwrap_or(room_id)
+            .unwrap_or(&room_id)
             .to_string();
         let cover_url = obj
             .get("cover_url")
@@ -226,9 +236,9 @@ impl JsPluginRuntime {
             })
             .unwrap_or_default();
 
-        Ok(RoomSnapshot {
+        RoomSnapshot {
             platform_id: plugin_id.to_string(),
-            room_id: room_id.to_string(),
+            room_id,
             title,
             creator_name,
             cover_url,
@@ -242,7 +252,93 @@ impl JsPluginRuntime {
             content_rating,
             tags,
             metadata: BTreeMap::new(),
-        })
+        }
+    }
+
+    /// Calls `globalThis.getRoomInfo(roomId)` inside the verified plugin script.
+    pub fn fetch_room_info(&self, plugin_id: &str, room_id: &str) -> PrismResult<RoomSnapshot> {
+        self.fetch_room_info_with_cookie(plugin_id, room_id, None)
+    }
+
+    pub fn fetch_room_info_with_cookie(
+        &self,
+        plugin_id: &str,
+        room_id: &str,
+        session_cookie: Option<&str>,
+    ) -> PrismResult<RoomSnapshot> {
+        let arg = serde_json::to_string(room_id)
+            .map_err(|e| PrismError::InvalidArgument(e.to_string()))?;
+        let val = self.call_json_with_cookie(
+            plugin_id,
+            &format!("globalThis.getRoomInfo({arg})"),
+            session_cookie,
+        )?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| PrismError::Plugin("getRoomInfo must return an object".to_string()))?;
+        Ok(Self::parse_room_object(plugin_id, room_id, obj))
+    }
+
+    fn parse_room_page(plugin_id: &str, val: Value) -> LiveRoomPage {
+        let Some(obj) = val.as_object() else {
+            return LiveRoomPage {
+                rooms: vec![],
+                has_more: false,
+            };
+        };
+        let rooms = obj
+            .get("rooms")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let m = item.as_object()?;
+                        let rid = m
+                            .get("room_id")
+                            .or_else(|| m.get("roomId"))
+                            .and_then(Value::as_str)?;
+                        Some(Self::parse_room_object(plugin_id, rid, m))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_more = obj
+            .get("has_more")
+            .or_else(|| obj.get("hasMore"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        LiveRoomPage { rooms, has_more }
+    }
+
+    /// Calls optional `globalThis.getPopular(page)` inside the verified plugin script.
+    pub fn fetch_popular_with_cookie(
+        &self,
+        plugin_id: &str,
+        page: u32,
+        session_cookie: Option<&str>,
+    ) -> PrismResult<LiveRoomPage> {
+        let expr = format!(
+            "(typeof globalThis.getPopular === 'function' ? globalThis.getPopular({page}) : {{ rooms: [], has_more: false }})"
+        );
+        let val = self.call_json_with_cookie(plugin_id, &expr, session_cookie)?;
+        Ok(Self::parse_room_page(plugin_id, val))
+    }
+
+    /// Calls optional `globalThis.searchRooms(keyword, page)` inside the verified plugin script.
+    pub fn search_rooms_with_cookie(
+        &self,
+        plugin_id: &str,
+        keyword: &str,
+        page: u32,
+        session_cookie: Option<&str>,
+    ) -> PrismResult<LiveRoomPage> {
+        let kw = serde_json::to_string(keyword)
+            .map_err(|e| PrismError::InvalidArgument(e.to_string()))?;
+        let expr = format!(
+            "(typeof globalThis.searchRooms === 'function' ? globalThis.searchRooms({kw}, {page}) : {{ rooms: [], has_more: false }})"
+        );
+        let val = self.call_json_with_cookie(plugin_id, &expr, session_cookie)?;
+        Ok(Self::parse_room_page(plugin_id, val))
     }
 
     /// Calls `globalThis.getPlayResolution(roomId)` inside the verified plugin script.
@@ -395,6 +491,10 @@ fn event_loop(
             JsCmd::Register { plugin, reply } => {
                 loaded.insert(plugin.manifest.id.clone(), *plugin);
                 let _ = reply.send(Ok(()));
+            }
+            JsCmd::Unregister { plugin_id, reply } => {
+                let removed = loaded.remove(&plugin_id).is_some();
+                let _ = reply.send(removed);
             }
             JsCmd::List { reply } => {
                 let list = loaded.values().map(|p| p.manifest.clone()).collect();

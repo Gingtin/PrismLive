@@ -32,6 +32,9 @@ class PrismShell extends StatefulWidget {
     this.onAestheticChanged,
     this.onDynamicSeedChanged,
     this.client,
+    this.coreVersion,
+    this.appFilesDir,
+    this.nativeConnected = false,
     this.animateArtwork = true,
   });
 
@@ -41,13 +44,16 @@ class PrismShell extends StatefulWidget {
   final ValueChanged<PrismAesthetic>? onAestheticChanged;
   final ValueChanged<Color>? onDynamicSeedChanged;
   final PrismCoreClient? client;
+  final String? coreVersion;
+  final String? appFilesDir;
+  final bool nativeConnected;
   final bool animateArtwork;
 
   @override
   State<PrismShell> createState() => _PrismShellState();
 }
 
-class _PrismShellState extends State<PrismShell> {
+class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
   late final PrismCoreClient _client;
   late final MultiViewController _multiView;
   StreamSubscription<AppEventDto>? _eventSub;
@@ -104,98 +110,102 @@ class _PrismShellState extends State<PrismShell> {
   ];
 
   static List<LiveCardItem> _buildSeedFeed() => const [
-        LiveCardItem(
-          platformId: 'huya',
-          roomId: '660000',
-          platformLabel: 'HUYA',
-          title: '川西贡嘎雪山 · 银河星空慢直播',
-          creatorName: '阿远在路上',
-          domain: ContentDomainKind.travelOutdoor,
-          aspect: AspectProfile.landscape16x9,
-          viewerLabel: '1.8万',
-          specBadge: '4K HDR',
-          accentColorValue: 0xFF38BDF8,
-          scene: ArtworkScene.auroraMountain,
-        ),
-        LiveCardItem(
-          platformId: 'douyin',
-          roomId: '80017709309',
-          platformLabel: 'DOUYIN',
-          title: '现代舞排练厅 · 竖屏原画直拍',
-          creatorName: '舞者清欢',
-          domain: ContentDomainKind.danceStage,
-          aspect: AspectProfile.portrait9x16,
-          viewerLabel: '2.4万',
-          specBadge: '9:16 原画',
-          accentColorValue: 0xFFF43F5E,
-          scene: ArtworkScene.verticalSilk,
-        ),
-        LiveCardItem(
-          platformId: 'bilibili',
-          roomId: '21452505',
-          platformLabel: 'BILIBILI',
-          title: '深夜黑胶与木吉他不插电夜演',
-          creatorName: '民谣拾光',
-          domain: ContentDomainKind.musicPerformance,
-          aspect: AspectProfile.landscape16x9,
-          viewerLabel: '9.6千',
-          specBadge: 'Hi-Fi 无损',
-          accentColorValue: 0xFFF59E0B,
-          scene: ArtworkScene.vinylSpotlight,
-        ),
-        LiveCardItem(
-          platformId: 'twitch',
-          roomId: 'vct_main',
-          platformLabel: 'TWITCH',
-          title: '全球冠军赛总决赛 · 官方主舞台',
-          creatorName: 'VCT 赛事台',
-          domain: ContentDomainKind.gamingEsports,
-          aspect: AspectProfile.landscape16x9,
-          viewerLabel: '8.2万',
-          specBadge: '60fps',
-          accentColorValue: 0xFFA855F7,
-          scene: ArtworkScene.esportsArena,
-        ),
-        LiveCardItem(
-          platformId: 'youtube',
-          roomId: 'alps_rail',
-          platformLabel: 'YOUTUBE',
-          title: '伯尔尼纳快车 · 24h 阿尔卑斯实景',
-          creatorName: 'Alpine Live',
-          domain: ContentDomainKind.slowLive,
-          aspect: AspectProfile.landscape16x9,
-          viewerLabel: '4.1千',
-          specBadge: '慢直播',
-          accentColorValue: 0xFF06B6D4,
-          scene: ArtworkScene.alpineRail,
-        ),
-        LiveCardItem(
-          platformId: 'vault',
-          roomId: 'priv_01',
-          platformLabel: 'VAULT',
-          title: '专属私密加密频道 · 防窥保护流',
-          creatorName: 'Private Studio',
-          domain: ContentDomainKind.custom,
-          aspect: AspectProfile.landscape16x9,
-          contentRating: ContentRating.nsfw,
-          viewerLabel: '3.1千',
-          specBadge: '加密隔离',
-          accentColorValue: 0xFFEAB308,
-          scene: ArtworkScene.privateVault,
-        ),
-      ];
+    LiveCardItem(
+      platformId: 'huya',
+      roomId: '660000',
+      platformLabel: 'HUYA',
+      title: '川西贡嘎雪山 · 银河星空慢直播',
+      creatorName: '阿远在路上',
+      domain: ContentDomainKind.travelOutdoor,
+      aspect: AspectProfile.landscape16x9,
+      viewerLabel: '1.8万',
+      specBadge: '4K HDR',
+      accentColorValue: 0xFF38BDF8,
+      scene: ArtworkScene.auroraMountain,
+    ),
+    LiveCardItem(
+      platformId: 'douyin',
+      roomId: '80017709309',
+      platformLabel: 'DOUYIN',
+      title: '现代舞排练厅 · 竖屏原画直拍',
+      creatorName: '舞者清欢',
+      domain: ContentDomainKind.danceStage,
+      aspect: AspectProfile.portrait9x16,
+      viewerLabel: '2.4万',
+      specBadge: '9:16 原画',
+      accentColorValue: 0xFFF43F5E,
+      scene: ArtworkScene.verticalSilk,
+    ),
+    LiveCardItem(
+      platformId: 'bilibili',
+      roomId: '21452505',
+      platformLabel: 'BILIBILI',
+      title: '深夜黑胶与木吉他不插电夜演',
+      creatorName: '民谣拾光',
+      domain: ContentDomainKind.musicPerformance,
+      aspect: AspectProfile.landscape16x9,
+      viewerLabel: '9.6千',
+      specBadge: 'Hi-Fi 无损',
+      accentColorValue: 0xFFF59E0B,
+      scene: ArtworkScene.vinylSpotlight,
+    ),
+    LiveCardItem(
+      platformId: 'twitch',
+      roomId: 'vct_main',
+      platformLabel: 'TWITCH',
+      title: '全球冠军赛总决赛 · 官方主舞台',
+      creatorName: 'VCT 赛事台',
+      domain: ContentDomainKind.gamingEsports,
+      aspect: AspectProfile.landscape16x9,
+      viewerLabel: '8.2万',
+      specBadge: '60fps',
+      accentColorValue: 0xFFA855F7,
+      scene: ArtworkScene.esportsArena,
+    ),
+    LiveCardItem(
+      platformId: 'youtube',
+      roomId: 'alps_rail',
+      platformLabel: 'YOUTUBE',
+      title: '伯尔尼纳快车 · 24h 阿尔卑斯实景',
+      creatorName: 'Alpine Live',
+      domain: ContentDomainKind.slowLive,
+      aspect: AspectProfile.landscape16x9,
+      viewerLabel: '4.1千',
+      specBadge: '慢直播',
+      accentColorValue: 0xFF06B6D4,
+      scene: ArtworkScene.alpineRail,
+    ),
+    LiveCardItem(
+      platformId: 'vault',
+      roomId: 'priv_01',
+      platformLabel: 'VAULT',
+      title: '专属私密加密频道 · 防窥保护流',
+      creatorName: 'Private Studio',
+      domain: ContentDomainKind.custom,
+      aspect: AspectProfile.landscape16x9,
+      contentRating: ContentRating.nsfw,
+      viewerLabel: '3.1千',
+      specBadge: '加密隔离',
+      accentColorValue: 0xFFEAB308,
+      scene: ArtworkScene.privateVault,
+    ),
+  ];
 
   String _cardKey(LiveCardItem item) => '${item.platformId}:${item.roomId}';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _client = widget.client ?? StubPrismCoreClient();
     _feed = _buildSeedFeed();
     _activeRoom = _feed.first;
-    _multiView = MultiViewController(initialSlots: [_feed[3], _feed[0], _feed[2]]);
+    _multiView = MultiViewController(
+      initialSlots: [_feed[3], _feed[0], _feed[2]],
+    );
     _eventSub = _client.events().listen((ev) {
-      if (ev.progress != null && mounted) {
+      if (!mounted) return;
+      if (ev.progress != null) {
         final pr = ev.progress!;
         setState(() {
           _probeProgress = pr.done || pr.total == 0
@@ -203,11 +213,159 @@ class _PrismShellState extends State<PrismShell> {
               : (pr.current / pr.total).clamp(0.0, 1.0);
         });
       }
+      if (ev.kind == 'live_status_delta') {
+        final pid = ev.payload['platform_id']?.toString() ?? '';
+        final rid = ev.payload['room_id']?.toString() ?? '';
+        final isLive = ev.payload['is_live'] as bool? ?? false;
+        final title = ev.payload['title']?.toString() ?? '';
+        final viewers = (ev.payload['viewer_count'] as num?)?.toInt() ?? 0;
+        setState(() {
+          _feed = _feed
+              .map(
+                (item) => item.platformId == pid && item.roomId == rid
+                    ? item.copyWith(
+                        isLive: isLive,
+                        title: title.isNotEmpty ? title : item.title,
+                        viewerLabel: viewers > 0
+                            ? '$viewers'
+                            : item.viewerLabel,
+                      )
+                    : item,
+              )
+              .toList();
+        });
+      } else if (ev.kind == 'recording_state_changed') {
+        unawaited(_refreshRecordings());
+      } else if (ev.kind == 'relay_failover') {
+        final toLine = ev.payload['to_line_id']?.toString() ?? '备用线路';
+        _showNotice('已自动切换至 $toLine');
+      } else if (ev.kind == 'auth_expired') {
+        final plat = ev.payload['platform_id']?.toString() ?? '';
+        _showNotice('$plat 通行证已过期，请前往片库重新验证');
+      }
     });
+    if (widget.nativeConnected) {
+      unawaited(_hydrateFromBackend());
+    }
+  }
+
+  Future<void> _refreshRecordings() async {
+    try {
+      final recs = await _client.listActiveRecordings();
+      if (mounted) setState(() => _activeRecordings = recs);
+    } on Object {
+      // Ignore transient query failure.
+    }
+  }
+
+  Future<void> _hydrateFromBackend() async {
+    try {
+      final savedPolicy = await _client.getContentFilterPolicy();
+      unawaited(
+        _client.loadPluginsFromStore(policy: savedPolicy, isTvMode: _isTvMode),
+      );
+      final followsPage = await _client.listFollowsSummaryPage(
+        includePrivate: savedPolicy.allowNsfw,
+        isTvMode: _isTvMode,
+        limit: 40,
+      );
+      final recs = await _client.listActiveRecordings();
+      if (!mounted) return;
+      setState(() {
+        _policy = savedPolicy;
+        _activeRecordings = recs;
+      });
+
+      final merged = <LiveCardItem>[];
+      final seen = <String>{};
+      for (final f in followsPage.items) {
+        final key = '${f.platformId}:${f.roomId}';
+        if (!seen.add(key)) continue;
+        merged.add(
+          LiveCardItem(
+            platformId: f.platformId,
+            roomId: f.roomId,
+            platformLabel: f.platformId.toUpperCase(),
+            title: f.title.isEmpty ? '${f.platformId}:${f.roomId}' : f.title,
+            creatorName: f.creatorName.isEmpty ? f.roomId : f.creatorName,
+            domain: ContentDomainKind.custom,
+            aspect: AspectProfile.landscape16x9,
+            isFollowed: true,
+          ),
+        );
+      }
+
+      // Pull fresh live popular rooms across core fast platforms in parallel.
+      final results = await Future.wait(
+        const ['bilibili', 'douyu', 'huya'].map(
+          (pid) => _client
+              .fetchPopular(pid, page: 1, pageSize: 8, requestId: 'boot_$pid')
+              .then<LiveRoomPageDto?>((v) => v)
+              .catchError((_) => null),
+        ),
+      );
+      for (final page in results) {
+        if (page == null) continue;
+        for (final r in page.rooms.take(4)) {
+          final key = '${r.platformId}:${r.roomId}';
+          if (!seen.add(key)) continue;
+          final viewers =
+              r.metadata['viewer_count'] ?? r.metadata['online'] ?? '';
+          merged.add(
+            LiveCardItem(
+              platformId: r.platformId,
+              roomId: r.roomId,
+              platformLabel: r.platformId.toUpperCase(),
+              title: r.title.isEmpty ? '${r.platformId}:${r.roomId}' : r.title,
+              creatorName: r.creatorName.isEmpty ? r.roomId : r.creatorName,
+              domain: ContentDomainKind.custom,
+              aspect: AspectProfile.landscape16x9,
+              isLive: r.isLive,
+              viewerLabel: viewers.isEmpty ? 'LIVE' : viewers,
+              specBadge: r.isLive ? '原画直连' : '离线',
+              coverUrl: r.coverUrl,
+              isFollowed: false,
+            ),
+          );
+        }
+      }
+
+      if (!mounted || merged.isEmpty) return;
+      setState(() {
+        _feed = merged;
+        if (!_stageOpen) _activeRoom = merged.first;
+      });
+      if (followsPage.items.isNotEmpty) {
+        unawaited(
+          _client.checkLiveBatch(
+            followsPage.items
+                .take(12)
+                .map(
+                  (f) =>
+                      FollowRefDto(platformId: f.platformId, roomId: f.roomId),
+                )
+                .toList(),
+            requestId: 'boot_probe',
+          ),
+        );
+      }
+    } on Object {
+      // Keep seed preview feed if offline.
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      unawaited(_client.onAppPause());
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(_client.onAppResume());
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _eventSub?.cancel();
     _noticeTimer?.cancel();
     _probeTimer?.cancel();
@@ -255,7 +413,8 @@ class _PrismShellState extends State<PrismShell> {
     HapticFeedback.selectionClick();
     setState(() {
       _activeRoom = item;
-      _stageMode = mode ??
+      _stageMode =
+          mode ??
           (item.aspect == AspectProfile.portrait9x16
               ? StageLayoutMode.vertical
               : StageLayoutMode.cinema);
@@ -276,44 +435,64 @@ class _PrismShellState extends State<PrismShell> {
 
   void _toggleFollow(LiveCardItem target) {
     final key = _cardKey(target);
-    setState(() {
-      _feed = _feed
-          .map((item) => _cardKey(item) == key
-              ? item.copyWith(isFollowed: !item.isFollowed)
-              : item)
-          .toList();
-      if (_cardKey(_activeRoom) == key) {
-        _activeRoom = _activeRoom.copyWith(isFollowed: !_activeRoom.isFollowed);
-      }
-    });
-    final nowFollowed = !target.isFollowed;
-    if (nowFollowed) {
-      _client.upsertFollow(
-        FollowSummaryDto(
-          platformId: target.platformId,
-          roomId: target.roomId,
-          creatorName: target.creatorName,
-          title: target.title,
-          followedAtMs: DateTime.now().millisecondsSinceEpoch,
-        ),
-      );
-      _showNotice('已关注 ${target.creatorName}');
-    } else {
-      _client.removeFollow(target.platformId, target.roomId);
-      _showNotice('已取消关注 · 可随时恢复');
+    final prevFollowed = target.isFollowed;
+    final nowFollowed = !prevFollowed;
+
+    void applyState(bool followed) {
+      if (!mounted) return;
+      setState(() {
+        _feed = _feed
+            .map(
+              (item) => _cardKey(item) == key
+                  ? item.copyWith(isFollowed: followed)
+                  : item,
+            )
+            .toList();
+        if (_cardKey(_activeRoom) == key) {
+          _activeRoom = _activeRoom.copyWith(isFollowed: followed);
+        }
+      });
     }
+
+    applyState(nowFollowed);
+    final fut = nowFollowed
+        ? _client.upsertFollow(
+            FollowSummaryDto(
+              platformId: target.platformId,
+              roomId: target.roomId,
+              creatorName: target.creatorName,
+              title: target.title,
+              followedAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+            domain: target.domain,
+            aspect: target.aspect,
+            contentRating: target.contentRating,
+          )
+        : _client.removeFollow(target.platformId, target.roomId);
+
+    fut
+        .then((_) {
+          _showNotice(nowFollowed ? '已关注 ${target.creatorName}' : '已取消关注');
+        })
+        .catchError((Object e) {
+          // Optimistic rollback on failure.
+          applyState(prevFollowed);
+          _showNotice('操作失败已回滚：$e');
+        });
   }
 
   void _lockPrivateSpaceNow() {
     HapticFeedback.mediumImpact();
+    final nextPolicy = _policy.copyWith(allowNsfw: false);
     setState(() {
-      _policy = _policy.copyWith(allowNsfw: false);
+      _policy = nextPolicy;
       if (_selectedSpaceId == 'private') _selectedSpaceId = 'all';
       if (_activeRoom.contentRating == ContentRating.nsfw) {
         _stageOpen = false;
         _activeRoom = _feed.first;
       }
     });
+    unawaited(_client.setContentFilterPolicy(nextPolicy));
     _showNotice('私密空间已清屏锁定');
   }
 
@@ -393,7 +572,10 @@ class _PrismShellState extends State<PrismShell> {
                         style: TextStyle(color: p.textPrimary, fontSize: 13.5),
                         decoration: InputDecoration(
                           hintText: '搜索主播，或粘贴 34 站分享链接...',
-                          hintStyle: TextStyle(color: p.textMuted, fontSize: 13),
+                          hintStyle: TextStyle(
+                            color: p.textMuted,
+                            fontSize: 13,
+                          ),
                           prefixIcon: Icon(
                             Icons.search_rounded,
                             color: p.textMuted,
@@ -435,10 +617,78 @@ class _PrismShellState extends State<PrismShell> {
                     const SizedBox(width: 8),
                     ExpressivePressable(
                       pressedScale: 0.92,
-                      onTap: () {
+                      onTap: () async {
+                        final raw = ctrl.text.trim();
                         Navigator.of(ctx).pop();
-                        _openRoom(_feed[2]);
-                        _showNotice('已秒级解析链接并起播');
+                        if (raw.isEmpty) {
+                          _showNotice('请输入关键词、roomId 或直播链接');
+                          return;
+                        }
+                        final resolved = await _client.resolveLiveInput(raw);
+                        if (!mounted) return;
+                        if (resolved != null) {
+                          RoomSummary? detail;
+                          try {
+                            detail = await _client.fetchRoomDetail(
+                              resolved.platformId,
+                              resolved.roomId,
+                              requestId: 'omni_resolve',
+                            );
+                          } on Object {
+                            detail = null;
+                          }
+                          if (!mounted) return;
+                          _openRoom(
+                            LiveCardItem(
+                              platformId: resolved.platformId,
+                              roomId: resolved.roomId,
+                              platformLabel: resolved.platformId.toUpperCase(),
+                              title: detail?.title.isNotEmpty == true
+                                  ? detail!.title
+                                  : '${resolved.platformId}:${resolved.roomId}',
+                              creatorName:
+                                  detail?.creatorName.isNotEmpty == true
+                                  ? detail!.creatorName
+                                  : resolved.roomId,
+                              domain: ContentDomainKind.custom,
+                              aspect: AspectProfile.landscape16x9,
+                              isLive: detail?.isLive ?? true,
+                              coverUrl: detail?.coverUrl,
+                              isFollowed: false,
+                            ),
+                          );
+                          return;
+                        }
+                        try {
+                          final page = await _client.searchRooms(
+                            'bilibili',
+                            raw,
+                            includePrivate: _policy.allowNsfw,
+                            requestId: 'omni_search',
+                          );
+                          if (!mounted) return;
+                          if (page.rooms.isNotEmpty) {
+                            final r = page.rooms.first;
+                            _openRoom(
+                              LiveCardItem(
+                                platformId: r.platformId,
+                                roomId: r.roomId,
+                                platformLabel: r.platformId.toUpperCase(),
+                                title: r.title,
+                                creatorName: r.creatorName,
+                                domain: ContentDomainKind.custom,
+                                aspect: AspectProfile.landscape16x9,
+                                isLive: r.isLive,
+                                coverUrl: r.coverUrl,
+                                isFollowed: false,
+                              ),
+                            );
+                          } else {
+                            _showNotice('未找到「$raw」相关直播间');
+                          }
+                        } on Object catch (e) {
+                          _showNotice('检索失败：$e');
+                        }
                       },
                       child: Container(
                         height: 46,
@@ -487,8 +737,9 @@ class _PrismShellState extends State<PrismShell> {
                           ),
                           decoration: BoxDecoration(
                             color: p.pillIdleBg,
-                            borderRadius:
-                                BorderRadius.circular(PrismTheme.pillRadius),
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
                           ),
                           child: Text(
                             chip,
@@ -563,191 +814,218 @@ class _PrismShellState extends State<PrismShell> {
                         index: _selectedTab,
                         children: [
                           _buildHomeView(context, p, isWide: useSideRail),
-                      DiscoverScreen(
-                        rooms: _policyAllowedFeed,
-                        animateArtwork: widget.animateArtwork,
-                        onOpenRoom: _openRoom,
-                        onSelectDomain: (dom) {
-                          final match = _policyAllowedFeed.firstWhere(
-                            (r) => r.domain == dom,
-                            orElse: () => _feed.first,
-                          );
-                          _openRoom(match);
-                        },
-                        onNotify: _showNotice,
-                        onOpenPassport: (plat) {
-                          setState(() => _selectedTab = 2);
-                          _showNotice('请在「片库 → 站点通行证」完成 $plat 登录');
-                        },
-                      ),
-                      SettingsScreen(
-                        policy: _policy,
-                        isTvMode: _isTvMode,
-                        themeMode: widget.themeMode,
-                        aesthetic: widget.aesthetic,
-                        activeRecordings: _activeRecordings,
-                        onThemeModeChanged: widget.onThemeModeChanged,
-                        onAestheticChanged: widget.onAestheticChanged,
-                        onPolicyChanged: (next) => setState(() {
-                          _policy = next;
-                          if (!next.allowNsfw && _selectedSpaceId == 'private') {
-                            _selectedSpaceId = 'all';
-                          }
-                        }),
-                        onTvModePreviewChanged: (v) =>
-                            setState(() => _isTvMode = v),
-                        onOpenChannel: _openRoom,
-                        onTriggerBackupImport: _runStreamingProgressDemo,
-                        onNotify: _showNotice,
-                        onProxyPresetChanged: (preset) {
-                          _client.setNetworkProxy(
-                            preset == NetworkProxyPreset.direct
-                                ? null
-                                : 'http://127.0.0.1:7890',
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-
-            // Top 2px streaming progress hairline
-            if (_probeProgress > 0)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: SafeArea(
-                  bottom: false,
-                  child: SizedBox(
-                    height: 2,
-                    child: LinearProgressIndicator(
-                      value: _probeProgress,
-                      backgroundColor: Colors.transparent,
-                      valueColor: AlwaysStoppedAnimation(p.liveRed),
-                    ),
-                  ),
-                ),
-              ),
-
-            // Soft bottom fade scrim beneath floating dock so scrolled text settles cleanly
-            if (!useSideRail && !_stageOpen)
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                height: 158,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          p.canvas.withValues(alpha: 0.0),
-                          p.canvas.withValues(alpha: 0.72),
-                          p.canvas.withValues(alpha: 0.96),
+                          DiscoverScreen(
+                            client: _client,
+                            includePrivate: _policy.allowNsfw && !_isTvMode,
+                            rooms: _policyAllowedFeed,
+                            animateArtwork: widget.animateArtwork,
+                            onOpenRoom: _openRoom,
+                            onSelectDomain: (dom) {
+                              final match = _policyAllowedFeed.firstWhere(
+                                (r) => r.domain == dom,
+                                orElse: () => _feed.first,
+                              );
+                              _openRoom(match);
+                            },
+                            onNotify: _showNotice,
+                            onOpenPassport: (plat) {
+                              setState(() => _selectedTab = 2);
+                              _showNotice('请在「片库 → 站点通行证」完成 $plat 登录');
+                            },
+                          ),
+                          SettingsScreen(
+                            client: _client,
+                            coreVersion: widget.coreVersion,
+                            nativeConnected: widget.nativeConnected,
+                            policy: _policy,
+                            isTvMode: _isTvMode,
+                            themeMode: widget.themeMode,
+                            aesthetic: widget.aesthetic,
+                            activeRecordings: _activeRecordings,
+                            onThemeModeChanged: widget.onThemeModeChanged,
+                            onAestheticChanged: widget.onAestheticChanged,
+                            onPolicyChanged: (next) {
+                              setState(() {
+                                _policy = next;
+                                if (!next.allowNsfw &&
+                                    _selectedSpaceId == 'private') {
+                                  _selectedSpaceId = 'all';
+                                }
+                              });
+                              unawaited(_client.setContentFilterPolicy(next));
+                              unawaited(
+                                _client.loadPluginsFromStore(
+                                  policy: next,
+                                  isTvMode: _isTvMode,
+                                ),
+                              );
+                            },
+                            onTvModePreviewChanged: (v) {
+                              setState(() => _isTvMode = v);
+                              unawaited(
+                                _client.loadPluginsFromStore(
+                                  policy: _policy,
+                                  isTvMode: v,
+                                ),
+                              );
+                            },
+                            onOpenChannel: _openRoom,
+                            onTriggerBackupImport: _runStreamingProgressDemo,
+                            onNotify: _showNotice,
+                            onProxyPresetChanged: (preset, proxyUrl) {
+                              unawaited(_client.setNetworkProxy(proxyUrl));
+                            },
+                          ),
                         ],
                       ),
                     ),
-                  ),
-                ),
-              ),
-
-            // Docked Dynamic-Island Live Capsule + 3+1 Optical Floating Dock (Mobile)
-            if (!useSideRail && !_stageOpen)
-              Positioned(
-                left: 14,
-                right: 14,
-                bottom: MediaQuery.paddingOf(context).bottom + 12,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_miniVisible) ...[
-                      _DynamicIslandMiniPlayer(
-                        item: _activeRoom,
-                        audioOnly: _miniAudioOnly,
-                        animate: widget.animateArtwork,
-                        onTapOpen: () => _openRoom(_activeRoom),
-                        onToggleAudio: () {
-                          HapticFeedback.selectionClick();
-                          setState(() => _miniAudioOnly = !_miniAudioOnly);
-                          _showNotice(
-                            _miniAudioOnly ? '已切入纯音频省电听播' : '已恢复实时微缩画面',
-                          );
-                        },
-                        onClose: () => setState(() => _miniVisible = false),
-                      ),
-                      const SizedBox(height: 10),
-                    ],
-                    _buildFloatingDock(p),
                   ],
                 ),
-              ),
 
-            // Immersive 3-Mode Live Stage Overlay (keeps single state alive)
-            if (_stageOpen)
-              Positioned.fill(
-                child: PlayerScreen(
-                  item: _activeRoom,
-                  initialMode: _stageMode,
-                  queue: _policyAllowedFeed,
-                  multiViewController: _multiView,
-                  animateArtwork: widget.animateArtwork,
-                  onCollapseToMiniPlayer: _collapseStage,
-                  onToggleFollow: _toggleFollow,
-                  onPlayAudioOnlyCollapse: (item) {
-                    setState(() {
-                      _activeRoom = item;
-                      _stageOpen = false;
-                      _miniVisible = true;
-                      _miniAudioOnly = true;
-                    });
-                    _showNotice('已进入纯音频后台听播');
-                  },
-                  onNotify: _showNotice,
-                ),
-              ),
-
-            // Minimal Dynamic Top Notification Pill
-            if (_notice != null)
-              Positioned(
-                top: MediaQuery.paddingOf(context).top +
-                    (_stageOpen ? 58 : 10),
-                left: 24,
-                right: 24,
-                child: IgnorePointer(
-                  child: Center(
-                    child: PrismOpticalSurface(
-                      color: p.isLight
-                          ? const Color(0xEB09090B)
-                          : const Color(0xEE181822),
-                      radius: PrismTheme.pillRadius,
-                      borderColor: Colors.white.withValues(alpha: 0.16),
-                      elevatedShadow: true,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
-                      ),
-                      child: Text(
-                        _notice!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
+                // Top 2px streaming progress hairline
+                if (_probeProgress > 0)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: SafeArea(
+                      bottom: false,
+                      child: SizedBox(
+                        height: 2,
+                        child: LinearProgressIndicator(
+                          value: _probeProgress,
+                          backgroundColor: Colors.transparent,
+                          valueColor: AlwaysStoppedAnimation(p.liveRed),
                         ),
                       ),
                     ),
                   ),
-                ),
-              ),
-          ],
-        ),
-      );
+
+                // Soft bottom fade scrim beneath floating dock so scrolled text settles cleanly
+                if (!useSideRail && !_stageOpen)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 158,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              p.canvas.withValues(alpha: 0.0),
+                              p.canvas.withValues(alpha: 0.72),
+                              p.canvas.withValues(alpha: 0.96),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                // Docked Dynamic-Island Live Capsule + 3+1 Optical Floating Dock (Mobile)
+                if (!useSideRail && !_stageOpen)
+                  Positioned(
+                    left: 14,
+                    right: 14,
+                    bottom: MediaQuery.paddingOf(context).bottom + 12,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_miniVisible) ...[
+                          _DynamicIslandMiniPlayer(
+                            item: _activeRoom,
+                            audioOnly: _miniAudioOnly,
+                            animate: widget.animateArtwork,
+                            onTapOpen: () => _openRoom(_activeRoom),
+                            onToggleAudio: () {
+                              HapticFeedback.selectionClick();
+                              setState(() => _miniAudioOnly = !_miniAudioOnly);
+                              _showNotice(
+                                _miniAudioOnly ? '已切入纯音频省电听播' : '已恢复实时微缩画面',
+                              );
+                            },
+                            onClose: () => setState(() => _miniVisible = false),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
+                        _buildFloatingDock(p),
+                      ],
+                    ),
+                  ),
+
+                // Immersive 3-Mode Live Stage Overlay (keeps single state alive)
+                if (_stageOpen)
+                  Positioned.fill(
+                    child: PlayerScreen(
+                      key: ValueKey<String>(
+                        '${_activeRoom.platformId}:${_activeRoom.roomId}',
+                      ),
+                      item: _activeRoom,
+                      client: _client,
+                      appFilesDir: widget.appFilesDir,
+                      initialMode: _stageMode,
+                      queue: _policyAllowedFeed,
+                      multiViewController: _multiView,
+                      includePrivate: _policy.allowNsfw && !_isTvMode,
+                      isTvMode: _isTvMode,
+                      animateArtwork: widget.animateArtwork,
+                      onCollapseToMiniPlayer: _collapseStage,
+                      onToggleFollow: _toggleFollow,
+                      onRecordingChanged: _refreshRecordings,
+                      onPlayAudioOnlyCollapse: (item) {
+                        setState(() {
+                          _activeRoom = item;
+                          _stageOpen = false;
+                          _miniVisible = true;
+                          _miniAudioOnly = true;
+                        });
+                        _showNotice('已进入纯音频后台听播');
+                      },
+                      onNotify: _showNotice,
+                    ),
+                  ),
+
+                // Minimal Dynamic Top Notification Pill
+                if (_notice != null)
+                  Positioned(
+                    top:
+                        MediaQuery.paddingOf(context).top +
+                        (_stageOpen ? 58 : 52),
+                    left: 24,
+                    right: 24,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: PrismOpticalSurface(
+                          color: p.isLight
+                              ? const Color(0xEB09090B)
+                              : const Color(0xEE181822),
+                          radius: PrismTheme.pillRadius,
+                          borderColor: Colors.white.withValues(alpha: 0.16),
+                          elevatedShadow: true,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 8,
+                          ),
+                          child: Text(
+                            _notice!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
         },
       ),
     );
@@ -762,7 +1040,12 @@ class _PrismShellState extends State<PrismShell> {
     final hero = pool.isEmpty
         ? _feed.first
         : pool[_heroIndex.clamp(0, pool.length - 1)];
-    final cards = _filteredFeed;
+    final rawCards = _filteredFeed;
+    final cards = (_selectedSpaceId == 'all' && rawCards.length >= 4)
+        ? rawCards
+              .where((c) => _cardKey(c) != _cardKey(hero))
+              .toList(growable: false)
+        : rawCards;
     final topPad = MediaQuery.paddingOf(context).top;
     final privateUnlocked = _policy.allowNsfw && !_isTvMode;
     final visibleSpaces = _spaces
@@ -780,10 +1063,29 @@ class _PrismShellState extends State<PrismShell> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              CinemaStageArtwork(
-                scene: hero.resolvedScene,
-                animate: widget.animateArtwork,
-              ),
+              if (hero.coverUrl != null &&
+                  hero.coverUrl!.startsWith('http') &&
+                  hero.contentRating != ContentRating.nsfw)
+                Image.network(
+                  hero.coverUrl!,
+                  fit: BoxFit.cover,
+                  frameBuilder: (ctx, child, frame, wasSync) =>
+                      wasSync || frame != null
+                      ? child
+                      : CinemaStageArtwork(
+                          scene: hero.resolvedScene,
+                          animate: widget.animateArtwork,
+                        ),
+                  errorBuilder: (_, __, ___) => CinemaStageArtwork(
+                    scene: hero.resolvedScene,
+                    animate: widget.animateArtwork,
+                  ),
+                )
+              else
+                CinemaStageArtwork(
+                  scene: hero.resolvedScene,
+                  animate: widget.animateArtwork,
+                ),
               // Seamless vertical fade into current canvas
               DecoratedBox(
                 decoration: BoxDecoration(
@@ -885,10 +1187,8 @@ class _PrismShellState extends State<PrismShell> {
                         ],
                         ExpressivePressable(
                           pressedScale: 0.90,
-                          onTap: () => _openRoom(
-                            hero,
-                            mode: StageLayoutMode.director,
-                          ),
+                          onTap: () =>
+                              _openRoom(hero, mode: StageLayoutMode.director),
                           child: Semantics(
                             button: true,
                             label: '多画面导播台',
@@ -934,8 +1234,9 @@ class _PrismShellState extends State<PrismShell> {
                           ),
                           decoration: BoxDecoration(
                             color: p.liveRed,
-                            borderRadius:
-                                BorderRadius.circular(PrismTheme.pillRadius),
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
                           ),
                           child: const Row(
                             mainAxisSize: MainAxisSize.min,
@@ -966,8 +1267,9 @@ class _PrismShellState extends State<PrismShell> {
                             ),
                             decoration: BoxDecoration(
                               color: Colors.black.withValues(alpha: 0.44),
-                              borderRadius:
-                                  BorderRadius.circular(PrismTheme.pillRadius),
+                              borderRadius: BorderRadius.circular(
+                                PrismTheme.pillRadius,
+                              ),
                               border: Border.all(
                                 color: Colors.white.withValues(alpha: 0.14),
                               ),
@@ -1020,8 +1322,9 @@ class _PrismShellState extends State<PrismShell> {
                               onTap: () => _openRoom(hero),
                               child: Container(
                                 height: 40,
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 20),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 20,
+                                ),
                                 decoration: BoxDecoration(
                                   color: p.pillActiveBg,
                                   borderRadius: BorderRadius.circular(
@@ -1062,8 +1365,9 @@ class _PrismShellState extends State<PrismShell> {
                               },
                               child: Container(
                                 height: 40,
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 14),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                ),
                                 decoration: BoxDecoration(
                                   color: p.pillIdleBg,
                                   borderRadius: BorderRadius.circular(
@@ -1149,9 +1453,7 @@ class _PrismShellState extends State<PrismShell> {
                       padding: const EdgeInsets.all(2.2),
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        gradient: LinearGradient(
-                          colors: [p.liveRed, accent],
-                        ),
+                        gradient: LinearGradient(colors: [p.liveRed, accent]),
                       ),
                       child: Container(
                         width: 48,
@@ -1163,7 +1465,10 @@ class _PrismShellState extends State<PrismShell> {
                           border: Border.all(color: p.canvas, width: 2.2),
                         ),
                         child: Text(
-                          item.creatorName.characters.take(2).string.toUpperCase(),
+                          item.creatorName.characters
+                              .take(2)
+                              .string
+                              .toUpperCase(),
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 12,
@@ -1240,17 +1545,13 @@ class _PrismShellState extends State<PrismShell> {
               builder: (_, constraints) {
                 final cols = constraints.maxWidth >= 980 ? 3 : 2;
                 const gap = 14.0;
-                final itemW =
-                    (constraints.maxWidth - gap * (cols - 1)) / cols;
+                final itemW = (constraints.maxWidth - gap * (cols - 1)) / cols;
                 return Wrap(
                   spacing: gap,
                   runSpacing: gap,
                   children: [
                     for (final item in cards)
-                      SizedBox(
-                        width: itemW,
-                        child: _buildCard(item),
-                      ),
+                      SizedBox(width: itemW, child: _buildCard(item)),
                   ],
                 );
               },
@@ -1281,11 +1582,8 @@ class _PrismShellState extends State<PrismShell> {
       animateArtwork: widget.animateArtwork,
       isExpanded: _expandedCardKey == key,
       onTap: () => _openRoom(item),
-      onPrefetchStart: () => _client.fetchRoomDetail(
-        item.platformId,
-        item.roomId,
-        requestId: key,
-      ),
+      onPrefetchStart: () =>
+          _client.fetchRoomDetail(item.platformId, item.roomId, requestId: key),
       onPrefetchCancel: () => _client.cancelRequest(key),
       onToggleFollow: () => _toggleFollow(item),
       onToggleExpand: () => setState(() {
@@ -1305,10 +1603,9 @@ class _PrismShellState extends State<PrismShell> {
         _showNotice('已进入纯音频后台听播');
       },
       onMoveToSpace: () {
-        _client.moveFollowsToSpace(
-          [FollowRefDto(platformId: item.platformId, roomId: item.roomId)],
-          'outdoor',
-        );
+        _client.moveFollowsToSpace([
+          FollowRefDto(platformId: item.platformId, roomId: item.roomId),
+        ], 'outdoor');
         setState(() => _expandedCardKey = null);
         _showNotice('已移至「自然慢直播」空间');
       },
@@ -1353,8 +1650,9 @@ class _PrismShellState extends State<PrismShell> {
                             color: _selectedTab == i
                                 ? p.pillActiveBg
                                 : Colors.transparent,
-                            borderRadius:
-                                BorderRadius.circular(PrismTheme.pillRadius),
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -1406,7 +1704,9 @@ class _PrismShellState extends State<PrismShell> {
                 shape: BoxShape.circle,
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: p.isLight ? 0.14 : 0.65),
+                    color: Colors.black.withValues(
+                      alpha: p.isLight ? 0.14 : 0.65,
+                    ),
                     blurRadius: 24,
                     offset: const Offset(0, 10),
                     spreadRadius: -6,
@@ -1452,7 +1752,9 @@ class _PrismShellState extends State<PrismShell> {
                 width: 60,
                 padding: const EdgeInsets.symmetric(vertical: 10),
                 decoration: BoxDecoration(
-                  color: _selectedTab == i ? p.pillActiveBg : Colors.transparent,
+                  color: _selectedTab == i
+                      ? p.pillActiveBg
+                      : Colors.transparent,
                   borderRadius: BorderRadius.circular(18),
                 ),
                 child: Column(
@@ -1460,15 +1762,13 @@ class _PrismShellState extends State<PrismShell> {
                     Icon(
                       items[i].$1,
                       size: 20,
-                      color:
-                          _selectedTab == i ? p.pillActiveFg : p.textMuted,
+                      color: _selectedTab == i ? p.pillActiveFg : p.textMuted,
                     ),
                     const SizedBox(height: 4),
                     Text(
                       items[i].$2,
                       style: TextStyle(
-                        color:
-                            _selectedTab == i ? p.pillActiveFg : p.textMuted,
+                        color: _selectedTab == i ? p.pillActiveFg : p.textMuted,
                         fontSize: 11.5,
                         fontWeight: FontWeight.w700,
                       ),
@@ -1544,10 +1844,22 @@ class _DynamicIslandMiniPlayer extends StatelessWidget {
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          CinemaStageArtwork(
-                            scene: item.resolvedScene,
-                            animate: animate && !audioOnly,
-                          ),
+                          if (item.coverUrl != null &&
+                              item.coverUrl!.startsWith('http') &&
+                              item.contentRating != ContentRating.nsfw)
+                            Image.network(
+                              item.coverUrl!,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => CinemaStageArtwork(
+                                scene: item.resolvedScene,
+                                animate: animate && !audioOnly,
+                              ),
+                            )
+                          else
+                            CinemaStageArtwork(
+                              scene: item.resolvedScene,
+                              animate: animate && !audioOnly,
+                            ),
                           Center(
                             child: audioOnly
                                 ? const Icon(

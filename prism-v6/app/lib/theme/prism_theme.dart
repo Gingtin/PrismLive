@@ -64,27 +64,27 @@ class PrismPalette extends ThemeExtension<PrismPalette> {
   }
 
   static PrismPalette obsidian() => const PrismPalette(
-        aesthetic: PrismAesthetic.obsidianCinema,
-        canvas: Color(0xFF070709),
-        card: Color(0xFF111116),
-        cardElevated: Color(0xFF191922),
-        sheet: Color(0xFF14141A),
-        dock: Color(0xF5111117),
-        pillActiveBg: Color(0xFFFAFAFC),
-        pillActiveFg: Color(0xFF09090B),
-        pillIdleBg: Color(0x14FFFFFF),
-        pillIdleFg: Color(0xC8FAFAFC),
-        textPrimary: Color(0xFFFAFAFC),
-        textMuted: Color(0x96FAFAFC),
-        divider: Color(0x16FFFFFF),
-        liveRed: Color(0xFFFF2D55),
-        okGreen: Color(0xFF34D399),
-        warnAmber: Color(0xFFFBBF24),
-        specularTop: Color(0x28FFFFFF),
-        specularBorder: Color(0x10FFFFFF),
-        accentTint: Color(0xFFFAFAFC),
-        isLight: false,
-      );
+    aesthetic: PrismAesthetic.obsidianCinema,
+    canvas: Color(0xFF070709),
+    card: Color(0xFF111116),
+    cardElevated: Color(0xFF191922),
+    sheet: Color(0xFF14141A),
+    dock: Color(0xF5111117),
+    pillActiveBg: Color(0xFFFAFAFC),
+    pillActiveFg: Color(0xFF09090B),
+    pillIdleBg: Color(0x14FFFFFF),
+    pillIdleFg: Color(0xC8FAFAFC),
+    textPrimary: Color(0xFFFAFAFC),
+    textMuted: Color(0x96FAFAFC),
+    divider: Color(0x16FFFFFF),
+    liveRed: Color(0xFFFF2D55),
+    okGreen: Color(0xFF34D399),
+    warnAmber: Color(0xFFFBBF24),
+    specularTop: Color(0x28FFFFFF),
+    specularBorder: Color(0x10FFFFFF),
+    accentTint: Color(0xFFFAFAFC),
+    isLight: false,
+  );
 
   static PrismPalette monet({Color seedAccent = const Color(0xFF818CF8)}) {
     final tint = HSLColor.fromColor(seedAccent);
@@ -119,27 +119,27 @@ class PrismPalette extends ThemeExtension<PrismPalette> {
   }
 
   static PrismPalette titanium() => const PrismPalette(
-        aesthetic: PrismAesthetic.titaniumLight,
-        canvas: Color(0xFFF4F4F6),
-        card: Color(0xFFFFFFFF),
-        cardElevated: Color(0xFFECECEF),
-        sheet: Color(0xFFFFFFFF),
-        dock: Color(0xF6FFFFFF),
-        pillActiveBg: Color(0xFF09090B),
-        pillActiveFg: Color(0xFFFAFAFC),
-        pillIdleBg: Color(0x0F09090B),
-        pillIdleFg: Color(0xBF09090B),
-        textPrimary: Color(0xFF09090B),
-        textMuted: Color(0x9109090B),
-        divider: Color(0x1409090B),
-        liveRed: Color(0xFFE11D48),
-        okGreen: Color(0xFF059669),
-        warnAmber: Color(0xFFD97706),
-        specularTop: Color(0xE6FFFFFF),
-        specularBorder: Color(0x1209090B),
-        accentTint: Color(0xFF09090B),
-        isLight: true,
-      );
+    aesthetic: PrismAesthetic.titaniumLight,
+    canvas: Color(0xFFF4F4F6),
+    card: Color(0xFFFFFFFF),
+    cardElevated: Color(0xFFECECEF),
+    sheet: Color(0xFFFFFFFF),
+    dock: Color(0xF6FFFFFF),
+    pillActiveBg: Color(0xFF09090B),
+    pillActiveFg: Color(0xFFFAFAFC),
+    pillIdleBg: Color(0x0F09090B),
+    pillIdleFg: Color(0xBF09090B),
+    textPrimary: Color(0xFF09090B),
+    textMuted: Color(0x9109090B),
+    divider: Color(0x1409090B),
+    liveRed: Color(0xFFE11D48),
+    okGreen: Color(0xFF059669),
+    warnAmber: Color(0xFFD97706),
+    specularTop: Color(0xE6FFFFFF),
+    specularBorder: Color(0x1209090B),
+    accentTint: Color(0xFF09090B),
+    isLight: true,
+  );
 
   @override
   PrismPalette copyWith({
@@ -249,21 +249,20 @@ class PrismTheme {
   }) {
     final p = paletteFor(aesthetic, dynamicSeed: dynamicSeed);
     final brightness = p.isLight ? Brightness.light : Brightness.dark;
-    final scheme = (p.isLight
-            ? const ColorScheme.light()
-            : const ColorScheme.dark())
-        .copyWith(
-      primary: p.pillActiveBg,
-      onPrimary: p.pillActiveFg,
-      secondary: p.liveRed,
-      onSecondary: Colors.white,
-      surface: p.card,
-      onSurface: p.textPrimary,
-      surfaceContainerLow: p.card,
-      surfaceContainerHigh: p.cardElevated,
-      surfaceContainerHighest: p.sheet,
-      outlineVariant: p.divider,
-    );
+    final scheme =
+        (p.isLight ? const ColorScheme.light() : const ColorScheme.dark())
+            .copyWith(
+              primary: p.pillActiveBg,
+              onPrimary: p.pillActiveFg,
+              secondary: p.liveRed,
+              onSecondary: Colors.white,
+              surface: p.card,
+              onSurface: p.textPrimary,
+              surfaceContainerLow: p.card,
+              surfaceContainerHigh: p.cardElevated,
+              surfaceContainerHighest: p.sheet,
+              outlineVariant: p.divider,
+            );
 
     return ThemeData(
       useMaterial3: true,
@@ -356,7 +355,9 @@ class PrismOpticalSurface extends StatelessWidget {
         boxShadow: elevatedShadow
             ? [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: p.isLight ? 0.12 : 0.65),
+                  color: Colors.black.withValues(
+                    alpha: p.isLight ? 0.12 : 0.65,
+                  ),
                   blurRadius: p.isLight ? 28 : 34,
                   offset: const Offset(0, 14),
                   spreadRadius: -10,

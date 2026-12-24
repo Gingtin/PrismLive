@@ -153,12 +153,13 @@ class _CinemaScenePainter extends CustomPainter {
       final path = Path()..moveTo(0, rect.height);
       final baseY = rect.height * (0.32 + band * 0.10);
       for (var x = 0.0; x < rect.width; x += 14.0) {
-        final wave = math.sin(x * 0.015 + phase + band * 1.4) *
-                (rect.height * 0.075) +
+        final wave =
+            math.sin(x * 0.015 + phase + band * 1.4) * (rect.height * 0.075) +
             math.cos(x * 0.008 - phase * 0.8) * (rect.height * 0.04);
         path.lineTo(x, baseY + wave);
       }
-      final endWave = math.sin(rect.width * 0.015 + phase + band * 1.4) *
+      final endWave =
+          math.sin(rect.width * 0.015 + phase + band * 1.4) *
               (rect.height * 0.075) +
           math.cos(rect.width * 0.008 - phase * 0.8) * (rect.height * 0.04);
       path.lineTo(rect.width, baseY + endWave);
@@ -209,7 +210,8 @@ class _CinemaScenePainter extends CustomPainter {
       final path = Path();
       final baseY = rect.height * (0.36 + i * 0.11);
       for (var x = 0.0; x < rect.width; x += 10.0) {
-        final y = baseY +
+        final y =
+            baseY +
             math.sin(x * 0.017 + phase + i * 1.2) * (rect.height * 0.11);
         if (x == 0) {
           path.moveTo(x, y);
@@ -227,12 +229,13 @@ class _CinemaScenePainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = (24 - i * 6).toDouble()
         ..strokeCap = StrokeCap.round
-        ..color = (i == 0
-                ? const Color(0xFFF43F5E)
-                : i == 1
+        ..color =
+            (i == 0
+                    ? const Color(0xFFF43F5E)
+                    : i == 1
                     ? const Color(0xFFD946EF)
                     : const Color(0xFFFB7185))
-            .withValues(alpha: 0.36 - i * 0.08);
+                .withValues(alpha: 0.36 - i * 0.08);
       canvas.drawPath(path, stroke);
     }
   }
@@ -243,11 +246,7 @@ class _CinemaScenePainter extends CustomPainter {
       ..shader = const RadialGradient(
         center: Alignment(0.48, -0.42),
         radius: 1.15,
-        colors: [
-          Color(0xFFD97706),
-          Color(0xFF451A03),
-          Color(0xFF0B0807),
-        ],
+        colors: [Color(0xFFD97706), Color(0xFF451A03), Color(0xFF0B0807)],
       ).createShader(rect);
     canvas.drawRect(rect, bg);
 
@@ -257,7 +256,11 @@ class _CinemaScenePainter extends CustomPainter {
       ..color = Colors.white.withValues(alpha: 0.11);
     final pulse = math.sin(phase * 2) * 3.0;
     for (var i = 1; i <= 5; i++) {
-      canvas.drawCircle(center, i * (rect.shortestSide * 0.11) + pulse, ringPaint);
+      canvas.drawCircle(
+        center,
+        i * (rect.shortestSide * 0.11) + pulse,
+        ringPaint,
+      );
     }
   }
 
@@ -266,11 +269,7 @@ class _CinemaScenePainter extends CustomPainter {
       ..shader = const RadialGradient(
         center: Alignment(0.0, -0.4),
         radius: 1.15,
-        colors: [
-          Color(0xFF6D28D9),
-          Color(0xFF1E1B4B),
-          Color(0xFF07070B),
-        ],
+        colors: [Color(0xFF6D28D9), Color(0xFF1E1B4B), Color(0xFF07070B)],
       ).createShader(rect);
     canvas.drawRect(rect, bg);
 
@@ -298,11 +297,7 @@ class _CinemaScenePainter extends CustomPainter {
       ..shader = const RadialGradient(
         center: Alignment(0.65, -0.55),
         radius: 1.25,
-        colors: [
-          Color(0xFF0E7490),
-          Color(0xFF0F172A),
-          Color(0xFF06090F),
-        ],
+        colors: [Color(0xFF0E7490), Color(0xFF0F172A), Color(0xFF06090F)],
       ).createShader(rect);
     canvas.drawRect(rect, bg);
 
