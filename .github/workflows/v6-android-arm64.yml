@@ -1,0 +1,167 @@
+name: Prism v6 Android arm64 Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ ai/v6-backend-ui ]
+    paths:
+      - 'prism-v6/**'
+      - 'third_party/media_kit/**'
+      - 'third_party/media_kit_video/**'
+      - 'toolchain.env'
+      - '.github/workflows/v6-android-arm64.yml'
+
+concurrency:
+  group: v6-android-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-v6-arm64:
+    name: Build Prism v6 Android arm64-v8a APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Read toolchain.env and v6 app version
+        run: |
+          set -euo pipefail
+          grep -E '^(FLUTTER_VERSION|ANDROID_COMPILE_SDK|ANDROID_BUILD_TOOLS|ANDROID_NDK_VERSION|ANDROID_CMAKE_VERSION)=' toolchain.env >> "$GITHUB_ENV"
+          ver_line=$(grep -E '^version:' prism-v6/app/pubspec.yaml | head -n 1 | awk '{print $2}')
+          echo "APP_VERSION=${ver_line%%+*}" >> "$GITHUB_ENV"
+          echo "APP_BUILD=${ver_line##*+}" >> "$GITHUB_ENV"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Set up Rust toolchain for v6
+        run: |
+          set -euo pipefail
+          rust_chan=$(grep -E '^channel\s*=' prism-v6/rust-toolchain.toml | cut -d'"' -f2)
+          echo "RUST_CHANNEL=${rust_chan}" >> "$GITHUB_ENV"
+          rustup toolchain install "${rust_chan}" --profile minimal --component rustfmt,clippy
+          rustup target add --toolchain "${rust_chan}" aarch64-linux-android
+          rustc "+${rust_chan}" --version
+
+      - name: Install Android NDK and SDK components
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "cmake;${ANDROID_CMAKE_VERSION}" "platforms;android-36"
+          "$SDKMANAGER" "platforms;android-${ANDROID_COMPILE_SDK}" || true
+
+      - name: Cache Rust Android build artifacts
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            prism-v6/target
+          key: ${{ runner.os }}-v6-cargo-arm64-${{ env.ANDROID_NDK_VERSION }}-${{ env.RUST_CHANNEL }}-${{ hashFiles('prism-v6/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-v6-cargo-arm64-${{ env.ANDROID_NDK_VERSION }}-
+
+      - name: Cross-compile prism-ffi (aarch64-linux-android)
+        run: |
+          set -euo pipefail
+          NDK_PREBUILT="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64"
+          NDK_BIN="${NDK_PREBUILT}/bin"
+          NDK_LIB="${NDK_PREBUILT}/lib"
+          NDK_SYSROOT="${NDK_PREBUILT}/sysroot"
+
+          ls -la "${NDK_LIB}"/libclang* || true
+          if [ -e "${NDK_LIB}/libclang.so" ] || compgen -G "${NDK_LIB}/libclang.so.*" > /dev/null; then
+            export LIBCLANG_PATH="${NDK_LIB}"
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libclang-dev
+            export LIBCLANG_PATH="/usr/lib/llvm-$(ls /usr/lib | grep -E '^llvm-[0-9]+$' | sort -V | tail -n 1 | sed 's/llvm-//')/lib"
+          fi
+
+          export PATH="${NDK_BIN}:${PATH}"
+          export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="${NDK_BIN}/llvm-ar"
+          export RANLIB_aarch64_linux_android="${NDK_BIN}/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android26-clang"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=${NDK_SYSROOT} --target=aarch64-linux-android26"
+
+          pushd prism-v6 > /dev/null
+          cargo "+${RUST_CHANNEL}" build -p prism-ffi --release --target aarch64-linux-android
+          popd > /dev/null
+
+          JNILIBS="prism-v6/app/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNILIBS"
+          cp prism-v6/target/aarch64-linux-android/release/libprism_ffi.so "$JNILIBS/libprism_ffi.so"
+          ls -lh "$JNILIBS/libprism_ffi.so"
+
+      - name: Analyze Flutter app and build arm64-v8a release APK
+        run: |
+          set -euo pipefail
+          pushd prism-v6/app > /dev/null
+          flutter pub get
+          dart analyze
+          flutter test --no-pub test/decoder_policy_test.dart test/expressive_ui_smoke_test.dart
+          flutter build apk --release --no-pub --target-platform android-arm64
+          popd > /dev/null
+
+          OUT_DIR="$PWD/dist/v6-android-arm64"
+          SRC_APK="$PWD/prism-v6/app/build/app/outputs/flutter-apk/app-release.apk"
+          OUT_APK="$OUT_DIR/PrismLive-v6-${APP_VERSION}-${APP_BUILD}-android-arm64-v8a-release.apk"
+          mkdir -p "$OUT_DIR"
+          cp "$SRC_APK" "$OUT_APK"
+
+          cd "$OUT_DIR"
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          so_list=$(unzip -l "$OUT_APK" | awk '/lib\/arm64-v8a\/libprism_ffi\.so$/ {print $4}')
+          if [ -z "$so_list" ]; then
+            echo "::error::APK is missing lib/arm64-v8a/libprism_ffi.so"
+            exit 1
+          fi
+          bytes=$(wc -c < "$OUT_APK")
+          mb=$(awk "BEGIN {printf \"%.2f MB\", $bytes / 1048576}")
+          sha=$(awk '{print $1}' SHA256SUMS.txt)
+          {
+            echo "## PrismLive v6 Android arm64-v8a APK"
+            echo ""
+            echo "| File | Size | Native Core | SHA-256 |"
+            echo "|---|---:|---|---|"
+            echo "| \`$(basename "$OUT_APK")\` | ${mb} | \`${so_list}\` | \`${sha:0:16}...\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=== Bundled native libraries ==="
+          unzip -l "$OUT_APK" | grep -E 'lib/[^/]+/lib.*\.so$' || true
+
+      - name: Upload Prism v6 arm64-v8a APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: PrismLive-v6-Android-arm64-v8a
+          path: dist/v6-android-arm64/*
+          retention-days: 30
