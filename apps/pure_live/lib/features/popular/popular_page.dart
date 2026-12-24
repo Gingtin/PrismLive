@@ -75,7 +75,6 @@ class _PopularPageState extends ConsumerState<PopularPage> with TickerProviderSt
 
   String? get _current {
     final tabs = _tabs;
-    _catalog.setCategory(ref.watch(globalCategoryProvider));
     if (tabs == null || _ids.isEmpty) return null;
     return _ids[tabs.index.clamp(0, _ids.length - 1)];
   }
@@ -197,6 +196,8 @@ class _PopularPageState extends ConsumerState<PopularPage> with TickerProviderSt
 
   @override
   Widget build(BuildContext context) {
+    final activeCategory = ref.watch(globalCategoryProvider);
+    _catalog.setCategory(activeCategory);
     final sites = ref.read(sitesProvider);
     final ids = sites.availableIds(watchSetting(ref, Settings.hotAreasList));
     _syncTabs(ids);

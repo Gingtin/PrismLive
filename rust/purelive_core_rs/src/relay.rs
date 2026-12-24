@@ -13,7 +13,7 @@ use tracing::{error, info, warn};
 
 use crate::remuxer::FlvParser;
 use crate::stream_tee::{RecordConfig, StreamTee};
-use crate::tls_client::{NetworkMode, ProxyConfig, StealthTlsClient};
+use crate::tls_client::{NetworkMode, ProxyConfig, StealthTlsClient, TlsClientError};
 
 /// Upstream Live Stream Configuration passed from Dart
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +257,13 @@ impl LoopbackRelayEngine {
 
         let upstream_resp = match upstream_res {
             Ok(resp) => resp,
+            Err(TlsClientError::SecurityPolicy(msg)) => {
+                warn!("Relay SSRF policy blocked upstream {}: {}", log_url, msg);
+                let err_resp =
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(err_resp.as_bytes()).await?;
+                return Ok(());
+            }
             Err(e) => {
                 error!("Upstream fetch failed: {}", e);
                 let err_resp =
@@ -463,7 +470,10 @@ mod tests {
         });
 
         let engine = LoopbackRelayEngine::start(
-            ProxyConfig::default(),
+            ProxyConfig {
+                outbound_policy: crate::ssrf::OutboundPolicy::AllowLoopback,
+                ..ProxyConfig::default()
+            },
             tokio::runtime::Handle::current(),
         )
         .await
@@ -498,5 +508,29 @@ mod tests {
 
         engine.shutdown();
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_relay_strict_ssrf_blocks_loopback_upstream() {
+        let engine = LoopbackRelayEngine::start(
+            ProxyConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .await
+        .unwrap();
+
+        engine.register_session(StreamSessionConfig {
+            session_id: "ssrf".to_string(),
+            upstream_url: "http://127.0.0.1:9999/internal".to_string(),
+            site: "test".to_string(),
+            network_mode: NetworkMode::Direct,
+            headers: HashMap::new(),
+            is_flv: false,
+        });
+
+        let (hdrs, body) = read_http_response(engine.port(), "/stream/ssrf").await;
+        assert!(hdrs.starts_with("HTTP/1.1 403 Forbidden"), "got: {hdrs}");
+        assert!(body.is_empty());
+        engine.shutdown();
     }
 }

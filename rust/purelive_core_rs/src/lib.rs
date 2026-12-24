@@ -3,6 +3,7 @@ pub mod hls_remuxer;
 pub mod relay;
 pub mod remuxer;
 pub mod simhash;
+pub mod ssrf;
 pub mod stream_tee;
 pub mod tls_client;
 
