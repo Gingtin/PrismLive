@@ -159,17 +159,21 @@ pub fn parse_room_v3_json(
             platform: "looklive".to_string(),
             message: format!("room/get/v3 missing data (code={code})"),
         })?;
-    let live_info = data.get("live").unwrap_or(data);
-    let room_status = live_info
+    let live_info = data
+        .get("roomInfo")
+        .or_else(|| data.get("live"))
+        .unwrap_or(data);
+    let room_status = data
         .get("liveStatus")
-        .or_else(|| data.get("liveStatus"))
+        .or_else(|| live_info.get("liveStatus"))
         .and_then(json_i64)
         .unwrap_or(0);
     let is_live = room_status == 1;
     let m_hdrs = media_headers(room_id);
     let mut tiers = Vec::new();
     let stream_obj = live_info
-        .get("liveStream")
+        .get("liveUrl")
+        .or_else(|| live_info.get("liveStream"))
         .or_else(|| data.get("liveStream"))
         .unwrap_or(&Value::Null);
     if let Some(hls) = stream_obj
@@ -218,9 +222,8 @@ pub fn parse_room_v3_json(
     }
     let nick = data
         .get("anchor")
-        .and_then(|a| a.get("nickname"))
-        .unwrap_or(&Value::Null)
-        .as_str()
+        .and_then(|a| a.get("nickName").or_else(|| a.get("nickname")))
+        .and_then(Value::as_str)
         .unwrap_or(room_id)
         .to_string();
     let title = live_info
@@ -248,7 +251,8 @@ pub fn parse_room_v3_json(
         title: title.clone(),
         creator_name: nick,
         cover_url: live_info
-            .get("cover")
+            .get("liveCoverUrl")
+            .or_else(|| live_info.get("cover"))
             .and_then(Value::as_str)
             .filter(|s| s.starts_with("http"))
             .map(ToString::to_string),
@@ -276,6 +280,31 @@ impl LookLiveAdapter {
         }
     }
 
+    async fn post_api(&self, path: &str, form_body: &str) -> PrismResult<String> {
+        let url = format!("{}{path}", self.api_origin);
+        let resp = self
+            .client
+            .send_request_full(
+                Method::POST,
+                &url,
+                &api_headers(),
+                Some(Bytes::from(form_body.to_owned())),
+                "looklive",
+                NetworkMode::Direct,
+            )
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(PrismError::Network(format!(
+                "looklive HTTP {}",
+                resp.status
+            )));
+        }
+        String::from_utf8(resp.body.to_vec()).map_err(|e| PrismError::Parse {
+            platform: "looklive".to_string(),
+            message: format!("api invalid UTF-8: {e}"),
+        })
+    }
+
     async fn post_weapi(&self, path: &str, payload: Value) -> PrismResult<String> {
         let url = format!("{}{path}", self.api_origin);
         let body = weapi_form_body(&payload)?;
@@ -290,10 +319,30 @@ impl LookLiveAdapter {
                 NetworkMode::Direct,
             )
             .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(PrismError::Network(format!(
+                "looklive HTTP {}",
+                resp.status
+            )));
+        }
         String::from_utf8(resp.body.to_vec()).map_err(|e| PrismError::Parse {
             platform: "looklive".to_string(),
             message: format!("weapi invalid UTF-8: {e}"),
         })
+    }
+
+    async fn fetch_room_v3_raw(&self, id: &str) -> PrismResult<String> {
+        let api_path = format!("/api/livestream/room/get/v3?liveRoomNo={id}");
+        let form = format!("liveRoomNo={id}");
+        match self.post_api(&api_path, &form).await {
+            Ok(text) if !text.trim().is_empty() && serde_json::from_str::<Value>(&text).is_ok() => {
+                Ok(text)
+            }
+            Ok(_) | Err(_) => {
+                self.post_weapi("/weapi/livestream/room/get/v3", json!({ "liveRoomNo": id }))
+                    .await
+            }
+        }
     }
 
     pub async fn fetch_room_detail(
@@ -302,9 +351,7 @@ impl LookLiveAdapter {
         _cookie: Option<&str>,
     ) -> PrismResult<RoomSnapshot> {
         let id = LookLiveSite.parse_room_id(room_id)?;
-        let text = self
-            .post_weapi("/weapi/livestream/room/get/v3", json!({ "liveRoomNo": id }))
-            .await?;
+        let text = self.fetch_room_v3_raw(&id).await?;
         Ok(parse_room_v3_json(&text, &id)?.0)
     }
 
@@ -315,9 +362,7 @@ impl LookLiveAdapter {
         _cookie: Option<&str>,
     ) -> PrismResult<PlayResolution> {
         let id = LookLiveSite.parse_room_id(room_id)?;
-        let text = self
-            .post_weapi("/weapi/livestream/room/get/v3", json!({ "liveRoomNo": id }))
-            .await?;
+        let text = self.fetch_room_v3_raw(&id).await?;
         let (snap, tiers) = parse_room_v3_json(&text, &id)?;
         if tiers.is_empty() {
             return Err(PrismError::StreamUnavailable(format!(
@@ -343,31 +388,38 @@ impl LookLiveAdapter {
 
     pub async fn fetch_popular(&self, page: u32) -> PrismResult<LiveRoomPage> {
         let offset = (page.max(1) - 1) * 20;
+        let form = format!("offset={offset}&limit=20");
         let text = self
-            .post_weapi(
-                "/weapi/livestream/homepage/recommend",
-                json!({ "offset": offset, "limit": 20 }),
-            )
+            .post_api("/api/livestream/homepage/recommend", &form)
             .await?;
-        let root: Value = serde_json::from_str(&text).map_err(|e| PrismError::Parse {
-            platform: "looklive".to_string(),
-            message: format!("recommend invalid json (len={}): {e}", text.len()),
-        })?;
-        let rows = root
-            .get("data")
-            .and_then(|d| {
-                d.get("itemList")
-                    .or_else(|| d.get("lives"))
-                    .or_else(|| d.get("list"))
-                    .or(Some(d))
-            })
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let rooms: Vec<RoomSnapshot> = rows
-            .iter()
-            .filter_map(|r| parse_card(r.get("liveData").unwrap_or(r)))
-            .collect();
+        let parse_recommend = |body: &str| -> PrismResult<Vec<RoomSnapshot>> {
+            let root: Value = serde_json::from_str(body).map_err(|e| PrismError::Parse {
+                platform: "looklive".to_string(),
+                message: format!("recommend invalid json (len={}): {e}", body.len()),
+            })?;
+            let rows = root
+                .get("data")
+                .and_then(|d| {
+                    d.get("itemList")
+                        .or_else(|| d.get("lives"))
+                        .or_else(|| d.get("list"))
+                        .or(Some(d))
+                })
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(rows
+                .iter()
+                .filter_map(|r| parse_card(r.get("liveData").unwrap_or(r)))
+                .collect())
+        };
+        let mut rooms = parse_recommend(&text)?;
+        if rooms.is_empty() && page.max(1) == 1 {
+            let audio_text = self
+                .post_api("/api/livestream/listen/homepage/recommend/list", &form)
+                .await?;
+            rooms = parse_recommend(&audio_text)?;
+        }
         let has_more = rooms.len() >= 20;
         Ok(LiveRoomPage { rooms, has_more })
     }
@@ -415,9 +467,9 @@ impl LookLiveAdapter {
                 PrismError::StreamUnavailable(format!("looklive room `{id}` missing chatroom id"))
             })?;
         let text = self
-            .post_weapi(
-                "/weapi/livestream/chat/address",
-                json!({ "liveRoomNo": id, "os": 0 }),
+            .post_api(
+                "/api/livestream/chat/address",
+                &format!("liveRoomNo={id}&os=0"),
             )
             .await?;
         let root: Value = serde_json::from_str(&text).map_err(|e| PrismError::Parse {
@@ -514,5 +566,25 @@ mod tests {
         let (snap, tiers) = parse_room_v3_json(room, "21623631").unwrap();
         assert!(snap.is_live);
         assert_eq!(tiers[0].1.format, StreamFormat::Hls);
+    }
+
+    #[test]
+    fn parses_real_room_info_v3_schema() {
+        let room = r#"{"code":200,"data":{"roomInfo":{"roomId":462192286,"title":"ASOT电音电台","liveCoverUrl":"https://p2.music.126.net/cover.jpg","liveUrl":{"httpPullUrl":"http://pull0583d674.live.126.net/live/abc.flv","hlsPullUrl":"http://pull0583d674.live.126.net/live/abc/playlist.m3u8"}},"liveStatus":1,"anchor":{"nickName":"Armin van Buuren"}}}"#;
+        let (snap, tiers) = parse_room_v3_json(room, "21623631").unwrap();
+        assert!(snap.is_live);
+        assert_eq!(snap.creator_name, "Armin van Buuren");
+        assert_eq!(snap.title, "ASOT电音电台");
+        assert_eq!(
+            snap.cover_url.as_deref(),
+            Some("https://p2.music.126.net/cover.jpg")
+        );
+        assert_eq!(
+            snap.metadata.get("chatroom_id").map(String::as_str),
+            Some("462192286")
+        );
+        assert_eq!(tiers.len(), 2);
+        assert_eq!(tiers[0].1.format, StreamFormat::Hls);
+        assert_eq!(tiers[1].1.format, StreamFormat::Flv);
     }
 }

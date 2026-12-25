@@ -346,213 +346,51 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
     final candidates = widget.availableRooms
         .where((r) => !existingKeys.contains(r.roomKey))
         .toList();
-    final inputCtrl = TextEditingController();
 
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            10,
-            0,
-            10,
-            MediaQuery.viewInsetsOf(ctx).bottom + 10,
-          ),
-          child: PrismOpticalSurface(
-            color: const Color(0xFF14141A),
-            radius: PrismTheme.sheetRadius,
-            elevatedShadow: true,
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.sizeOf(ctx).height * 0.68,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 38,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white24,
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Text(
-                    '添加同屏导播机位（${widget.controller.slots.length}/4）',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 16.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: inputCtrl,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                          ),
-                          decoration: InputDecoration(
-                            hintText: '输入 platform:roomId 或粘贴直播链接',
-                            hintStyle: const TextStyle(
-                              color: Colors.white54,
-                              fontSize: 12.5,
-                            ),
-                            filled: true,
-                            fillColor: Colors.white.withValues(alpha: 0.08),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(16),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ExpressivePressable(
-                        onTap: () async {
-                          final raw = inputCtrl.text.trim();
-                          if (raw.isEmpty) return;
-                          final c = widget.client;
-                          final resolved = await c?.resolveLiveInput(raw);
-                          if (!ctx.mounted) return;
-                          if (resolved == null) {
-                            widget.onPromoteNotify?.call('未能识别该链接或房间标识');
-                            return;
-                          }
-                          final added = widget.controller.addSlot(
-                            LiveCardItem(
-                              platformId: resolved.platformId,
-                              roomId: resolved.roomId,
-                              platformLabel: resolved.platformId.toUpperCase(),
-                              title:
-                                  '${resolved.platformId}:${resolved.roomId}',
-                              creatorName: resolved.roomId,
-                              domain: ContentDomainKind.custom,
-                              aspect: AspectProfile.landscape16x9,
-                              isFollowed: false,
-                            ),
-                          );
-                          Navigator.of(ctx).pop();
-                          widget.onPromoteNotify?.call(
-                            added ? '已添加同屏机位' : '机位已存在或已达 4 路上限',
-                          );
-                        },
-                        child: Container(
-                          height: 44,
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          child: const Text(
-                            '添加',
-                            style: TextStyle(
-                              color: Colors.black,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (candidates.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    const Text(
-                      '从当前在播队列选择',
-                      style: TextStyle(
-                        color: Colors.white70,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Flexible(
-                      child: ListView.separated(
-                        shrinkWrap: true,
-                        itemCount: candidates.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 8),
-                        itemBuilder: (_, idx) {
-                          final room = candidates[idx];
-                          return ExpressivePressable(
-                            pressedScale: 0.98,
-                            onTap: () {
-                              final ok = widget.controller.addSlot(room);
-                              Navigator.of(ctx).pop();
-                              widget.onPromoteNotify?.call(
-                                ok
-                                    ? '已加入副机位：${room.creatorName}'
-                                    : '机位已满（最多 4 路同屏）',
-                              );
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.07),
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          room.title,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 13,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          '${room.creatorName} · ${room.displayPlatform}',
-                                          style: const TextStyle(
-                                            color: Colors.white60,
-                                            fontSize: 11.5,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const Icon(
-                                    Icons.add_circle_outline_rounded,
-                                    color: Colors.white,
-                                    size: 18,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ),
+      builder: (_) => _AddMultiViewSlotSheet(
+        controller: widget.controller,
+        client: widget.client,
+        candidates: candidates,
+        onAddedViaResolve: (platformId, roomId) {
+          unawaited(_hydrateAddedSlot(platformId, roomId));
+        },
+        onPromoteNotify: widget.onPromoteNotify,
       ),
     );
+  }
+
+  Future<void> _hydrateAddedSlot(String platformId, String roomId) async {
+    final c = widget.client;
+    if (c == null || c.runtimeType == StubPrismCoreClient) return;
+    try {
+      final detail = await c.fetchRoomDetail(
+        platformId,
+        roomId,
+        includePrivate: widget.includePrivate,
+        isTvMode: widget.isTvMode,
+      );
+      if (!mounted) return;
+      widget.controller.updateSlotByKey(
+        '$platformId:$roomId',
+        (cur) => cur.copyWith(
+          title: detail.title.isNotEmpty ? detail.title : cur.title,
+          creatorName: detail.creatorName.isNotEmpty
+              ? detail.creatorName
+              : cur.creatorName,
+          coverUrl: detail.coverUrl ?? cur.coverUrl,
+          isLive: detail.isLive,
+        ),
+      );
+    } on Object catch (e) {
+      if (!mounted) return;
+      widget.onPromoteNotify?.call(
+        '机位详情拉取失败：${e is AppErrorDto ? e.detail : e}',
+      );
+    }
   }
 
   Widget _buildDirectorToolbar(BuildContext context) {
@@ -1181,6 +1019,245 @@ class _DirectorTile extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AddMultiViewSlotSheet extends StatefulWidget {
+  const _AddMultiViewSlotSheet({
+    required this.controller,
+    required this.client,
+    required this.candidates,
+    required this.onAddedViaResolve,
+    this.onPromoteNotify,
+  });
+
+  final MultiViewController controller;
+  final PrismCoreClient? client;
+  final List<LiveCardItem> candidates;
+  final void Function(String platformId, String roomId) onAddedViaResolve;
+  final ValueChanged<String>? onPromoteNotify;
+
+  @override
+  State<_AddMultiViewSlotSheet> createState() => _AddMultiViewSlotSheetState();
+}
+
+class _AddMultiViewSlotSheetState extends State<_AddMultiViewSlotSheet> {
+  final _inputCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _inputCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final candidates = widget.candidates;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          0,
+          10,
+          MediaQuery.viewInsetsOf(context).bottom + 10,
+        ),
+        child: PrismOpticalSurface(
+          color: const Color(0xFF14141A),
+          radius: PrismTheme.sheetRadius,
+          elevatedShadow: true,
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.68,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '添加同屏导播机位（${widget.controller.slots.length}/4）',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _inputCtrl,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                        ),
+                        decoration: InputDecoration(
+                          hintText: '输入 platform:roomId 或粘贴直播链接',
+                          hintStyle: const TextStyle(
+                            color: Colors.white54,
+                            fontSize: 12.5,
+                          ),
+                          filled: true,
+                          fillColor: Colors.white.withValues(alpha: 0.08),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ExpressivePressable(
+                      onTap: () async {
+                        final raw = _inputCtrl.text.trim();
+                        if (raw.isEmpty) return;
+                        final c = widget.client;
+                        final resolved = await c?.resolveLiveInput(raw);
+                        if (!context.mounted) return;
+                        if (resolved == null) {
+                          widget.onPromoteNotify?.call('未能识别该链接或房间标识');
+                          return;
+                        }
+                        final added = widget.controller.addSlot(
+                          LiveCardItem(
+                            platformId: resolved.platformId,
+                            roomId: resolved.roomId,
+                            platformLabel: resolved.platformId.toUpperCase(),
+                            title: '${resolved.platformId}:${resolved.roomId}',
+                            creatorName: resolved.roomId,
+                            domain: ContentDomainKind.custom,
+                            aspect: AspectProfile.landscape16x9,
+                            isFollowed: false,
+                          ),
+                        );
+                        Navigator.of(context).pop();
+                        if (added) {
+                          widget.onAddedViaResolve(
+                            resolved.platformId,
+                            resolved.roomId,
+                          );
+                        }
+                        widget.onPromoteNotify?.call(
+                          added ? '已添加同屏机位' : '机位已存在或已达 4 路上限',
+                        );
+                      },
+                      child: Container(
+                        height: 44,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: const Text(
+                          '添加',
+                          style: TextStyle(
+                            color: Colors.black,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (candidates.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    '从当前在播队列选择',
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Flexible(
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: candidates.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (_, idx) {
+                        final room = candidates[idx];
+                        return ExpressivePressable(
+                          pressedScale: 0.98,
+                          onTap: () {
+                            final ok = widget.controller.addSlot(room);
+                            Navigator.of(context).pop();
+                            widget.onPromoteNotify?.call(
+                              ok
+                                  ? '已加入副机位：${room.creatorName}'
+                                  : '机位已满（最多 4 路同屏）',
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.07),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        room.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '${room.creatorName} · ${room.displayPlatform}',
+                                        style: const TextStyle(
+                                          color: Colors.white60,
+                                          fontSize: 11.5,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const Icon(
+                                  Icons.add_circle_outline_rounded,
+                                  color: Colors.white,
+                                  size: 18,
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );

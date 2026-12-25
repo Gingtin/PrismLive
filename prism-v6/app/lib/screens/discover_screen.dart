@@ -19,7 +19,11 @@ class DiscoverScreen extends StatefulWidget {
     required this.onSelectDomain,
     this.client,
     this.includePrivate = false,
+    this.isTvMode = false,
+    this.vaultRevision = 0,
     this.rooms = const [],
+    this.followedKeys = const <String>{},
+    this.onToggleFollow,
     this.onNotify,
     this.onOpenPassport,
     this.animateArtwork = true,
@@ -29,7 +33,11 @@ class DiscoverScreen extends StatefulWidget {
   final ValueChanged<ContentDomainKind> onSelectDomain;
   final PrismCoreClient? client;
   final bool includePrivate;
+  final bool isTvMode;
+  final int vaultRevision;
   final List<LiveCardItem> rooms;
+  final Set<String> followedKeys;
+  final ValueChanged<LiveCardItem>? onToggleFollow;
   final ValueChanged<String>? onNotify;
   final ValueChanged<String>? onOpenPassport;
   final bool animateArtwork;
@@ -47,6 +55,13 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   List<PluginRecordDto> _pluginPlatforms = const [];
   Set<String> _validAuthPlatforms = const {};
   List<LiveCardItem> _liveRooms = const [];
+  List<LiveCardItem> _domainSearchRooms = const [];
+  bool _domainLoading = false;
+  String? _domainError;
+  int _domainPage = 1;
+  bool _domainHasMore = false;
+  int _domainEpoch = 0;
+  String? _domainRequestId;
 
   int _page = 1;
   bool _hasMore = false;
@@ -115,7 +130,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   ];
 
   bool get _hasLiveClient =>
-      widget.client != null && widget.client is! StubPrismCoreClient;
+      widget.client != null && widget.client.runtimeType != StubPrismCoreClient;
 
   @override
   void initState() {
@@ -131,11 +146,19 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   void didUpdateWidget(covariant DiscoverScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.client != widget.client ||
-        oldWidget.includePrivate != widget.includePrivate) {
+        oldWidget.includePrivate != widget.includePrivate ||
+        oldWidget.isTvMode != widget.isTvMode) {
       _loadMetadata();
       if (_hasLiveClient) {
         unawaited(_fetchPlatformRooms(_selectedPlatform));
+        if (_selectedDomain != null) {
+          unawaited(
+            _fetchDomainShowcaseRooms(_selectedDomain!, resetPage: true),
+          );
+        }
       }
+    } else if (oldWidget.vaultRevision != widget.vaultRevision) {
+      _loadMetadata();
     }
   }
 
@@ -144,6 +167,10 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final reqId = _activeRequestId;
     if (reqId != null) {
       unawaited(widget.client?.cancelRequest(reqId));
+    }
+    final domReqId = _domainRequestId;
+    if (domReqId != null) {
+      unawaited(widget.client?.cancelRequest(domReqId));
     }
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -154,6 +181,14 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
     if (pos.pixels >= pos.maxScrollExtent - 240) {
+      if (_selectedDomain != null) {
+        if (_domainHasMore && !_domainLoading && _domainError == null) {
+          unawaited(
+            _fetchDomainShowcaseRooms(_selectedDomain!, resetPage: false),
+          );
+        }
+        return;
+      }
       if (_hasMore && !_loading && !_loadingMore && _loadMoreError == null) {
         unawaited(_loadMoreRooms());
       }
@@ -389,18 +424,119 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
   }
 
+  String _domainKeyword(ContentDomainKind domain) => switch (domain) {
+    ContentDomainKind.danceStage => '舞蹈',
+    ContentDomainKind.slowLive => '慢直播 风景',
+    ContentDomainKind.musicPerformance => '音乐 弹唱',
+    ContentDomainKind.gamingEsports => '赛事 游戏',
+    ContentDomainKind.travelOutdoor => '户外 旅行',
+    ContentDomainKind.talkPodcast => '电台 聊天',
+    ContentDomainKind.liveTv => '卫视 直播',
+    ContentDomainKind.custom => '热门',
+  };
+
+  List<String> _domainTargetPlatforms() {
+    if (_selectedPlatform != 'ALL') return [_selectedPlatform];
+    return _aggregatedPopularPlatforms;
+  }
+
+  Future<void> _fetchDomainShowcaseRooms(
+    ContentDomainKind domain, {
+    required bool resetPage,
+  }) async {
+    final c = widget.client;
+    if (!_hasLiveClient || c == null) return;
+    final prevReq = _domainRequestId;
+    if (prevReq != null) {
+      unawaited(c.cancelRequest(prevReq));
+    }
+    final epoch = ++_domainEpoch;
+    final targetPage = resetPage ? 1 : _domainPage + 1;
+    final reqId = 'discover_dom_${domain.name}_${epoch}_p$targetPage';
+    _domainRequestId = reqId;
+    setState(() {
+      _domainLoading = true;
+      _domainError = null;
+      if (resetPage) {
+        _domainSearchRooms = const [];
+        _domainPage = 1;
+        _domainHasMore = false;
+      }
+    });
+    try {
+      final res = await c.searchAllPlatforms(
+        _domainKeyword(domain),
+        platforms: _domainTargetPlatforms(),
+        page: targetPage,
+        includePrivate: widget.includePrivate,
+        maxConcurrency: 4,
+        requestId: reqId,
+      );
+      if (!mounted || epoch != _domainEpoch || _selectedDomain != domain) {
+        return;
+      }
+      final mapped = res.rooms.map((r) {
+        final card = _summaryToCard(r);
+        return card.domain == ContentDomainKind.custom
+            ? card.copyWith(domain: domain)
+            : card;
+      }).toList();
+      final existing = resetPage
+          ? <String>{}
+          : _domainSearchRooms.map((e) => e.roomKey).toSet();
+      final deduped = mapped.where((e) => existing.add(e.roomKey)).toList();
+      setState(() {
+        _domainSearchRooms = resetPage
+            ? deduped
+            : [..._domainSearchRooms, ...deduped];
+        _domainPage = targetPage;
+        _domainHasMore = res.hasMore && deduped.isNotEmpty;
+        _domainLoading = false;
+      });
+    } on AppErrorDto catch (e) {
+      if (e.isCancelled || !mounted || epoch != _domainEpoch) return;
+      setState(() {
+        _domainLoading = false;
+        _domainError = e.detail;
+      });
+    } on Object catch (e) {
+      if (!mounted || epoch != _domainEpoch) return;
+      setState(() {
+        _domainLoading = false;
+        _domainError = e.toString();
+      });
+    }
+  }
+
   Future<void> _handleRefresh() async {
     await _loadMetadata();
     await _fetchPlatformRooms(_selectedPlatform);
+    if (_selectedDomain != null) {
+      await _fetchDomainShowcaseRooms(_selectedDomain!, resetPage: true);
+    }
   }
 
   void _handleDomainShowcaseTap(ContentDomainKind domain, String label) {
     if (_selectedDomain == domain) {
-      setState(() => _selectedDomain = null);
+      setState(() {
+        _selectedDomain = null;
+        _domainSearchRooms = const [];
+        _domainError = null;
+        _domainLoading = false;
+      });
       widget.onNotify?.call('已显示全部漫游品类');
       return;
     }
-    setState(() => _selectedDomain = domain);
+    setState(() {
+      _selectedDomain = domain;
+      _domainSearchRooms = const [];
+      _domainError = null;
+    });
+    if (_hasLiveClient) {
+      unawaited(_fetchDomainShowcaseRooms(domain, resetPage: true));
+      widget.onNotify?.call('正在搜索「$label」实时直播…');
+      return;
+    }
     final candidates = _filteredRooms;
     if (candidates.isNotEmpty) {
       widget.onNotify?.call('已筛选「$label」· ${candidates.length} 个在播现场');
@@ -607,7 +743,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final base = _basePlatformRooms;
     final dom = _selectedDomain;
     if (dom == null) return base;
-    return base.where((r) {
+    final localMatches = base.where((r) {
       if (r.domain == dom) return true;
       if (dom == ContentDomainKind.danceStage &&
           r.aspect == AspectProfile.portrait9x16) {
@@ -618,7 +754,15 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         return true;
       }
       return false;
-    }).toList();
+    });
+    final seen = <String>{};
+    final combined = <LiveCardItem>[];
+    for (final item in [...localMatches, ..._domainSearchRooms]) {
+      if (seen.add(item.roomKey)) {
+        combined.add(item);
+      }
+    }
+    return combined;
   }
 
   @override
@@ -859,7 +1003,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           const SizedBox(height: 16),
 
           // Loading / Error / 2-column frameless poster grid
-          if (_loading)
+          if (_loading || (_domainLoading && rooms.isEmpty))
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 48),
               child: Center(
@@ -875,14 +1019,70 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                     ),
                     const SizedBox(height: 10),
                     Text(
-                      '正在拉取 ${_selectedPlatform == 'ALL' ? '多站精选' : _selectedPlatform.toUpperCase()} 实时频道…',
+                      _selectedDomain != null
+                          ? '正在全网检索「${_domainLabel(_selectedDomain!)}」实时频道…'
+                          : '正在拉取 ${_selectedPlatform == 'ALL' ? '多站精选' : _selectedPlatform.toUpperCase()} 实时频道…',
                       style: TextStyle(color: p.textMuted, fontSize: 12.5),
                     ),
                   ],
                 ),
               ),
             )
-          else if (_loadError != null)
+          else if (_selectedDomain != null &&
+              _domainError != null &&
+              rooms.isEmpty)
+            PrismOpticalSurface(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                children: [
+                  Text(
+                    '检索「${_domainLabel(_selectedDomain!)}」失败',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    _domainError!,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: p.textMuted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 12),
+                  ExpressivePressable(
+                    onTap: () => unawaited(
+                      _fetchDomainShowcaseRooms(
+                        _selectedDomain!,
+                        resetPage: true,
+                      ),
+                    ),
+                    child: Container(
+                      height: 36,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: p.pillActiveBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        '重试拉取',
+                        style: TextStyle(
+                          color: p.pillActiveFg,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (_loadError != null && _selectedDomain == null)
             PrismOpticalSurface(
               padding: const EdgeInsets.all(20),
               child: Column(
@@ -1021,14 +1221,23 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
               itemCount: rooms.length,
               itemBuilder: (context, index) {
                 final item = rooms[index];
+                final isFollowed =
+                    widget.followedKeys.contains(item.roomKey) ||
+                    item.isFollowed;
                 return _PosterTile(
-                  item: item,
+                  item: item.copyWith(isFollowed: isFollowed),
                   animate: widget.animateArtwork,
-                  onTap: () => widget.onOpenRoom(item),
+                  onTap: () =>
+                      widget.onOpenRoom(item.copyWith(isFollowed: isFollowed)),
+                  onToggleFollow: widget.onToggleFollow == null
+                      ? null
+                      : () => widget.onToggleFollow!(
+                          item.copyWith(isFollowed: isFollowed),
+                        ),
                 );
               },
             ),
-            if (_loadingMore)
+            if (_loadingMore || _domainLoading)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 20),
                 child: Center(
@@ -1042,12 +1251,22 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   ),
                 ),
               )
-            else if (_loadMoreError != null)
+            else if ((_selectedDomain != null
+                    ? _domainError
+                    : _loadMoreError) !=
+                null)
               Padding(
                 padding: const EdgeInsets.only(top: 14),
                 child: Center(
                   child: ExpressivePressable(
-                    onTap: _loadMoreRooms,
+                    onTap: () => _selectedDomain != null
+                        ? unawaited(
+                            _fetchDomainShowcaseRooms(
+                              _selectedDomain!,
+                              resetPage: false,
+                            ),
+                          )
+                        : unawaited(_loadMoreRooms()),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 16,
@@ -1071,12 +1290,19 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   ),
                 ),
               )
-            else if (_hasMore)
+            else if (_selectedDomain != null ? _domainHasMore : _hasMore)
               Padding(
                 padding: const EdgeInsets.only(top: 14),
                 child: Center(
                   child: ExpressivePressable(
-                    onTap: _loadMoreRooms,
+                    onTap: () => _selectedDomain != null
+                        ? unawaited(
+                            _fetchDomainShowcaseRooms(
+                              _selectedDomain!,
+                              resetPage: false,
+                            ),
+                          )
+                        : unawaited(_loadMoreRooms()),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 16,
@@ -1256,11 +1482,13 @@ class _PosterTile extends StatelessWidget {
     required this.item,
     required this.onTap,
     required this.animate,
+    this.onToggleFollow,
   });
 
   final LiveCardItem item;
   final VoidCallback onTap;
   final bool animate;
+  final VoidCallback? onToggleFollow;
 
   @override
   Widget build(BuildContext context) {
@@ -1355,14 +1583,48 @@ class _PosterTile extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        item.displayPlatform,
-                        style: const TextStyle(
-                          color: Color(0xCCFFFFFF),
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.4,
-                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            item.displayPlatform,
+                            style: const TextStyle(
+                              color: Color(0xCCFFFFFF),
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.4,
+                            ),
+                          ),
+                          if (onToggleFollow != null) ...[
+                            const SizedBox(width: 5),
+                            GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: onToggleFollow,
+                              child: Semantics(
+                                button: true,
+                                label: item.isFollowed ? '取消关注' : '加入关注',
+                                child: Container(
+                                  width: 26,
+                                  height: 26,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.48),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    item.isFollowed
+                                        ? Icons.favorite_rounded
+                                        : Icons.favorite_border_rounded,
+                                    size: 14,
+                                    color: item.isFollowed
+                                        ? const Color(0xFFFF2D55)
+                                        : Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ],
                   ),

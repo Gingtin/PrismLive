@@ -29,6 +29,8 @@ enum StageLayoutMode {
   final String label;
 }
 
+enum _DanmakuConnState { idle, connecting, connected, unsupported, failed }
+
 enum PlayerSceneMode {
   cleanStage('洁净舞台', 0.24, 0.72, false),
   esportsDanmaku('赛事弹幕', 0.56, 0.90, false),
@@ -65,6 +67,7 @@ class PlayerScreen extends StatefulWidget {
     this.multiViewController,
     this.includePrivate = false,
     this.isTvMode = false,
+    this.enablePreviewSeed = false,
     this.isCollapsed = false,
     this.audioOnly = false,
     this.autoStartRecording = false,
@@ -88,6 +91,7 @@ class PlayerScreen extends StatefulWidget {
   final MultiViewController? multiViewController;
   final bool includePrivate;
   final bool isTvMode;
+  final bool enablePreviewSeed;
   final bool isCollapsed;
   final bool audioOnly;
   final bool autoStartRecording;
@@ -148,6 +152,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   LiveBufferProfile _bufferProfile = LiveBufferProfile.balanced;
   int? _leaseHandleId;
   int? _danmakuSessionId;
+  _DanmakuConnState _danmakuState = _DanmakuConnState.idle;
+  String? _danmakuError;
   String? _relaySessionId;
   RelayStatsDto? _relayStats;
 
@@ -265,8 +271,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
       unawaited(
         _connectLiveSession(autoRecordOnReady: widget.autoStartRecording),
       );
-    } else {
+    } else if (widget.enablePreviewSeed) {
       _seedPreviewDanmaku();
+      if (widget.autoStartRecording && !_controller.isRecording) {
+        unawaited(_toggleRealRecording());
+      }
+    } else {
+      if (widget.client != null) {
+        unawaited(_connectDanmakuForItem(_currentItem, _connectEpoch));
+      }
       if (widget.autoStartRecording && !_controller.isRecording) {
         unawaited(_toggleRealRecording());
       }
@@ -275,7 +288,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   void _startHistoryVisit(LiveCardItem item) {
     final c = widget.client;
-    if (c == null || item.platformId == 'vault') return;
+    if (c == null ||
+        item.platformId == 'vault' ||
+        item.platformId == 'local_recording') {
+      return;
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final hid = 'hist_${item.platformId}_${item.roomId}_$now';
     _activeHistoryId = hid;
@@ -327,6 +344,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (c == null ||
         c is StubPrismCoreClient ||
         item.platformId == 'iptv' ||
+        item.platformId == 'local_recording' ||
         item.platformId == 'vault') {
       return;
     }
@@ -577,6 +595,63 @@ class _PlayerScreenState extends State<PlayerScreen> {
       String loopbackUrl;
       final relayId = 'relay_${item.platformId}_${item.roomId}';
 
+      if (item.platformId == 'local_recording' && item.streamUrl != null) {
+        _currentIsFlv = false;
+        _resolvedQualities = const [];
+        _appliedQualityId = 'local';
+        _resolvedLines = [
+          PlayLineDto(lineId: '本地零拷贝录像', url: item.streamUrl!, format: 'LOCAL'),
+        ];
+        if (mounted && epoch == _connectEpoch) {
+          setState(() {
+            _danmakuState = _DanmakuConnState.unsupported;
+            _danmakuError = null;
+          });
+        }
+        try {
+          final engine = await MediaKitVideoEngine.forDomain(
+            item.domain,
+            audioOnly: _effectiveAudioOnly,
+          );
+          if (!mounted || epoch != _connectEpoch) {
+            await engine.dispose();
+            return;
+          }
+          await engine.setBufferProfile(_bufferProfile);
+          _unbindEngineListeners();
+          if (_ownsVideoEngine) await _videoEngine.dispose();
+          _videoEngine = engine;
+          _ownsVideoEngine = true;
+          _bindEngineListeners(engine, epoch);
+          setState(() {
+            _liveVideoActive = true;
+            _firstFrameReady = false;
+            _statusLabel = '正在打开本地录制文件…';
+          });
+          await WidgetsBinding.instance.endOfFrame;
+          if (!mounted || epoch != _connectEpoch) return;
+          await engine.open(item.streamUrl!, isHls: false);
+          if (_isDirectorActive) {
+            await engine.setMuted(true);
+            await engine.setPlaying(false);
+          } else if (widget.isBackgroundPaused) {
+            await engine.setPlaying(false);
+          }
+          if (!mounted || epoch != _connectEpoch) return;
+          if (!_isDirectorActive && !widget.isBackgroundPaused) {
+            _startFrameWatchdog(engine, epoch);
+          }
+        } on Object catch (e) {
+          if (!mounted || epoch != _connectEpoch) return;
+          setState(() {
+            _connecting = false;
+            _statusLabel = null;
+            _playbackError = '本地录制文件打开失败：$e';
+          });
+        }
+        return;
+      }
+
       if (item.platformId == 'iptv' && item.streamUrl != null) {
         final isFlv = item.streamUrl!.toLowerCase().contains('.flv');
         _currentIsFlv = isFlv;
@@ -712,16 +787,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
 
       // Connect live danmaku (reuse seat lease when available, e.g., niconico)
-      if (item.platformId != 'iptv') {
-        try {
-          final dmSid = _leaseHandleId != null && item.platformId == 'niconico'
-              ? await c.connectDanmakuFromLease(_leaseHandleId!)
-              : await c.connectLiveDanmaku(item.platformId, item.roomId);
-          if (mounted && epoch == _connectEpoch) _danmakuSessionId = dmSid;
-        } on Object catch (e) {
-          debugPrint('Danmaku connect note: $e');
-        }
-      }
+      await _connectDanmakuForItem(item, epoch);
 
       _statsTimer?.cancel();
       _statsTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
@@ -763,6 +829,69 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  Future<void> _connectDanmakuForItem(LiveCardItem item, int epoch) async {
+    final c = widget.client;
+    if (c == null ||
+        item.platformId == 'iptv' ||
+        item.platformId == 'local_recording' ||
+        item.platformId == 'vault') {
+      if (mounted && epoch == _connectEpoch) {
+        setState(() {
+          _danmakuState = _DanmakuConnState.unsupported;
+          _danmakuError = null;
+        });
+      }
+      return;
+    }
+    if (mounted && epoch == _connectEpoch) {
+      setState(() {
+        _danmakuState = _DanmakuConnState.connecting;
+        _danmakuError = null;
+      });
+    }
+    try {
+      final dmSid = _leaseHandleId != null && item.platformId == 'niconico'
+          ? await c.connectDanmakuFromLease(_leaseHandleId!)
+          : await c.connectLiveDanmaku(item.platformId, item.roomId);
+      if (mounted && epoch == _connectEpoch) {
+        setState(() {
+          _danmakuSessionId = dmSid;
+          _danmakuState = _DanmakuConnState.connected;
+          _danmakuError = null;
+        });
+      } else {
+        unawaited(c.closeDanmakuSession(dmSid));
+      }
+    } on AppErrorDto catch (e) {
+      if (!mounted || epoch != _connectEpoch) return;
+      final unsupported =
+          e.code == 'unimplemented' || e.code == 'not_supported';
+      setState(() {
+        _danmakuState = unsupported
+            ? _DanmakuConnState.unsupported
+            : _DanmakuConnState.failed;
+        _danmakuError = unsupported ? null : e.detail;
+      });
+    } on Object catch (e) {
+      if (!mounted || epoch != _connectEpoch) return;
+      setState(() {
+        _danmakuState = _DanmakuConnState.failed;
+        _danmakuError = '$e';
+      });
+    }
+  }
+
+  Future<void> _reconnectDanmaku() async {
+    final c = widget.client;
+    if (c == null) return;
+    if (_danmakuSessionId != null) {
+      final sid = _danmakuSessionId!;
+      _danmakuSessionId = null;
+      unawaited(c.closeDanmakuSession(sid));
+    }
+    await _connectDanmakuForItem(_currentItem, _connectEpoch);
+  }
+
   Future<void> _switchToRoomInternal(
     LiveCardItem nextRoom, {
     required bool fromVerticalSwipe,
@@ -781,6 +910,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _resolvedLines = const [];
       _appliedQualityId = '';
       _liveChatFeed.clear();
+      _danmakuState = _DanmakuConnState.idle;
+      _danmakuError = null;
       _playbackError = null;
       _relayStats = null;
       _bufferProfile = DecoderPolicyConfig.forDomain(
@@ -807,8 +938,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     if (_useLiveBackend) {
       await _connectLiveSession(autoRecordOnReady: autoRecord);
-    } else if (autoRecord && !_controller.isRecording) {
-      await _toggleRealRecording();
+    } else {
+      if (!widget.enablePreviewSeed && widget.client != null) {
+        if (_danmakuSessionId != null) {
+          final sid = _danmakuSessionId!;
+          _danmakuSessionId = null;
+          unawaited(widget.client!.closeDanmakuSession(sid));
+        }
+        unawaited(_connectDanmakuForItem(nextRoom, _connectEpoch));
+      }
+      if (autoRecord && !_controller.isRecording) {
+        await _toggleRealRecording();
+      }
     }
   }
 
@@ -938,18 +1079,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
     } else {
       final baseDir = widget.appFilesDir ?? Directory.systemTemp.path;
       final outDir = '$baseDir${Platform.pathSeparator}recordings';
-      final ok = await c.startZeroCopyRecord(
-        sessionId: rid,
-        outputDir: outDir,
-        filePrefix: '${_currentItem.platformId}_${_currentItem.roomId}',
-        maxSliceDurationSecs: _controller.recordingSplitMinutes * 60,
-      );
-      if (ok) {
-        _controller.dispatch(PlayerAction.toggleRecording);
-        widget.onRecordingChanged?.call();
-        widget.onNotify?.call('零拷贝直录已开始');
-      } else {
-        widget.onNotify?.call('当前流尚未就绪，暂无法启动录制');
+      try {
+        final ok = await c.startZeroCopyRecord(
+          sessionId: rid,
+          outputDir: outDir,
+          filePrefix: '${_currentItem.platformId}_${_currentItem.roomId}',
+          maxSliceDurationSecs: _controller.recordingSplitMinutes * 60,
+        );
+        if (ok) {
+          _controller.dispatch(PlayerAction.toggleRecording);
+          widget.onRecordingChanged?.call();
+          widget.onNotify?.call('零拷贝直录已开始');
+        } else {
+          const msg = '当前流尚未就绪，暂无法启动录制';
+          _controller.showFeedbackToast(msg);
+          widget.onNotify?.call(msg);
+        }
+      } on Object catch (e) {
+        final msg = '启动录制失败：${e is AppErrorDto ? e.detail : e}';
+        _controller.showFeedbackToast(msg);
+        widget.onNotify?.call(msg);
       }
     }
   }
@@ -1032,7 +1181,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   List<DanmakuItem> _drainDanmaku(int maxBatch) {
     final dmSid = _danmakuSessionId;
-    if (_useLiveBackend && dmSid != null && widget.client != null) {
+    if (dmSid != null &&
+        widget.client != null &&
+        (_useLiveBackend || !widget.enablePreviewSeed)) {
       final rawBatch = widget.client!.drainDanmakuFrame(
         dmSid,
         maxBatch: maxBatch,
@@ -1191,7 +1342,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       ].join(' · '),
                     ),
                 ]
-              : _fallbackCdnLines;
+              : (widget.enablePreviewSeed
+                    ? _fallbackCdnLines
+                    : const <(String, String)>[]);
 
           return SafeArea(
             child: Padding(
@@ -1296,52 +1449,74 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      for (var i = 0; i < lineLabels.length; i++)
-                        ExpressivePressable(
-                          pressedScale: 0.98,
-                          onTap: () async {
-                            await _switchCdnLine(i);
-                            if (ctx.mounted) setSheet(() {});
-                          },
-                          child: Container(
-                            margin: const EdgeInsets.only(bottom: 8),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 11,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _selectedLine == i
-                                  ? Colors.white.withValues(alpha: 0.16)
-                                  : Colors.white.withValues(alpha: 0.06),
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    lineLabels[i].$1,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                                Text(
-                                  lineLabels[i].$2,
-                                  style: const TextStyle(
-                                    color: Color(0xA8FFFFFF),
-                                    fontSize: 12,
-                                    fontFeatures: PrismTheme.tabularFeatures,
-                                  ),
-                                ),
-                              ],
+                      if (lineLabels.isEmpty)
+                        Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 11,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.06),
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                          child: const Text(
+                            '当前暂无可用 CDN 线路',
+                            style: TextStyle(
+                              color: Color(0xA8FFFFFF),
+                              fontSize: 12.5,
                             ),
                           ),
-                        ),
+                        )
+                      else
+                        for (var i = 0; i < lineLabels.length; i++)
+                          ExpressivePressable(
+                            pressedScale: 0.98,
+                            onTap: () async {
+                              await _switchCdnLine(i);
+                              if (ctx.mounted) setSheet(() {});
+                            },
+                            child: Container(
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 11,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _selectedLine == i
+                                    ? Colors.white.withValues(alpha: 0.16)
+                                    : Colors.white.withValues(alpha: 0.06),
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      lineLabels[i].$1,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    lineLabels[i].$2,
+                                    style: const TextStyle(
+                                      color: Color(0xA8FFFFFF),
+                                      fontSize: 12,
+                                      fontFeatures: PrismTheme.tabularFeatures,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                       const SizedBox(height: 8),
                       const Text(
                         '直播缓冲策略',
@@ -2509,11 +2684,65 @@ class _PlayerScreenState extends State<PlayerScreen> {
               if (_liveChatFeed.isNotEmpty)
                 for (final line in _liveChatFeed)
                   _EditorialChatLine(user: line.user, message: line.text)
-              else if (_useLiveBackend)
-                const Text(
-                  '弹幕通道已连接，等待观众实时发言…',
-                  style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
-                )
+              else if (!widget.enablePreviewSeed)
+                switch (_danmakuState) {
+                  _DanmakuConnState.connecting => const Text(
+                    '正在连接实时弹幕通道…',
+                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+                  ),
+                  _DanmakuConnState.connected => const Text(
+                    '弹幕通道已连接，等待观众实时发言…',
+                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+                  ),
+                  _DanmakuConnState.unsupported => const Text(
+                    '当前信号源不支持实时弹幕（IPTV / 本地录制 / 扩展源）',
+                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+                  ),
+                  _DanmakuConnState.failed => Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '弹幕连接失败：${_danmakuError ?? '连接异常'}',
+                        style: const TextStyle(
+                          color: Color(0xFFFF8A80),
+                          fontSize: 13,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      ExpressivePressable(
+                        pressedScale: 0.94,
+                        onTap: () => unawaited(_reconnectDanmaku()),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.20),
+                            ),
+                          ),
+                          child: const Text(
+                            '重连弹幕',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  _DanmakuConnState.idle => const Text(
+                    '等待实时弹幕通道就绪…',
+                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+                  ),
+                }
               else ...[
                 const _EditorialChatLine(
                   user: '林间风',

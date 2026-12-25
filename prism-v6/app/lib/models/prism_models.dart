@@ -24,19 +24,35 @@ enum ArtworkScene {
   privateVault,
 }
 
+const Set<String> _httpsUpgradableCoverHosts = {
+  'i0.hdslb.com',
+  'i1.hdslb.com',
+  'i2.hdslb.com',
+  'p1.music.126.net',
+  'p2.music.126.net',
+  'rpic.douyucdn.cn',
+  'livepic.huya.com',
+};
+
 /// Normalizes cover/poster URLs returned by diverse live platforms
-/// (including protocol-relative `//...`, `http://...`, and `https://...`).
+/// (including protocol-relative `//...`, `http://...`, and `https://...`),
+/// upgrading known HTTPS-capable cover CDNs automatically.
 String? normalizeCoverUrl(String? raw) {
   if (raw == null) return null;
   final trimmed = raw.trim();
   if (trimmed.isEmpty) return null;
-  if (trimmed.startsWith('//')) {
-    return 'https:$trimmed';
+  var normalized = trimmed.startsWith('//') ? 'https:$trimmed' : trimmed;
+  if (!normalized.startsWith('https://') && !normalized.startsWith('http://')) {
+    return null;
   }
-  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
-    return trimmed;
+  if (normalized.startsWith('http://')) {
+    final uri = Uri.tryParse(normalized);
+    if (uri != null &&
+        _httpsUpgradableCoverHosts.contains(uri.host.toLowerCase())) {
+      normalized = uri.replace(scheme: 'https').toString();
+    }
   }
-  return null;
+  return normalized;
 }
 
 /// Formats raw viewer / online popularity integers into compact Chinese badges.

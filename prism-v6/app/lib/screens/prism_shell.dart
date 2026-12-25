@@ -6,11 +6,13 @@ import 'package:flutter/services.dart';
 import '../bridge/platform_bridge.dart';
 import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
+import '../models/prism_preferences.dart';
 import '../state/multiview_controller.dart';
 import '../theme/prism_spring.dart';
 import '../theme/prism_theme.dart';
 import '../widgets/adaptive_live_card.dart';
 import '../widgets/cinema_stage_artwork.dart';
+import 'channels_screen.dart';
 import 'discover_screen.dart';
 import 'player_screen.dart';
 import 'settings_screen.dart';
@@ -38,6 +40,9 @@ class PrismShell extends StatefulWidget {
     this.appFilesDir,
     this.nativeConnected = false,
     this.enablePreviewSeed = false,
+    this.vaultWarning,
+    this.uiPreferences = const PrismUiPreferences(),
+    this.onUiPreferencesChanged,
     this.animateArtwork = true,
   });
 
@@ -51,6 +56,9 @@ class PrismShell extends StatefulWidget {
   final String? appFilesDir;
   final bool nativeConnected;
   final bool enablePreviewSeed;
+  final String? vaultWarning;
+  final PrismUiPreferences uiPreferences;
+  final ValueChanged<PrismUiPreferences>? onUiPreferencesChanged;
   final bool animateArtwork;
 
   @override
@@ -65,10 +73,11 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
 
   int _selectedTab = 0;
   int _heroIndex = 0;
+  int _vaultRevision = 0;
   String _selectedSpaceId = 'all';
   String? _expandedCardKey;
   ContentFilterPolicy _policy = const ContentFilterPolicy();
-  bool _isTvMode = false;
+  late bool _isTvMode = widget.uiPreferences.isTvMode;
 
   late List<SpaceItem> _spaces;
   late List<LiveCardItem> _feed;
@@ -353,6 +362,27 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
     if (!_usePreviewSeed) {
       unawaited(_hydrateFromBackend());
     }
+    if (widget.vaultWarning != null && widget.vaultWarning!.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showNotice(widget.vaultWarning!);
+      });
+    }
+  }
+
+  void _bumpVaultRevision() {
+    if (mounted) {
+      setState(() => _vaultRevision++);
+    }
+  }
+
+  void _selectTab(int idx) {
+    if (_selectedTab == idx) return;
+    setState(() {
+      _selectedTab = idx;
+      if (idx == 1 || idx == 2) {
+        _vaultRevision++;
+      }
+    });
   }
 
   void _onHomeScroll() {
@@ -429,8 +459,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       coverUrl: f.coverUrl,
       customSpaceId: f.customSpaceId,
       accentColorValue: _accentForPlatform(f.platformId, f.domain),
-      specBadge: '已关注',
-      isLive: true,
+      specBadge: _usePreviewSeed ? '已关注' : '检测中…',
+      viewerLabel: _usePreviewSeed ? 'LIVE' : '检测中',
+      isLive: _usePreviewSeed,
       isFollowed: true,
     );
   }
@@ -663,10 +694,21 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       final byKey = <String, LiveStatusSnapshotDto>{
         for (final s in snaps) '${s.platformId}:${s.roomId}': s,
       };
+      var failedCount = 0;
+      for (final s in snaps) {
+        if (s.error != null) failedCount++;
+      }
       setState(() {
         _feed = _feed.map((item) {
           final snap = byKey[item.roomKey];
-          if (snap == null || snap.error != null) return item;
+          if (snap == null) return item;
+          if (snap.error != null) {
+            return item.copyWith(
+              isLive: false,
+              viewerLabel: '探活失败',
+              specBadge: '探活失败',
+            );
+          }
           final vStr = formatViewerCount(snap.viewerCount);
           return item.copyWith(
             isLive: snap.isLive,
@@ -682,11 +724,95 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
           );
         }).toList();
       });
+      if (failedCount == snaps.length && failedCount > 0) {
+        _showNotice('部分关注房间探活失败，下拉可重试');
+      }
     } on Object catch (e) {
       if (mounted) {
+        final targetKeys = targets
+            .map((t) => '${t.platformId}:${t.roomId}')
+            .toSet();
+        setState(() {
+          _feed = _feed.map((item) {
+            if (!targetKeys.contains(item.roomKey) ||
+                item.specBadge != '检测中…') {
+              return item;
+            }
+            return item.copyWith(
+              isLive: false,
+              viewerLabel: '探活超时',
+              specBadge: '探活超时',
+            );
+          }).toList();
+        });
         _showNotice('直播状态探活异常：$e');
       }
     }
+  }
+
+  Future<void> _rotateDiscoveryRecommendations() async {
+    if (_loadingMore || _initialLoading) return;
+    final nextPage = _hasMorePopular ? _popularPage + 1 : 1;
+    setState(() {
+      _loadingMore = true;
+      _loadMoreError = null;
+    });
+    try {
+      var pop = await _fetchPopularDiscoveryPage(
+        nextPage,
+        includePrivate: _policy.allowNsfw && !_isTvMode,
+      );
+      var effectivePage = nextPage;
+      if (pop.items.isEmpty && nextPage != 1) {
+        effectivePage = 1;
+        pop = await _fetchPopularDiscoveryPage(
+          1,
+          includePrivate: _policy.allowNsfw && !_isTvMode,
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _feed = pop.items;
+        _popularPage = effectivePage;
+        _hasMorePopular = pop.hasMore;
+        _heroIndex = 0;
+        _loadingMore = false;
+        if (!_hasActiveStage && pop.items.isNotEmpty) {
+          _activeRoom = pop.items.first;
+        }
+      });
+      _showNotice('已切换第 $effectivePage 批热门推荐');
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingMore = false;
+        _loadMoreError = e is AppErrorDto ? e.detail : e.toString();
+      });
+      _showNotice('换一批失败：$e');
+    }
+  }
+
+  void _openIptvChannelsScreen() {
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (ctx) => ChannelsScreen(
+              client: _client,
+              policy: _policy,
+              isTvMode: _isTvMode,
+              onOpenChannel: (item) {
+                Navigator.of(ctx).pop();
+                _openRoom(item);
+              },
+              onOpenSettings: () {
+                Navigator.of(ctx).pop();
+                _selectTab(2);
+              },
+              onNotify: _showNotice,
+            ),
+          ),
+        )
+        .then((_) => _bumpVaultRevision());
   }
 
   Future<void> _probeFollowedRooms() async {
@@ -995,6 +1121,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
 
     fut
         .then((_) {
+          _bumpVaultRevision();
           _showNotice(nowFollowed ? '已关注 ${target.creatorName}' : '已取消关注');
         })
         .catchError((Object e) {
@@ -1390,9 +1517,16 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                           DiscoverScreen(
                             client: _client,
                             includePrivate: _policy.allowNsfw && !_isTvMode,
+                            isTvMode: _isTvMode,
+                            vaultRevision: _vaultRevision,
                             rooms: _policyAllowedFeed,
+                            followedKeys: _feed
+                                .where((e) => e.isFollowed)
+                                .map(_cardKey)
+                                .toSet(),
                             animateArtwork: widget.animateArtwork,
                             onOpenRoom: _openRoom,
+                            onToggleFollow: _toggleFollow,
                             onSelectDomain: (dom) {
                               final matches = _policyAllowedFeed
                                   .where((r) => r.domain == dom)
@@ -1405,24 +1539,30 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                             },
                             onNotify: _showNotice,
                             onOpenPassport: (plat) {
-                              setState(() => _selectedTab = 2);
+                              _selectTab(2);
                               _showNotice('请在「片库 → 站点通行证」完成 $plat 登录');
                             },
                           ),
                           SettingsScreen(
                             client: _client,
                             coreVersion: widget.coreVersion,
+                            appFilesDir: widget.appFilesDir,
                             nativeConnected: widget.nativeConnected,
+                            vaultRevision: _vaultRevision,
                             policy: _policy,
                             isTvMode: _isTvMode,
                             themeMode: widget.themeMode,
                             aesthetic: widget.aesthetic,
+                            uiPreferences: widget.uiPreferences,
+                            onUiPreferencesChanged:
+                                widget.onUiPreferencesChanged,
                             activeRecordings: _activeRecordings,
                             onThemeModeChanged: widget.onThemeModeChanged,
                             onAestheticChanged: widget.onAestheticChanged,
                             onPolicyChanged: (next) {
                               setState(() {
                                 _policy = next;
+                                _vaultRevision++;
                                 if (!next.allowNsfw &&
                                     _selectedSpaceId == 'private') {
                                   _selectedSpaceId = 'all';
@@ -1440,7 +1580,13 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                               }
                             },
                             onTvModePreviewChanged: (v) {
-                              setState(() => _isTvMode = v);
+                              setState(() {
+                                _isTvMode = v;
+                                _vaultRevision++;
+                              });
+                              widget.onUiPreferencesChanged?.call(
+                                widget.uiPreferences.copyWith(isTvMode: v),
+                              );
                               unawaited(
                                 _client.loadPluginsFromStore(
                                   policy: _policy,
@@ -1451,10 +1597,14 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                             onOpenChannel: _openRoom,
                             onTriggerBackupImport: () =>
                                 unawaited(_probeFollowedRooms()),
-                            onFollowsChanged: () =>
-                                unawaited(_hydrateFromBackend(isRefresh: true)),
-                            onRecordingsChanged: () =>
-                                unawaited(_refreshRecordings()),
+                            onFollowsChanged: () {
+                              _bumpVaultRevision();
+                              unawaited(_hydrateFromBackend(isRefresh: true));
+                            },
+                            onRecordingsChanged: () {
+                              _bumpVaultRevision();
+                              unawaited(_refreshRecordings());
+                            },
                             onNotify: _showNotice,
                             onProxyPresetChanged: (preset, proxyUrl) {
                               unawaited(_client.setNetworkProxy(proxyUrl));
@@ -1559,6 +1709,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                           multiViewController: _multiView,
                           includePrivate: _policy.allowNsfw && !_isTvMode,
                           isTvMode: _isTvMode,
+                          enablePreviewSeed: _usePreviewSeed,
                           isCollapsed: !_stageOpen,
                           audioOnly: _miniAudioOnly && !_stageOpen,
                           autoStartRecording: _pendingAutoRecord,
@@ -1568,7 +1719,10 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                           onActiveRoomChanged: _handleStageRoomChanged,
                           onRoomHydrated: _handleRoomHydrated,
                           onToggleFollow: _toggleFollow,
-                          onRecordingChanged: _refreshRecordings,
+                          onRecordingChanged: () {
+                            _bumpVaultRevision();
+                            unawaited(_refreshRecordings());
+                          },
                           onPlayAudioOnlyCollapse: _startAudioOnlySession,
                           onNotify: _showNotice,
                         ),
@@ -1872,7 +2026,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                     ),
                   ),
                   GestureDetector(
-                    onTap: () => _hydrateFromBackend(isRefresh: true),
+                    onTap: () => unawaited(_rotateDiscoveryRecommendations()),
                     child: Text(
                       '换一批',
                       style: TextStyle(
@@ -1883,6 +2037,56 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                     ),
                   ),
                 ],
+              ),
+            ),
+          ],
+          if (_selectedSpaceId == 'tv') ...[
+            const SizedBox(height: 10),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: ExpressivePressable(
+                pressedScale: 0.98,
+                onTap: _openIptvChannelsScreen,
+                child: PrismOpticalSurface(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.live_tv_rounded,
+                        size: 18,
+                        color: p.textPrimary,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'IPTV 与 XMLTV 节目单中心',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        '打开 IPTV 与节目单',
+                        style: TextStyle(
+                          color: p.textMuted,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: p.textMuted,
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ],
@@ -2026,7 +2230,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                     Text(
                       _selectedSpaceId == 'all'
                           ? '可前往「漫游」探索 34 个直播平台，或点击右下角搜索按钮粘贴直播链接直达。'
-                          : '可在任意直播卡片展开「••• → 分组」将主播移入此空间。',
+                          : (_selectedSpaceId == 'tv'
+                                ? '打开 IPTV 与节目单中心管理 M3U 订阅与 XMLTV 实时节目单。'
+                                : '可在任意直播卡片展开「••• → 分组」将主播移入此空间。'),
                       textAlign: TextAlign.center,
                       style: TextStyle(color: p.textMuted, fontSize: 12.5),
                     ),
@@ -2036,10 +2242,12 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                       children: [
                         ExpressivePressable(
                           onTap: () {
-                            if (_selectedSpaceId != 'all') {
+                            if (_selectedSpaceId == 'tv') {
+                              _openIptvChannelsScreen();
+                            } else if (_selectedSpaceId != 'all') {
                               setState(() => _selectedSpaceId = 'all');
                             } else {
-                              setState(() => _selectedTab = 1);
+                              _selectTab(1);
                             }
                           },
                           child: Container(
@@ -2053,7 +2261,11 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                               ),
                             ),
                             child: Text(
-                              _selectedSpaceId != 'all' ? '返回全部关注' : '前往漫游探索',
+                              _selectedSpaceId == 'tv'
+                                  ? '管理与播放 IPTV 频道'
+                                  : (_selectedSpaceId != 'all'
+                                        ? '返回全部关注'
+                                        : '前往漫游探索'),
                               style: TextStyle(
                                 color: p.pillActiveFg,
                                 fontSize: 12.5,
@@ -2673,7 +2885,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                     Expanded(
                       child: ExpressivePressable(
                         pressedScale: 0.94,
-                        onTap: () => setState(() => _selectedTab = i),
+                        onTap: () => _selectTab(i),
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 220),
                           curve: Curves.easeOutCubic,
@@ -2779,7 +2991,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
         children: [
           for (var i = 0; i < items.length; i++) ...[
             ExpressivePressable(
-              onTap: () => setState(() => _selectedTab = i),
+              onTap: () => _selectTab(i),
               child: Container(
                 width: 60,
                 padding: const EdgeInsets.symmetric(vertical: 10),

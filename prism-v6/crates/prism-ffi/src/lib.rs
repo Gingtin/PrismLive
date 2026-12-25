@@ -2840,6 +2840,84 @@ pub fn list_tier1_platforms() -> Vec<(String, String)> {
         .collect()
 }
 
+fn parse_plugin_url_parts(url_str: &str) -> Option<(String, String)> {
+    let rest = url_str
+        .strip_prefix("https://")
+        .or_else(|| url_str.strip_prefix("http://"))?;
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    }
+    .trim()
+    .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let without_frag = tail.split('#').next().unwrap_or(tail);
+    let (path, query) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (without_frag, ""),
+    };
+    let segments: Vec<&str> = path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let room_id = if let Some(first) = segments.first() {
+        let lower = first.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "live" | "room" | "r" | "in" | "b" | "channel"
+        ) {
+            segments.get(1).copied().or(Some(*first))
+        } else {
+            Some(*first)
+        }
+        .map(ToString::to_string)
+    } else {
+        query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let key = k.trim();
+            let val = v.trim();
+            if (key == "id" || key == "room_id") && !val.is_empty() {
+                Some(val.to_string())
+            } else {
+                None
+            }
+        })
+    }?;
+    Some((host, room_id))
+}
+
+fn resolve_plugin_url(raw: &str) -> Option<ResolvedTarget> {
+    let url_token = raw
+        .split_whitespace()
+        .find(|t| t.starts_with("https://") || t.starts_with("http://"))?;
+    let (host, room_id) = parse_plugin_url_parts(url_token)?;
+    let lc = lifecycle().ok()?;
+    let plugins = lc.loaded_plugins.read();
+    let matched = plugins.values().find(|plugin| {
+        plugin.manifest.allowed_hosts.iter().any(|raw_allowed| {
+            let allowed = raw_allowed
+                .trim()
+                .trim_start_matches("*.")
+                .to_ascii_lowercase();
+            !allowed.is_empty() && (host == allowed || host.ends_with(&format!(".{allowed}")))
+        })
+    })?;
+    Some(ResolvedTarget {
+        display_name: matched.manifest.name.clone(),
+        platform_id: matched.manifest.id.clone(),
+        room_id,
+    })
+}
+
 pub fn resolve_live_input(raw: &str) -> PrismResult<ResolvedTarget> {
     if let Ok(target) = SiteRegistry::with_builtin_tier1().resolve_input(raw) {
         return Ok(target);
@@ -2858,6 +2936,9 @@ pub fn resolve_live_input(raw: &str) -> PrismResult<ResolvedTarget> {
                 }
             }
         }
+    }
+    if let Some(target) = resolve_plugin_url(raw) {
+        return Ok(target);
     }
     Err(PrismError::InvalidArgument(format!(
         "unrecognized live link or room id: {raw}"
@@ -3350,5 +3431,50 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_app_db);
         let _ = std::fs::remove_file(tmp_app_db.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(tmp_app_db.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn resolve_live_input_matches_loaded_plugin_allowed_hosts() {
+        assert!(init_core().is_ok());
+        let script = b"function getRoomInfo(id) { return { room_id: id, is_live: false }; }";
+        let sha = prism_plugin::compute_script_sha256_hex(script);
+        let manifest_json = serde_json::json!({
+            "id": "demo_ext_site",
+            "name": "Demo Ext Site",
+            "version": "1.0.0",
+            "author": "local",
+            "domains": [{ "kind": "custom", "value": "demo" }],
+            "content_rating": "general",
+            "allowed_hosts": ["live.example-plugin.org"],
+            "script_sha256_hex": sha,
+            "signature_hex": ""
+        });
+        let manifest: PluginManifest = serde_json::from_value(manifest_json).unwrap();
+        let verified = verify_plugin_bundle(
+            manifest,
+            script,
+            &PluginVerifyOptions {
+                trusted_pubkeys_hex: Vec::new(),
+                allow_unsigned_local_dev: true,
+            },
+            &ContentFilterPolicy::default(),
+            false,
+        )
+        .unwrap();
+        let lc = lifecycle().unwrap();
+        lc.loaded_plugins
+            .write()
+            .insert("demo_ext_site".to_string(), verified);
+
+        let direct = resolve_live_input("https://live.example-plugin.org/creator42").unwrap();
+        assert_eq!(direct.platform_id, "demo_ext_site");
+        assert_eq!(direct.room_id, "creator42");
+        assert_eq!(direct.display_name, "Demo Ext Site");
+
+        let nested = resolve_live_input("https://sub.live.example-plugin.org/live/room99").unwrap();
+        assert_eq!(nested.platform_id, "demo_ext_site");
+        assert_eq!(nested.room_id, "room99");
+
+        lc.loaded_plugins.write().remove("demo_ext_site");
     }
 }

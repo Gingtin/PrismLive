@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,13 +8,14 @@ import 'package:flutter/services.dart';
 import '../bridge/platform_bridge.dart';
 import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
+import '../models/prism_preferences.dart';
 import '../theme/prism_spring.dart';
 import '../theme/prism_theme.dart';
 import 'channels_screen.dart';
 
 enum NetworkProxyPreset {
   transparent('透明网关兼容', '自动放行 198.18.0.0/15 Fake-IP，同时拦截内网 SSRF'),
-  system('跟随系统代理', '使用自定义 HTTP/SOCKS5 代理配置'),
+  system('跟随系统代理', '使用自定义 HTTP/SOCKS5 或系统环境变量代理'),
   direct('直连模式', '绕过本地代理，直连上游直播 CDN');
 
   const NetworkProxyPreset(this.label, this.description);
@@ -21,15 +23,29 @@ enum NetworkProxyPreset {
   final String description;
 }
 
+class _SavedRecordingFile {
+  const _SavedRecordingFile({
+    required this.name,
+    required this.path,
+    required this.sizeBytes,
+    required this.modifiedAt,
+  });
+
+  final String name;
+  final String path;
+  final int sizeBytes;
+  final DateTime modifiedAt;
+}
+
 /// Studio & Vault screen ("片库与中继") wired end-to-end to `PrismCoreClient`:
-/// - Zero-copy recording telemetry & synced stop controls
+/// - Zero-copy recording telemetry, synced stop controls & saved local file playback/delete
 /// - Cursor-paginated Watch History (`listHistoryPage`, `deleteHistory`, `clearHistory`)
-/// - 13-platform Encrypted Passports (`listAuthSessions`, `setAuthCookie`,
+/// - 15-platform Encrypted Passports (`listAuthSessions`, `setAuthCookie`,
 ///   `importNetscapeCookies`, `deleteAuthSession`, Android HTTPS WebView)
 /// - IPTV & XMLTV EPG subscriptions
 /// - v5 Backup transactional import -> immediate Home feed refresh
-/// - QuickJS-NG Plugin Sandbox installer + interactive `probePlugin` tester
-/// - SSRF proxy presets & Stealth Private Space Vault.
+/// - QuickJS-NG Plugin Sandbox installer (text / local path / HTTPS URL), probe & direct room launch
+/// - Persisted SSRF proxy presets & Stealth Private Space Vault.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -41,8 +57,12 @@ class SettingsScreen extends StatefulWidget {
     required this.onTvModePreviewChanged,
     this.client,
     this.coreVersion,
+    this.appFilesDir,
     this.nativeConnected = false,
+    this.vaultRevision = 0,
     this.aesthetic = PrismAesthetic.obsidianCinema,
+    this.uiPreferences = const PrismUiPreferences(),
+    this.onUiPreferencesChanged,
     this.onAestheticChanged,
     this.activeRecordings = const [],
     this.onOpenChannel,
@@ -61,8 +81,12 @@ class SettingsScreen extends StatefulWidget {
   final ValueChanged<bool> onTvModePreviewChanged;
   final PrismCoreClient? client;
   final String? coreVersion;
+  final String? appFilesDir;
   final bool nativeConnected;
+  final int vaultRevision;
   final PrismAesthetic aesthetic;
+  final PrismUiPreferences uiPreferences;
+  final ValueChanged<PrismUiPreferences>? onUiPreferencesChanged;
   final ValueChanged<PrismAesthetic>? onAestheticChanged;
   final List<String> activeRecordings;
   final ValueChanged<LiveCardItem>? onOpenChannel;
@@ -78,32 +102,43 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  NetworkProxyPreset _proxyPreset = NetworkProxyPreset.transparent;
-  String _customProxyUrl = '';
+  late NetworkProxyPreset _proxyPreset = _presetFromName(
+    widget.uiPreferences.proxyPreset,
+  );
+  late String _customProxyUrl = widget.uiPreferences.customProxyUrl;
   bool _showAllPassports = false;
   List<AccountSessionMetaDto> _authSessions = const [];
   List<PluginRecordDto> _plugins = const [];
   List<WatchHistoryEntryDto> _recentHistory = const [];
+  List<_SavedRecordingFile> _savedRecordings = const [];
   bool _hasMoreHistory = false;
   int _iptvSubCount = 0;
   final Map<String, RelayStatsDto> _recordingStats = {};
 
-  /// Complete 13 built-in auth platforms matching `crates/prism-core/src/auth.rs`.
+  /// Complete 15 built-in auth platforms matching `crates/prism-core/src/auth.rs`.
   static const _passportPlatforms = [
     ('bilibili', 'Bilibili'),
-    ('douyin', '抖音'),
-    ('niconico', 'Niconico'),
-    ('chzzk', 'CHZZK'),
-    ('twitch', 'Twitch'),
-    ('fc2live', 'FC2 Live'),
-    ('xiaohongshu', '小红书'),
-    ('kuaishou', '快手'),
-    ('huya', '虎牙'),
     ('douyu', '斗鱼'),
+    ('huya', '虎牙'),
+    ('douyin', '抖音'),
+    ('kuaishou', '快手'),
+    ('xiaohongshu', '小红书'),
+    ('twitch', 'Twitch'),
     ('youtube', 'YouTube'),
     ('kick', 'Kick'),
     ('soop', 'SOOP'),
+    ('chzzk', 'CHZZK'),
+    ('niconico', 'Niconico'),
+    ('pandalive', 'PandaLive'),
+    ('twitcasting', 'TwitCasting'),
+    ('fc2live', 'FC2 Live'),
   ];
+
+  static NetworkProxyPreset _presetFromName(String name) => switch (name) {
+    'system' => NetworkProxyPreset.system,
+    'direct' => NetworkProxyPreset.direct,
+    _ => NetworkProxyPreset.transparent,
+  };
 
   @override
   void initState() {
@@ -114,7 +149,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.uiPreferences.proxyPreset !=
+            widget.uiPreferences.proxyPreset ||
+        oldWidget.uiPreferences.customProxyUrl !=
+            widget.uiPreferences.customProxyUrl) {
+      _proxyPreset = _presetFromName(widget.uiPreferences.proxyPreset);
+      _customProxyUrl = widget.uiPreferences.customProxyUrl;
+    }
     if (oldWidget.client != widget.client ||
+        oldWidget.appFilesDir != widget.appFilesDir ||
+        oldWidget.vaultRevision != widget.vaultRevision ||
         oldWidget.policy.allowNsfw != widget.policy.allowNsfw ||
         oldWidget.isTvMode != widget.isTvMode ||
         oldWidget.activeRecordings.length != widget.activeRecordings.length) {
@@ -122,9 +166,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  Future<List<_SavedRecordingFile>> _scanSavedRecordings() async {
+    final filesDir = widget.appFilesDir;
+    if (filesDir == null || filesDir.trim().isEmpty) return const [];
+    final recDir = Directory('$filesDir${Platform.pathSeparator}recordings');
+    try {
+      if (!await recDir.exists()) return const [];
+      const exts = {'.flv', '.ts', '.mp4', '.m4s', '.mkv'};
+      final items = <_SavedRecordingFile>[];
+      final entities = await recDir.list(followLinks: false).toList();
+      for (final entity in entities) {
+        if (entity is! File) continue;
+        final lower = entity.path.toLowerCase();
+        if (!exts.any(lower.endsWith)) continue;
+        final stat = await entity.stat();
+        final name = entity.path.split(Platform.pathSeparator).last;
+        items.add(
+          _SavedRecordingFile(
+            name: name,
+            path: entity.path,
+            sizeBytes: stat.size,
+            modifiedAt: stat.modified,
+          ),
+        );
+      }
+      items.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+      return items;
+    } on Object {
+      return const [];
+    }
+  }
+
   Future<void> _refreshVaultState() async {
     final c = widget.client;
-    if (c == null) return;
+    final savedFiles = await _scanSavedRecordings();
+    if (c == null) {
+      if (!mounted) return;
+      setState(() => _savedRecordings = savedFiles);
+      return;
+    }
     try {
       List<AccountSessionMetaDto> sessions = const [];
       try {
@@ -153,17 +233,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _iptvSubCount = subs.length;
         _recentHistory = histPage.items;
         _hasMoreHistory = histPage.hasMore;
+        _savedRecordings = savedFiles;
         _recordingStats
           ..clear()
           ..addAll(stats);
       });
     } on Object {
-      // Keep last known UI state.
+      if (mounted) {
+        setState(() => _savedRecordings = savedFiles);
+      }
     }
   }
 
   Future<void> _openPassportSheet(String platformId, String displayName) async {
-    final p = PrismPalette.of(context);
     final c = widget.client;
     AuthLoginSpecDto? spec;
     if (c != null) {
@@ -177,194 +259,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final hasStoredSession = _authSessions.any(
       (s) => s.platformId.toLowerCase() == platformId.toLowerCase(),
     );
-    final cookieCtrl = TextEditingController();
 
-    showModalBottomSheet<void>(
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            10,
-            0,
-            10,
-            MediaQuery.viewInsetsOf(ctx).bottom + 10,
-          ),
-          child: PrismOpticalSurface(
-            color: p.sheet,
-            radius: PrismTheme.sheetRadius,
-            elevatedShadow: true,
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _SheetHandle(color: p.textMuted),
-                const SizedBox(height: 14),
-                Text(
-                  '$displayName 官方通行证验证',
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  spec != null
-                      ? '登录页：${spec.loginUrl}\n会话 Cookie 仅经 AES-256-GCM 加密保存在本机保险箱。'
-                      : '该站点支持手动粘贴 Cookie 或导入 Netscape cookies.txt 并加密保存在本机。',
-                  style: TextStyle(
-                    color: p.textMuted,
-                    fontSize: 12.5,
-                    height: 1.45,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: cookieCtrl,
-                  maxLines: 2,
-                  style: TextStyle(color: p.textPrimary, fontSize: 12),
-                  decoration: InputDecoration(
-                    hintText: '可选：粘贴 Cookie 头或 Netscape cookies.txt',
-                    hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
-                    filled: true,
-                    fillColor: p.pillIdleBg,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(16),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                if (spec != null) ...[
-                  ExpressivePressable(
-                    onTap: () async {
-                      Navigator.of(ctx).pop();
-                      final captured =
-                          await PrismPlatformBridge.openWebViewLogin(
-                            loginUrl: spec!.loginUrl,
-                            cookieDomains: spec.cookieDomains,
-                            requiredCookieNames: spec.requiredCookieNames,
-                            successUrlHints: spec.successUrlHints,
-                            userAgent: spec.userAgent,
-                          );
-                      if (captured == null || captured.isEmpty) {
-                        widget.onNotify?.call('未获取到登录会话，可重试或粘贴 Cookie');
-                        return;
-                      }
-                      try {
-                        await c?.setAuthCookie(platformId, captured);
-                        await _refreshVaultState();
-                        widget.onNotify?.call('已加密保存 $displayName 通行证');
-                      } on Object catch (e) {
-                        widget.onNotify?.call('保存通行证失败：$e');
-                      }
-                    },
-                    child: Container(
-                      height: 44,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: p.pillActiveBg,
-                        borderRadius: BorderRadius.circular(
-                          PrismTheme.pillRadius,
-                        ),
-                      ),
-                      child: Text(
-                        '打开官方 HTTPS WebView 登录',
-                        style: TextStyle(
-                          color: p.pillActiveFg,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                ExpressivePressable(
-                  onTap: () async {
-                    final raw = cookieCtrl.text.trim();
-                    if (raw.isEmpty) {
-                      widget.onNotify?.call('请先粘贴 Cookie 或 cookies.txt 内容');
-                      return;
-                    }
-                    Navigator.of(ctx).pop();
-                    try {
-                      if (raw.contains('\t')) {
-                        final count =
-                            await c?.importNetscapeCookies(platformId, raw) ??
-                            0;
-                        widget.onNotify?.call(
-                          '已导入 $count 条 $displayName Cookie',
-                        );
-                      } else {
-                        await c?.setAuthCookie(platformId, raw);
-                        widget.onNotify?.call('已加密保存 $displayName Cookie');
-                      }
-                      await _refreshVaultState();
-                    } on Object catch (e) {
-                      widget.onNotify?.call('保存失败：$e');
-                    }
-                  },
-                  child: Container(
-                    height: 42,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: p.pillIdleBg,
-                      borderRadius: BorderRadius.circular(
-                        PrismTheme.pillRadius,
-                      ),
-                      border: Border.all(color: p.specularBorder),
-                    ),
-                    child: Text(
-                      '保存粘贴的凭据',
-                      style: TextStyle(
-                        color: p.textPrimary,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-                if (hasStoredSession) ...[
-                  const SizedBox(height: 8),
-                  ExpressivePressable(
-                    onTap: () async {
-                      Navigator.of(ctx).pop();
-                      try {
-                        await c?.deleteAuthSession(platformId);
-                        await _refreshVaultState();
-                        widget.onNotify?.call('已清除 $displayName 本机通行证');
-                      } on Object catch (e) {
-                        widget.onNotify?.call('清除通行证失败：$e');
-                      }
-                    },
-                    child: Container(
-                      height: 40,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: p.liveRed.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(
-                          PrismTheme.pillRadius,
-                        ),
-                      ),
-                      child: Text(
-                        '清除本机通行证',
-                        style: TextStyle(
-                          color: p.liveRed,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
+      builder: (_) => _PassportSheet(
+        client: c,
+        platformId: platformId,
+        displayName: displayName,
+        spec: spec,
+        hasStoredSession: hasStoredSession,
+        onChanged: _refreshVaultState,
+        onNotify: widget.onNotify,
       ),
     );
   }
@@ -510,131 +417,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _openNetworkSheet() {
-    final p = PrismPalette.of(context);
-    final proxyCtrl = TextEditingController(text: _customProxyUrl);
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            10,
-            0,
-            10,
-            MediaQuery.viewInsetsOf(ctx).bottom + 10,
-          ),
-          child: PrismOpticalSurface(
-            color: p.sheet,
-            radius: PrismTheme.sheetRadius,
-            elevatedShadow: true,
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _SheetHandle(color: p.textMuted),
-                const SizedBox(height: 14),
-                Text(
-                  '网络与 SSRF 防护策略',
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Rust SafeDnsResolver 已启用解析绑定，拦截内网、回环及异常跳转地址，并实时热更新至本地中继引擎。',
-                  style: TextStyle(color: p.textMuted, fontSize: 12.5),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: proxyCtrl,
-                  style: TextStyle(color: p.textPrimary, fontSize: 12.5),
-                  decoration: InputDecoration(
-                    hintText: '可选代理地址，如 http://127.0.0.1:7890 或 socks5://...',
-                    hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
-                    filled: true,
-                    fillColor: p.pillIdleBg,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                for (final preset in NetworkProxyPreset.values) ...[
-                  ExpressivePressable(
-                    pressedScale: 0.98,
-                    onTap: () {
-                      final entered = proxyCtrl.text.trim();
-                      setState(() {
-                        _proxyPreset = preset;
-                        _customProxyUrl = entered;
-                      });
-                      final effectiveProxy =
-                          preset == NetworkProxyPreset.direct || entered.isEmpty
-                          ? null
-                          : entered;
-                      widget.onProxyPresetChanged?.call(preset, effectiveProxy);
-                      Navigator.of(ctx).pop();
-                      widget.onNotify?.call('网络策略已切换：${preset.label}');
-                    },
-                    child: Container(
-                      margin: const EdgeInsets.only(bottom: 8),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: preset == _proxyPreset
-                            ? p.cardElevated
-                            : p.pillIdleBg,
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: preset == _proxyPreset
-                              ? p.specularTop
-                              : p.specularBorder,
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  preset.label,
-                                  style: TextStyle(
-                                    color: p.textPrimary,
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  preset.description,
-                                  style: TextStyle(
-                                    color: p.textMuted,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          if (preset == _proxyPreset)
-                            Icon(
-                              Icons.check_circle_rounded,
-                              size: 18,
-                              color: p.pillActiveBg,
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
+      builder: (_) => _NetworkProxySheet(
+        initialPreset: _proxyPreset,
+        initialCustomUrl: _customProxyUrl,
+        onApply: (preset, entered) {
+          final nextPrefs = widget.uiPreferences.copyWith(
+            proxyPreset: preset.name,
+            customProxyUrl: entered,
+          );
+          setState(() {
+            _proxyPreset = preset;
+            _customProxyUrl = entered;
+          });
+          widget.onUiPreferencesChanged?.call(nextPrefs);
+          widget.onProxyPresetChanged?.call(
+            preset,
+            nextPrefs.effectiveProxyUrl(),
+          );
+          widget.onNotify?.call('网络策略已切换：${preset.label}');
+        },
       ),
     );
   }
@@ -863,271 +668,49 @@ globalThis.getPlayResolution = (roomId) => {
     return manifestRaw;
   }
 
-  void _openImportPluginSheet() {
-    final p = PrismPalette.of(context);
-    final manifestCtrl = TextEditingController();
-    final scriptCtrl = TextEditingController();
-    var allowUnsigned = true;
-    String? probePreview;
+  Future<void> _openPluginDirectOpenDialog(PluginRecordDto plugin) async {
+    final target = await showDialog<String>(
+      context: context,
+      builder: (_) => _PluginDirectOpenDialog(pluginName: plugin.name),
+    );
+    final raw = target?.trim() ?? '';
+    if (raw.isEmpty || !mounted) return;
+    final resolved = await widget.client?.resolveLiveInput(raw);
+    final roomId = resolved?.roomId ?? raw;
+    final platformId = resolved?.platformId ?? plugin.id;
+    widget.onOpenChannel?.call(
+      LiveCardItem(
+        platformId: platformId,
+        roomId: roomId,
+        platformLabel: plugin.name.toUpperCase(),
+        title: '${plugin.name} · $roomId',
+        creatorName: plugin.name,
+        domain: ContentDomainKind.custom,
+        aspect: AspectProfile.landscape16x9,
+        contentRating: plugin.contentRating,
+        isFollowed: false,
+      ),
+    );
+  }
 
+  void _openImportPluginSheet() {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheet) => SafeArea(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              10,
-              0,
-              10,
-              MediaQuery.viewInsetsOf(ctx).bottom + 10,
-            ),
-            child: PrismOpticalSurface(
-              color: p.sheet,
-              radius: PrismTheme.sheetRadius,
-              elevatedShadow: true,
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _SheetHandle(color: p.textMuted),
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '导入 QuickJS-NG 插件包',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: p.textPrimary,
-                              fontSize: 16.5,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: () {
-                            manifestCtrl.text = _pluginManifestTemplate;
-                            scriptCtrl.text = _pluginScriptTemplate;
-                          },
-                          child: const Text('填入模板'),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      '插件仅运行在内存/请求受限的 QuickJS-NG 沙盒中，所有外链均受 allowed_hosts 与 SSRF 守卫保护；含私密分级插件须先解锁「私密空间」。',
-                      style: TextStyle(
-                        color: p.textMuted,
-                        fontSize: 12,
-                        height: 1.4,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: manifestCtrl,
-                      maxLines: 5,
-                      style: TextStyle(color: p.textPrimary, fontSize: 11.5),
-                      decoration: InputDecoration(
-                        hintText: '粘贴 manifest.json（含 script_sha256_hex）',
-                        hintStyle: TextStyle(
-                          color: p.textMuted,
-                          fontSize: 11.5,
-                        ),
-                        filled: true,
-                        fillColor: p.pillIdleBg,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide.none,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: scriptCtrl,
-                      maxLines: 5,
-                      style: TextStyle(color: p.textPrimary, fontSize: 11.5),
-                      decoration: InputDecoration(
-                        hintText: '粘贴 script.js 内容',
-                        hintStyle: TextStyle(
-                          color: p.textMuted,
-                          fontSize: 11.5,
-                        ),
-                        filled: true,
-                        fillColor: p.pillIdleBg,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide.none,
-                        ),
-                      ),
-                    ),
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        '允许本地未签名调试插件',
-                        style: TextStyle(color: p.textPrimary, fontSize: 12.5),
-                      ),
-                      value: allowUnsigned,
-                      onChanged: (v) =>
-                          setSheet(() => allowUnsigned = v ?? false),
-                    ),
-                    if (probePreview != null) ...[
-                      Container(
-                        width: double.infinity,
-                        margin: const EdgeInsets.only(bottom: 10),
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: p.pillIdleBg,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Text(
-                          probePreview!,
-                          maxLines: 5,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 11.5,
-                            fontFamily: 'monospace',
-                          ),
-                        ),
-                      ),
-                    ],
-                    Row(
-                      children: [
-                        ExpressivePressable(
-                          onTap: () async {
-                            final manifestRaw = manifestCtrl.text.trim();
-                            final scriptRaw = scriptCtrl.text;
-                            if (manifestRaw.isEmpty ||
-                                scriptRaw.trim().isEmpty) {
-                              widget.onNotify?.call(
-                                '请先填写 manifest.json 与 script.js',
-                              );
-                              return;
-                            }
-                            try {
-                              final scriptBytes = Uint8List.fromList(
-                                utf8.encode(scriptRaw),
-                              );
-                              final effectiveManifest = _prepareManifestSha(
-                                manifestRaw,
-                                scriptBytes,
-                                allowUnsigned,
-                              );
-                              final out = await widget.client?.probePlugin(
-                                effectiveManifest,
-                                scriptBytes,
-                                'test_room',
-                                allowUnsignedLocalDev: allowUnsigned,
-                                policy: widget.policy,
-                                isTvMode: widget.isTvMode,
-                              );
-                              if (!ctx.mounted) return;
-                              setSheet(() => probePreview = '探针通过：$out');
-                            } on Object catch (e) {
-                              if (!ctx.mounted) return;
-                              setSheet(
-                                () => probePreview =
-                                    '探针报错：${e is AppErrorDto ? e.detail : e}',
-                              );
-                            }
-                          },
-                          child: Container(
-                            height: 44,
-                            padding: const EdgeInsets.symmetric(horizontal: 14),
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: p.pillIdleBg,
-                              borderRadius: BorderRadius.circular(
-                                PrismTheme.pillRadius,
-                              ),
-                              border: Border.all(color: p.specularBorder),
-                            ),
-                            child: Text(
-                              '试跑探针',
-                              style: TextStyle(
-                                color: p.textPrimary,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: ExpressivePressable(
-                            onTap: () async {
-                              final manifestRaw = manifestCtrl.text.trim();
-                              final scriptRaw = scriptCtrl.text;
-                              if (manifestRaw.isEmpty ||
-                                  scriptRaw.trim().isEmpty) {
-                                widget.onNotify?.call(
-                                  '请先填写 manifest.json 与 script.js',
-                                );
-                                return;
-                              }
-                              try {
-                                final scriptBytes = Uint8List.fromList(
-                                  utf8.encode(scriptRaw),
-                                );
-                                final effectiveManifest = _prepareManifestSha(
-                                  manifestRaw,
-                                  scriptBytes,
-                                  allowUnsigned,
-                                );
-                                final rec = await widget.client
-                                    ?.installPluginBundle(
-                                      effectiveManifest,
-                                      scriptBytes,
-                                      allowUnsignedLocalDev: allowUnsigned,
-                                      policy: widget.policy,
-                                      isTvMode: widget.isTvMode,
-                                    );
-                                await widget.client?.loadPluginsFromStore(
-                                  policy: widget.policy,
-                                  isTvMode: widget.isTvMode,
-                                );
-                                if (!ctx.mounted) return;
-                                Navigator.of(ctx).pop();
-                                await _refreshVaultState();
-                                widget.onNotify?.call(
-                                  '已安装并启用插件：${rec?.name ?? 'OK'}',
-                                );
-                              } on Object catch (e) {
-                                widget.onNotify?.call('插件校验/安装失败：$e');
-                              }
-                            },
-                            child: Container(
-                              height: 44,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: p.pillActiveBg,
-                                borderRadius: BorderRadius.circular(
-                                  PrismTheme.pillRadius,
-                                ),
-                              ),
-                              child: Text(
-                                '校验并安装插件',
-                                style: TextStyle(
-                                  color: p.pillActiveFg,
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
+      builder: (_) => _ImportPluginSheet(
+        client: widget.client,
+        policy: widget.policy,
+        isTvMode: widget.isTvMode,
+        manifestTemplate: _pluginManifestTemplate,
+        scriptTemplate: _pluginScriptTemplate,
+        prepareManifestSha: _prepareManifestSha,
+        onInstalled: (name) async {
+          await _refreshVaultState();
+          widget.onFollowsChanged?.call();
+          widget.onNotify?.call('已安装并启用插件：$name');
+        },
+        onNotify: widget.onNotify,
       ),
     );
   }
@@ -1147,159 +730,17 @@ globalThis.getPlayResolution = (roomId) => {
   }
 
   void _openBackupImportSheet() {
-    final p = PrismPalette.of(context);
-    final ctrl = TextEditingController();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            10,
-            0,
-            10,
-            MediaQuery.viewInsetsOf(ctx).bottom + 10,
-          ),
-          child: PrismOpticalSurface(
-            color: p.sheet,
-            radius: PrismTheme.sheetRadius,
-            elevatedShadow: true,
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _SheetHandle(color: p.textMuted),
-                const SizedBox(height: 14),
-                Text(
-                  'v5 备份流式迁移',
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '支持粘贴 JSON 数组或 { "follows": [...] }，Rust 事务批量导入并实时推送顶栏进度流，完成后自动同步至首页关注。',
-                  style: TextStyle(color: p.textMuted, fontSize: 12.5),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: ctrl,
-                  maxLines: 3,
-                  style: TextStyle(color: p.textPrimary, fontSize: 12.5),
-                  decoration: InputDecoration(
-                    hintText: '粘贴 JSON 备份内容，留空可对现有关注执行批量探活',
-                    hintStyle: TextStyle(color: p.textMuted),
-                    filled: true,
-                    fillColor: p.pillIdleBg,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(16),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: ExpressivePressable(
-                        onTap: () async {
-                          final raw = ctrl.text.trim();
-                          if (raw.isEmpty) {
-                            Navigator.of(ctx).pop();
-                            widget.onTriggerBackupImport?.call();
-                            return;
-                          }
-                          try {
-                            jsonDecode(raw);
-                          } on FormatException {
-                            widget.onNotify?.call('JSON 格式有误，请检查后重试');
-                            return;
-                          }
-                          Navigator.of(ctx).pop();
-                          final c = widget.client;
-                          if (c == null) return;
-                          try {
-                            final rep = await c.importV5FollowsChannel(
-                              raw,
-                              taskId:
-                                  'import_${DateTime.now().millisecondsSinceEpoch}',
-                            );
-                            widget.onFollowsChanged?.call();
-                            widget.onNotify?.call(
-                              '导入完成：新增 ${rep.imported}，跳过 ${rep.skipped}',
-                            );
-                          } on Object catch (e) {
-                            widget.onNotify?.call('导入失败：$e');
-                          }
-                        },
-                        child: Container(
-                          height: 44,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: p.pillActiveBg,
-                            borderRadius: BorderRadius.circular(
-                              PrismTheme.pillRadius,
-                            ),
-                          ),
-                          child: Text(
-                            '开始流式导入',
-                            style: TextStyle(
-                              color: p.pillActiveFg,
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ExpressivePressable(
-                      onTap: () async {
-                        final c = widget.client;
-                        if (c == null) return;
-                        try {
-                          final jsonStr = await c.exportFollowsJson(
-                            policy: widget.policy,
-                            isTvMode: widget.isTvMode,
-                          );
-                          await Clipboard.setData(ClipboardData(text: jsonStr));
-                          if (!ctx.mounted) return;
-                          Navigator.of(ctx).pop();
-                          widget.onNotify?.call('已导出关注列表 JSON 到剪贴板');
-                        } on Object catch (e) {
-                          widget.onNotify?.call('导出失败：$e');
-                        }
-                      },
-                      child: Container(
-                        height: 44,
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: p.pillIdleBg,
-                          borderRadius: BorderRadius.circular(
-                            PrismTheme.pillRadius,
-                          ),
-                        ),
-                        child: Text(
-                          '导出',
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
+      builder: (_) => _BackupImportSheet(
+        client: widget.client,
+        policy: widget.policy,
+        isTvMode: widget.isTvMode,
+        onTriggerBackupImport: widget.onTriggerBackupImport,
+        onFollowsChanged: widget.onFollowsChanged,
+        onNotify: widget.onNotify,
       ),
     );
   }
@@ -1516,7 +957,7 @@ globalThis.getPlayResolution = (roomId) => {
                 ],
               ),
               const SizedBox(height: 12),
-              if (recList.isEmpty)
+              if (recList.isEmpty && _savedRecordings.isEmpty)
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(12),
@@ -1525,12 +966,96 @@ globalThis.getPlayResolution = (roomId) => {
                     borderRadius: BorderRadius.circular(18),
                   ),
                   child: Text(
-                    '当前无活跃录制；在首页卡片展开「••• → 直录」或进入直播舞台点击「直录」即可启动零拷贝落盘。',
+                    '当前无活跃或已存录制；在首页卡片展开「••• → 直录」或进入直播舞台点击「直录」即可启动零拷贝落盘。',
                     style: TextStyle(color: p.textMuted, fontSize: 12),
                   ),
-                )
-              else
-                for (final sid in recList) ...[
+                ),
+              for (final sid in recList) ...[
+                Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: p.pillIdleBg,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              sid,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              _recordingStats[sid] != null
+                                  ? '${_recordingStats[sid]!.activeLineId} · ${_formatBytes(_recordingStats[sid]!.bytesTransferred)} · 切线 ${_recordingStats[sid]!.failoverCount}'
+                                  : 'Rust StreamTee 直写中',
+                              style: TextStyle(
+                                color: p.textMuted,
+                                fontSize: 11.5,
+                                fontFeatures: PrismTheme.tabularFeatures,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ExpressivePressable(
+                        pressedScale: 0.92,
+                        onTap: () async {
+                          await widget.client?.stopZeroCopyRecord(sid);
+                          widget.onRecordingsChanged?.call();
+                          widget.onNotify?.call('已停止录制：$sid');
+                          await _refreshVaultState();
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.cardElevated,
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
+                            border: Border.all(color: p.specularBorder),
+                          ),
+                          child: Text(
+                            '停止',
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (_savedRecordings.isNotEmpty) ...[
+                Padding(
+                  padding: const EdgeInsets.only(top: 6, bottom: 8),
+                  child: Text(
+                    '已落盘文件（${_savedRecordings.length}）',
+                    style: TextStyle(
+                      color: p.textMuted,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                for (final file in _savedRecordings) ...[
                   Container(
                     margin: const EdgeInsets.only(bottom: 8),
                     padding: const EdgeInsets.all(12),
@@ -1545,64 +1070,64 @@ globalThis.getPlayResolution = (roomId) => {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                sid,
+                                file.name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   color: p.textPrimary,
-                                  fontSize: 13,
+                                  fontSize: 12.5,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
-                              const SizedBox(height: 3),
+                              const SizedBox(height: 2),
                               Text(
-                                _recordingStats[sid] != null
-                                    ? '${_recordingStats[sid]!.activeLineId} · ${_formatBytes(_recordingStats[sid]!.bytesTransferred)} · 切线 ${_recordingStats[sid]!.failoverCount}'
-                                    : 'Rust StreamTee 直写中',
+                                '${_formatBytes(file.sizeBytes)} · ${file.modifiedAt.month}/${file.modifiedAt.day} ${file.modifiedAt.hour.toString().padLeft(2, '0')}:${file.modifiedAt.minute.toString().padLeft(2, '0')}',
                                 style: TextStyle(
                                   color: p.textMuted,
-                                  fontSize: 11.5,
+                                  fontSize: 11,
                                   fontFeatures: PrismTheme.tabularFeatures,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        ExpressivePressable(
-                          pressedScale: 0.92,
-                          onTap: () async {
-                            await widget.client?.stopZeroCopyRecord(sid);
-                            widget.onRecordingsChanged?.call();
-                            widget.onNotify?.call('已停止录制：$sid');
-                            await _refreshVaultState();
+                        TextButton(
+                          onPressed: () {
+                            widget.onOpenChannel?.call(
+                              LiveCardItem(
+                                platformId: 'local_recording',
+                                roomId: file.name,
+                                platformLabel: '本地录制',
+                                title: file.name,
+                                creatorName: '本地零拷贝录制',
+                                domain: ContentDomainKind.custom,
+                                aspect: AspectProfile.landscape16x9,
+                                isLive: false,
+                                streamUrl: file.path,
+                                specBadge: 'LOCAL',
+                                isFollowed: false,
+                              ),
+                            );
                           },
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 7,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.cardElevated,
-                              borderRadius: BorderRadius.circular(
-                                PrismTheme.pillRadius,
-                              ),
-                              border: Border.all(color: p.specularBorder),
-                            ),
-                            child: Text(
-                              '停止',
-                              style: TextStyle(
-                                color: p.textPrimary,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
+                          child: const Text('回放'),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            try {
+                              await File(file.path).delete();
+                              await _refreshVaultState();
+                              widget.onNotify?.call('已删除录制文件：${file.name}');
+                            } on Object catch (e) {
+                              widget.onNotify?.call('删除失败：$e');
+                            }
+                          },
+                          child: Text('删除', style: TextStyle(color: p.liveRed)),
                         ),
                       ],
                     ),
                   ),
                 ],
+              ],
             ],
           ),
         ),
@@ -1902,6 +1427,12 @@ globalThis.getPlayResolution = (roomId) => {
                             ],
                           ),
                         ),
+                        if (pl.enabled)
+                          TextButton(
+                            onPressed: () =>
+                                unawaited(_openPluginDirectOpenDialog(pl)),
+                            child: const Text('直达'),
+                          ),
                         IconButton(
                           tooltip: '沙盒探针测试',
                           icon: Icon(
@@ -1989,7 +1520,9 @@ globalThis.getPlayResolution = (roomId) => {
                         _customProxyUrl.isNotEmpty &&
                                 _proxyPreset != NetworkProxyPreset.direct
                             ? '代理：$_customProxyUrl'
-                            : _proxyPreset.description,
+                            : (widget.uiPreferences.isSystemProxyMissingEnv
+                                  ? '系统代理（当前未检测到环境变量，走直连）'
+                                  : _proxyPreset.description),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(color: p.textMuted, fontSize: 12),
@@ -2384,6 +1917,1061 @@ class _WatchHistorySheetState extends State<_WatchHistorySheet> {
                   ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PassportSheet extends StatefulWidget {
+  const _PassportSheet({
+    required this.client,
+    required this.platformId,
+    required this.displayName,
+    required this.spec,
+    required this.hasStoredSession,
+    required this.onChanged,
+    this.onNotify,
+  });
+
+  final PrismCoreClient? client;
+  final String platformId;
+  final String displayName;
+  final AuthLoginSpecDto? spec;
+  final bool hasStoredSession;
+  final Future<void> Function() onChanged;
+  final ValueChanged<String>? onNotify;
+
+  @override
+  State<_PassportSheet> createState() => _PassportSheetState();
+}
+
+class _PassportSheetState extends State<_PassportSheet> {
+  final _cookieCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _cookieCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    final spec = widget.spec;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          0,
+          10,
+          MediaQuery.viewInsetsOf(context).bottom + 10,
+        ),
+        child: PrismOpticalSurface(
+          color: p.sheet,
+          radius: PrismTheme.sheetRadius,
+          elevatedShadow: true,
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _SheetHandle(color: p.textMuted),
+              const SizedBox(height: 14),
+              Text(
+                '${widget.displayName} 官方通行证验证',
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                spec != null
+                    ? '登录页：${spec.loginUrl}\n会话 Cookie 仅经 AES-256-GCM 加密保存在本机保险箱。'
+                    : '该站点支持手动粘贴 Cookie 或导入 Netscape cookies.txt 并加密保存在本机。',
+                style: TextStyle(
+                  color: p.textMuted,
+                  fontSize: 12.5,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _cookieCtrl,
+                maxLines: 2,
+                style: TextStyle(color: p.textPrimary, fontSize: 12),
+                decoration: InputDecoration(
+                  hintText: '可选：粘贴 Cookie 头或 Netscape cookies.txt',
+                  hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
+                  filled: true,
+                  fillColor: p.pillIdleBg,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              if (spec != null) ...[
+                ExpressivePressable(
+                  onTap: () async {
+                    Navigator.of(context).pop();
+                    final captured = await PrismPlatformBridge.openWebViewLogin(
+                      loginUrl: spec.loginUrl,
+                      cookieDomains: spec.cookieDomains,
+                      requiredCookieNames: spec.requiredCookieNames,
+                      successUrlHints: spec.successUrlHints,
+                      userAgent: spec.userAgent,
+                    );
+                    if (captured == null || captured.isEmpty) {
+                      widget.onNotify?.call('未获取到登录会话，可重试或粘贴 Cookie');
+                      return;
+                    }
+                    try {
+                      await widget.client?.setAuthCookie(
+                        widget.platformId,
+                        captured,
+                      );
+                      await widget.onChanged();
+                      widget.onNotify?.call('已加密保存 ${widget.displayName} 通行证');
+                    } on Object catch (e) {
+                      widget.onNotify?.call('保存通行证失败：$e');
+                    }
+                  },
+                  child: Container(
+                    height: 44,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.pillActiveBg,
+                      borderRadius: BorderRadius.circular(
+                        PrismTheme.pillRadius,
+                      ),
+                    ),
+                    child: Text(
+                      '打开官方 HTTPS WebView 登录',
+                      style: TextStyle(
+                        color: p.pillActiveFg,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              ExpressivePressable(
+                onTap: () async {
+                  final raw = _cookieCtrl.text.trim();
+                  if (raw.isEmpty) {
+                    widget.onNotify?.call('请先粘贴 Cookie 或 cookies.txt 内容');
+                    return;
+                  }
+                  Navigator.of(context).pop();
+                  try {
+                    if (raw.contains('\t')) {
+                      final count =
+                          await widget.client?.importNetscapeCookies(
+                            widget.platformId,
+                            raw,
+                          ) ??
+                          0;
+                      widget.onNotify?.call(
+                        '已导入 $count 条 ${widget.displayName} Cookie',
+                      );
+                    } else {
+                      await widget.client?.setAuthCookie(
+                        widget.platformId,
+                        raw,
+                      );
+                      widget.onNotify?.call(
+                        '已加密保存 ${widget.displayName} Cookie',
+                      );
+                    }
+                    await widget.onChanged();
+                  } on Object catch (e) {
+                    widget.onNotify?.call('保存失败：$e');
+                  }
+                },
+                child: Container(
+                  height: 42,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: p.pillIdleBg,
+                    borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+                    border: Border.all(color: p.specularBorder),
+                  ),
+                  child: Text(
+                    '保存粘贴的凭据',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              if (widget.hasStoredSession) ...[
+                const SizedBox(height: 8),
+                ExpressivePressable(
+                  onTap: () async {
+                    Navigator.of(context).pop();
+                    try {
+                      await widget.client?.deleteAuthSession(widget.platformId);
+                      await widget.onChanged();
+                      widget.onNotify?.call('已清除 ${widget.displayName} 本机通行证');
+                    } on Object catch (e) {
+                      widget.onNotify?.call('清除通行证失败：$e');
+                    }
+                  },
+                  child: Container(
+                    height: 40,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.liveRed.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(
+                        PrismTheme.pillRadius,
+                      ),
+                    ),
+                    child: Text(
+                      '清除本机通行证',
+                      style: TextStyle(
+                        color: p.liveRed,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NetworkProxySheet extends StatefulWidget {
+  const _NetworkProxySheet({
+    required this.initialPreset,
+    required this.initialCustomUrl,
+    required this.onApply,
+  });
+
+  final NetworkProxyPreset initialPreset;
+  final String initialCustomUrl;
+  final void Function(NetworkProxyPreset preset, String customUrl) onApply;
+
+  @override
+  State<_NetworkProxySheet> createState() => _NetworkProxySheetState();
+}
+
+class _NetworkProxySheetState extends State<_NetworkProxySheet> {
+  late final TextEditingController _proxyCtrl = TextEditingController(
+    text: widget.initialCustomUrl,
+  );
+
+  @override
+  void dispose() {
+    _proxyCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          0,
+          10,
+          MediaQuery.viewInsetsOf(context).bottom + 10,
+        ),
+        child: PrismOpticalSurface(
+          color: p.sheet,
+          radius: PrismTheme.sheetRadius,
+          elevatedShadow: true,
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _SheetHandle(color: p.textMuted),
+              const SizedBox(height: 14),
+              Text(
+                '网络与 SSRF 防护策略',
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Rust SafeDnsResolver 已启用解析绑定，拦截内网、回环及异常跳转地址，并实时热更新至本地中继引擎。',
+                style: TextStyle(color: p.textMuted, fontSize: 12.5),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _proxyCtrl,
+                style: TextStyle(color: p.textPrimary, fontSize: 12.5),
+                decoration: InputDecoration(
+                  hintText: '可选代理地址，如 http://127.0.0.1:7890 或 socks5://...',
+                  hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
+                  filled: true,
+                  fillColor: p.pillIdleBg,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              for (final preset in NetworkProxyPreset.values) ...[
+                ExpressivePressable(
+                  pressedScale: 0.98,
+                  onTap: () {
+                    final entered = _proxyCtrl.text.trim();
+                    Navigator.of(context).pop();
+                    widget.onApply(preset, entered);
+                  },
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: preset == widget.initialPreset
+                          ? p.cardElevated
+                          : p.pillIdleBg,
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: preset == widget.initialPreset
+                            ? p.specularTop
+                            : p.specularBorder,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                preset.label,
+                                style: TextStyle(
+                                  color: p.textPrimary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                preset.description,
+                                style: TextStyle(
+                                  color: p.textMuted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (preset == widget.initialPreset)
+                          Icon(
+                            Icons.check_circle_rounded,
+                            size: 18,
+                            color: p.pillActiveBg,
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PluginDirectOpenDialog extends StatefulWidget {
+  const _PluginDirectOpenDialog({required this.pluginName});
+
+  final String pluginName;
+
+  @override
+  State<_PluginDirectOpenDialog> createState() =>
+      _PluginDirectOpenDialogState();
+}
+
+class _PluginDirectOpenDialogState extends State<_PluginDirectOpenDialog> {
+  final _roomCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _roomCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return AlertDialog(
+      backgroundColor: p.sheet,
+      title: Text(
+        '直达房间 · ${widget.pluginName}',
+        style: TextStyle(color: p.textPrimary, fontSize: 16),
+      ),
+      content: TextField(
+        controller: _roomCtrl,
+        autofocus: true,
+        style: TextStyle(color: p.textPrimary, fontSize: 13),
+        decoration: InputDecoration(
+          labelText: '房间号或房间链接',
+          labelStyle: TextStyle(color: p.textMuted, fontSize: 12),
+        ),
+        onSubmitted: (v) => Navigator.of(context).pop(v),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text('取消', style: TextStyle(color: p.textMuted)),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(_roomCtrl.text),
+          child: Text('进入舞台', style: TextStyle(color: p.textPrimary)),
+        ),
+      ],
+    );
+  }
+}
+
+class _ImportPluginSheet extends StatefulWidget {
+  const _ImportPluginSheet({
+    required this.client,
+    required this.policy,
+    required this.isTvMode,
+    required this.manifestTemplate,
+    required this.scriptTemplate,
+    required this.prepareManifestSha,
+    required this.onInstalled,
+    this.onNotify,
+  });
+
+  final PrismCoreClient? client;
+  final ContentFilterPolicy policy;
+  final bool isTvMode;
+  final String manifestTemplate;
+  final String scriptTemplate;
+  final String Function(String manifestRaw, Uint8List scriptBytes, bool allow)
+  prepareManifestSha;
+  final Future<void> Function(String name) onInstalled;
+  final ValueChanged<String>? onNotify;
+
+  @override
+  State<_ImportPluginSheet> createState() => _ImportPluginSheetState();
+}
+
+class _ImportPluginSheetState extends State<_ImportPluginSheet> {
+  final _manifestCtrl = TextEditingController();
+  final _scriptCtrl = TextEditingController();
+  final _bundleLocationCtrl = TextEditingController();
+  final _probeRoomCtrl = TextEditingController(text: 'test_room');
+  bool _allowUnsigned = true;
+  bool _loadingBundle = false;
+  String? _probePreview;
+
+  @override
+  void dispose() {
+    _manifestCtrl.dispose();
+    _scriptCtrl.dispose();
+    _bundleLocationCtrl.dispose();
+    _probeRoomCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<String> _readHttpsText(Uri uri) async {
+    final httpClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await httpClient.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'PrismLive-v6');
+      final res = await req.close();
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw HttpException('HTTP ${res.statusCode}', uri: uri);
+      }
+      return await res.transform(utf8.decoder).join();
+    } finally {
+      httpClient.close(force: true);
+    }
+  }
+
+  Future<void> _loadBundleFromLocation() async {
+    final raw = _bundleLocationCtrl.text.trim();
+    if (raw.isEmpty) {
+      setState(() => _probePreview = '请先输入本地目录/文件或 https:// 插件地址');
+      return;
+    }
+    setState(() {
+      _loadingBundle = true;
+      _probePreview = null;
+    });
+    try {
+      String manifestText;
+      String scriptText;
+      if (raw.startsWith('https://')) {
+        final uri = Uri.parse(raw);
+        final Uri manifestUri;
+        final Uri scriptUri;
+        if (uri.path.toLowerCase().endsWith('.json')) {
+          manifestUri = uri;
+          final basePath = uri.path.substring(0, uri.path.lastIndexOf('/') + 1);
+          scriptUri = uri.replace(path: '${basePath}plugin.js');
+        } else {
+          final normPath = uri.path.endsWith('/') ? uri.path : '${uri.path}/';
+          manifestUri = uri.replace(path: '${normPath}manifest.json');
+          scriptUri = uri.replace(path: '${normPath}plugin.js');
+        }
+        manifestText = await _readHttpsText(manifestUri);
+        scriptText = await _readHttpsText(scriptUri);
+      } else {
+        final File manifestFile;
+        final File scriptFile;
+        if (raw.toLowerCase().endsWith('.json')) {
+          manifestFile = File(raw);
+          scriptFile = File(
+            '${manifestFile.parent.path}${Platform.pathSeparator}plugin.js',
+          );
+        } else {
+          final dir = Directory(raw);
+          manifestFile = File(
+            '${dir.path}${Platform.pathSeparator}manifest.json',
+          );
+          scriptFile = File('${dir.path}${Platform.pathSeparator}plugin.js');
+        }
+        if (!await manifestFile.exists()) {
+          throw FileSystemException('未找到 manifest.json', manifestFile.path);
+        }
+        if (!await scriptFile.exists()) {
+          throw FileSystemException('未找到 plugin.js', scriptFile.path);
+        }
+        manifestText = await manifestFile.readAsString();
+        scriptText = await scriptFile.readAsString();
+      }
+      if (!mounted) return;
+      setState(() {
+        _manifestCtrl.text = manifestText;
+        _scriptCtrl.text = scriptText;
+        _loadingBundle = false;
+        _probePreview = '已加载 manifest.json 与 plugin.js，请点击试跑探针或安装。';
+      });
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingBundle = false;
+        _probePreview = '加载插件包失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          0,
+          10,
+          MediaQuery.viewInsetsOf(context).bottom + 10,
+        ),
+        child: PrismOpticalSurface(
+          color: p.sheet,
+          radius: PrismTheme.sheetRadius,
+          elevatedShadow: true,
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _SheetHandle(color: p.textMuted),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '导入 QuickJS-NG 插件包',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        _manifestCtrl.text = widget.manifestTemplate;
+                        _scriptCtrl.text = widget.scriptTemplate;
+                      },
+                      child: const Text('填入模板'),
+                    ),
+                  ],
+                ),
+                Text(
+                  '支持从本地目录/manifest.json、HTTPS 地址加载，或直接粘贴；所有外链均受 allowed_hosts 与 SSRF 守卫保护。',
+                  style: TextStyle(
+                    color: p.textMuted,
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _bundleLocationCtrl,
+                        style: TextStyle(color: p.textPrimary, fontSize: 11.5),
+                        decoration: InputDecoration(
+                          hintText: '本地目录路径或 https://.../manifest.json',
+                          hintStyle: TextStyle(
+                            color: p.textMuted,
+                            fontSize: 11.5,
+                          ),
+                          filled: true,
+                          fillColor: p.pillIdleBg,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ExpressivePressable(
+                      onTap: _loadingBundle ? null : _loadBundleFromLocation,
+                      child: Container(
+                        height: 44,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: p.pillIdleBg,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: p.specularBorder),
+                        ),
+                        child: _loadingBundle
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : Text(
+                                '加载',
+                                style: TextStyle(
+                                  color: p.textPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _manifestCtrl,
+                  maxLines: 5,
+                  style: TextStyle(color: p.textPrimary, fontSize: 11.5),
+                  decoration: InputDecoration(
+                    hintText: '粘贴 manifest.json（含 script_sha256_hex）',
+                    hintStyle: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    filled: true,
+                    fillColor: p.pillIdleBg,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _scriptCtrl,
+                  maxLines: 5,
+                  style: TextStyle(color: p.textPrimary, fontSize: 11.5),
+                  decoration: InputDecoration(
+                    hintText: '粘贴 plugin.js / script.js 内容',
+                    hintStyle: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    filled: true,
+                    fillColor: p.pillIdleBg,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _probeRoomCtrl,
+                  style: TextStyle(color: p.textPrimary, fontSize: 12),
+                  decoration: InputDecoration(
+                    hintText: '试跑探针房间号（默认 test_room）',
+                    hintStyle: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    filled: true,
+                    fillColor: p.pillIdleBg,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '允许本地未签名调试插件',
+                    style: TextStyle(color: p.textPrimary, fontSize: 12.5),
+                  ),
+                  value: _allowUnsigned,
+                  onChanged: (v) => setState(() => _allowUnsigned = v ?? false),
+                ),
+                if (_probePreview != null) ...[
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: p.pillIdleBg,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      _probePreview!,
+                      maxLines: 5,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 11.5,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ),
+                ],
+                Row(
+                  children: [
+                    ExpressivePressable(
+                      onTap: () async {
+                        final manifestRaw = _manifestCtrl.text.trim();
+                        final scriptRaw = _scriptCtrl.text;
+                        if (manifestRaw.isEmpty || scriptRaw.trim().isEmpty) {
+                          widget.onNotify?.call(
+                            '请先填写 manifest.json 与 script.js',
+                          );
+                          return;
+                        }
+                        try {
+                          final scriptBytes = Uint8List.fromList(
+                            utf8.encode(scriptRaw),
+                          );
+                          final effectiveManifest = widget.prepareManifestSha(
+                            manifestRaw,
+                            scriptBytes,
+                            _allowUnsigned,
+                          );
+                          final out = await widget.client?.probePlugin(
+                            effectiveManifest,
+                            scriptBytes,
+                            _probeRoomCtrl.text.trim().isEmpty
+                                ? 'test_room'
+                                : _probeRoomCtrl.text.trim(),
+                            allowUnsignedLocalDev: _allowUnsigned,
+                            policy: widget.policy,
+                            isTvMode: widget.isTvMode,
+                          );
+                          if (!mounted) return;
+                          setState(() => _probePreview = '探针通过：$out');
+                        } on Object catch (e) {
+                          if (!mounted) return;
+                          setState(
+                            () => _probePreview =
+                                '探针报错：${e is AppErrorDto ? e.detail : e}',
+                          );
+                        }
+                      },
+                      child: Container(
+                        height: 44,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: p.pillIdleBg,
+                          borderRadius: BorderRadius.circular(
+                            PrismTheme.pillRadius,
+                          ),
+                          border: Border.all(color: p.specularBorder),
+                        ),
+                        child: Text(
+                          '试跑探针',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ExpressivePressable(
+                        onTap: () async {
+                          final manifestRaw = _manifestCtrl.text.trim();
+                          final scriptRaw = _scriptCtrl.text;
+                          if (manifestRaw.isEmpty || scriptRaw.trim().isEmpty) {
+                            widget.onNotify?.call(
+                              '请先填写 manifest.json 与 script.js',
+                            );
+                            return;
+                          }
+                          try {
+                            final scriptBytes = Uint8List.fromList(
+                              utf8.encode(scriptRaw),
+                            );
+                            final effectiveManifest = widget.prepareManifestSha(
+                              manifestRaw,
+                              scriptBytes,
+                              _allowUnsigned,
+                            );
+                            final rec = await widget.client
+                                ?.installPluginBundle(
+                                  effectiveManifest,
+                                  scriptBytes,
+                                  allowUnsignedLocalDev: _allowUnsigned,
+                                  policy: widget.policy,
+                                  isTvMode: widget.isTvMode,
+                                );
+                            await widget.client?.loadPluginsFromStore(
+                              policy: widget.policy,
+                              isTvMode: widget.isTvMode,
+                            );
+                            if (!context.mounted) return;
+                            Navigator.of(context).pop();
+                            await widget.onInstalled(rec?.name ?? 'OK');
+                          } on Object catch (e) {
+                            widget.onNotify?.call('插件校验/安装失败：$e');
+                          }
+                        },
+                        child: Container(
+                          height: 44,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: p.pillActiveBg,
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
+                          ),
+                          child: Text(
+                            '校验并安装插件',
+                            style: TextStyle(
+                              color: p.pillActiveFg,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BackupImportSheet extends StatefulWidget {
+  const _BackupImportSheet({
+    required this.client,
+    required this.policy,
+    required this.isTvMode,
+    this.onTriggerBackupImport,
+    this.onFollowsChanged,
+    this.onNotify,
+  });
+
+  final PrismCoreClient? client;
+  final ContentFilterPolicy policy;
+  final bool isTvMode;
+  final VoidCallback? onTriggerBackupImport;
+  final VoidCallback? onFollowsChanged;
+  final ValueChanged<String>? onNotify;
+
+  @override
+  State<_BackupImportSheet> createState() => _BackupImportSheetState();
+}
+
+class _BackupImportSheetState extends State<_BackupImportSheet> {
+  final _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          0,
+          10,
+          MediaQuery.viewInsetsOf(context).bottom + 10,
+        ),
+        child: PrismOpticalSurface(
+          color: p.sheet,
+          radius: PrismTheme.sheetRadius,
+          elevatedShadow: true,
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _SheetHandle(color: p.textMuted),
+              const SizedBox(height: 14),
+              Text(
+                'v5 备份流式迁移',
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '支持粘贴 JSON 数组或 { "follows": [...] }，Rust 事务批量导入并实时推送顶栏进度流，完成后自动同步至首页关注。',
+                style: TextStyle(color: p.textMuted, fontSize: 12.5),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _ctrl,
+                maxLines: 3,
+                style: TextStyle(color: p.textPrimary, fontSize: 12.5),
+                decoration: InputDecoration(
+                  hintText: '粘贴 JSON 备份内容，留空可对现有关注执行批量探活',
+                  hintStyle: TextStyle(color: p.textMuted),
+                  filled: true,
+                  fillColor: p.pillIdleBg,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: ExpressivePressable(
+                      onTap: () async {
+                        final raw = _ctrl.text.trim();
+                        if (raw.isEmpty) {
+                          Navigator.of(context).pop();
+                          widget.onTriggerBackupImport?.call();
+                          return;
+                        }
+                        try {
+                          jsonDecode(raw);
+                        } on FormatException {
+                          widget.onNotify?.call('JSON 格式有误，请检查后重试');
+                          return;
+                        }
+                        Navigator.of(context).pop();
+                        final c = widget.client;
+                        if (c == null) return;
+                        try {
+                          final rep = await c.importV5FollowsChannel(
+                            raw,
+                            taskId:
+                                'import_${DateTime.now().millisecondsSinceEpoch}',
+                          );
+                          widget.onFollowsChanged?.call();
+                          widget.onNotify?.call(
+                            '导入完成：新增 ${rep.imported}，跳过 ${rep.skipped}',
+                          );
+                        } on Object catch (e) {
+                          widget.onNotify?.call('导入失败：$e');
+                        }
+                      },
+                      child: Container(
+                        height: 44,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: p.pillActiveBg,
+                          borderRadius: BorderRadius.circular(
+                            PrismTheme.pillRadius,
+                          ),
+                        ),
+                        child: Text(
+                          '开始流式导入',
+                          style: TextStyle(
+                            color: p.pillActiveFg,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ExpressivePressable(
+                    onTap: () async {
+                      final c = widget.client;
+                      if (c == null) return;
+                      try {
+                        final jsonStr = await c.exportFollowsJson(
+                          policy: widget.policy,
+                          isTvMode: widget.isTvMode,
+                        );
+                        await Clipboard.setData(ClipboardData(text: jsonStr));
+                        if (!context.mounted) return;
+                        Navigator.of(context).pop();
+                        widget.onNotify?.call('已导出关注列表 JSON 到剪贴板');
+                      } on Object catch (e) {
+                        widget.onNotify?.call('导出失败：$e');
+                      }
+                    },
+                    child: Container(
+                      height: 44,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        '导出',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
       ),

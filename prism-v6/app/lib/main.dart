@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'bridge/ffi_prism_core_client.dart';
 import 'bridge/platform_bridge.dart';
 import 'bridge/prism_core_client.dart';
+import 'models/prism_preferences.dart';
 import 'screens/prism_shell.dart';
 import 'theme/prism_theme.dart';
 
@@ -44,6 +45,9 @@ class PrismLiveApp extends StatefulWidget {
 
 class _PrismLiveAppState extends State<PrismLiveApp>
     with WidgetsBindingObserver {
+  bool get _isWidgetTest =>
+      WidgetsBinding.instance.runtimeType.toString().contains('TestWidgets');
+
   ThemeMode _themeMode = ThemeMode.dark;
   late PrismAesthetic _aesthetic = widget.initialAesthetic;
   Color _dynamicSeed = const Color(0xFF38BDF8);
@@ -51,9 +55,14 @@ class _PrismLiveAppState extends State<PrismLiveApp>
   PrismCoreClient? _client;
   String? _coreVersion;
   String? _appFilesDir;
+  String? _bootstrapError;
+  String? _vaultWarning;
+  bool _bootstrapping = true;
   bool _nativeConnected = false;
+  PrismUiPreferences _prefs = const PrismUiPreferences();
   late bool _enablePreviewSeed =
-      widget.enablePreviewSeed ?? (widget.clientOverride == null);
+      widget.enablePreviewSeed ??
+      (_isWidgetTest && widget.clientOverride == null);
 
   @override
   void initState() {
@@ -71,15 +80,14 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         _client = c;
         _coreVersion = ver;
         _nativeConnected = c is! StubPrismCoreClient;
+        _bootstrapping = false;
+        _bootstrapError = null;
         _enablePreviewSeed = widget.enablePreviewSeed ?? false;
       });
       return;
     }
 
-    final isWidgetTest = WidgetsBinding.instance.runtimeType
-        .toString()
-        .contains('TestWidgets');
-    if (isWidgetTest) {
+    if (_isWidgetTest) {
       final stub = StubPrismCoreClient();
       final ver = await stub.initCore();
       if (!mounted) return;
@@ -87,23 +95,50 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         _client = stub;
         _coreVersion = ver;
         _nativeConnected = false;
+        _bootstrapping = false;
+        _bootstrapError = null;
         _enablePreviewSeed = widget.enablePreviewSeed ?? true;
       });
       return;
     }
 
+    if (mounted) {
+      setState(() {
+        _bootstrapping = true;
+        _bootstrapError = null;
+        _vaultWarning = null;
+      });
+    }
+
+    FfiPrismCoreClient? ffiClient;
     try {
-      final ffiClient = await FfiPrismCoreClient.open();
+      ffiClient = await FfiPrismCoreClient.open();
       final filesDir = await PrismPlatformBridge.getAppFilesDir();
       final ver = await ffiClient.initCore();
+      String? vaultWarning;
       if (filesDir != null && filesDir.isNotEmpty) {
         final dbPath = '$filesDir${Platform.pathSeparator}prism_v6.sqlite';
         ffiClient.configureDatabasePath(dbPath);
-        final keyHex = await PrismPlatformBridge.getOrCreateVaultMasterKeyHex(
-          filesDir: filesDir,
-        );
-        if (keyHex != null && keyHex.length == 64) {
-          await ffiClient.configureAuthVault(dbPath, keyHex);
+        try {
+          final keyHex = await PrismPlatformBridge.getOrCreateVaultMasterKeyHex(
+            filesDir: filesDir,
+          );
+          if (keyHex != null && keyHex.length == 64) {
+            await ffiClient.configureAuthVault(dbPath, keyHex);
+          } else {
+            vaultWarning = '系统安全密钥不可用，账号通行证保险库未启用';
+          }
+        } on Object catch (vaultErr) {
+          vaultWarning = '通行证保险库初始化警告：$vaultErr';
+        }
+      }
+      final prefs = await PrismUiPreferences.load(filesDir);
+      final proxy = prefs.effectiveProxyUrl();
+      if (proxy != null) {
+        try {
+          await ffiClient.setNetworkProxy(proxy);
+        } on Object catch (proxyErr) {
+          debugPrint('Failed to restore saved proxy on boot: $proxyErr');
         }
       }
       if (!mounted) {
@@ -114,19 +149,28 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         _client = ffiClient;
         _coreVersion = ver;
         _appFilesDir = filesDir;
+        _prefs = prefs;
+        _aesthetic = prefs.aesthetic;
+        _themeMode = prefs.aesthetic == PrismAesthetic.titaniumLight
+            ? ThemeMode.light
+            : ThemeMode.dark;
         _nativeConnected = true;
+        _bootstrapping = false;
+        _bootstrapError = null;
+        _vaultWarning = vaultWarning;
         _enablePreviewSeed = false;
       });
     } on Object catch (e) {
-      debugPrint('FfiPrismCoreClient unavailable, using stub fallback: $e');
-      final stub = StubPrismCoreClient();
-      final ver = await stub.initCore();
+      if (ffiClient != null) {
+        await ffiClient.dispose();
+      }
       if (!mounted) return;
       setState(() {
-        _client = stub;
-        _coreVersion = ver;
+        _client = null;
         _nativeConnected = false;
-        _enablePreviewSeed = widget.enablePreviewSeed ?? true;
+        _bootstrapping = false;
+        _bootstrapError = '$e';
+        _enablePreviewSeed = false;
       });
     }
   }
@@ -152,44 +196,162 @@ class _PrismLiveAppState extends State<PrismLiveApp>
     super.dispose();
   }
 
-  void _setAesthetic(PrismAesthetic next) {
+  void _updatePreferences(PrismUiPreferences next) {
     setState(() {
-      _aesthetic = next;
-      _themeMode = next == PrismAesthetic.titaniumLight
+      _prefs = next;
+      _aesthetic = next.aesthetic;
+      _themeMode = next.aesthetic == PrismAesthetic.titaniumLight
           ? ThemeMode.light
           : ThemeMode.dark;
     });
+    if (!_isWidgetTest || _appFilesDir != null) {
+      unawaited(next.save(_appFilesDir));
+    }
+  }
+
+  void _setAesthetic(PrismAesthetic next) {
+    _updatePreferences(_prefs.copyWith(aesthetic: next));
   }
 
   @override
   Widget build(BuildContext context) {
     final activeTheme = PrismTheme.build(_aesthetic, dynamicSeed: _dynamicSeed);
+    final waitForNative =
+        !_isWidgetTest && widget.clientOverride == null && _client == null;
+
     return MaterialApp(
       title: 'PrismLive',
       debugShowCheckedModeBanner: false,
       theme: activeTheme,
       darkTheme: activeTheme,
       themeMode: _themeMode,
-      home: PrismShell(
-        key: ValueKey<Object?>(_client),
-        themeMode: _themeMode,
-        aesthetic: _aesthetic,
-        animateArtwork: widget.animateArtwork,
-        client: _client,
-        coreVersion: _coreVersion,
-        appFilesDir: _appFilesDir,
-        nativeConnected: _nativeConnected,
-        enablePreviewSeed: _enablePreviewSeed,
-        onThemeModeChanged: (mode) => setState(() => _themeMode = mode),
-        onAestheticChanged: _setAesthetic,
-        onDynamicSeedChanged: (seed) {
-          if (_aesthetic == PrismAesthetic.monetExpressive &&
-              seed != _dynamicSeed) {
-            setState(() => _dynamicSeed = seed);
-          } else {
-            _dynamicSeed = seed;
-          }
-        },
+      home: waitForNative
+          ? _BootstrapScreen(
+              bootstrapping: _bootstrapping,
+              errorMessage: _bootstrapError,
+              onRetry: _bootstrapCore,
+            )
+          : PrismShell(
+              key: ValueKey<Object?>(_client),
+              themeMode: _themeMode,
+              aesthetic: _aesthetic,
+              animateArtwork: widget.animateArtwork,
+              client: _client,
+              coreVersion: _coreVersion,
+              appFilesDir: _appFilesDir,
+              nativeConnected: _nativeConnected,
+              enablePreviewSeed: _enablePreviewSeed,
+              vaultWarning: _vaultWarning,
+              uiPreferences: _prefs,
+              onUiPreferencesChanged: _updatePreferences,
+              onThemeModeChanged: (mode) => setState(() => _themeMode = mode),
+              onAestheticChanged: _setAesthetic,
+              onDynamicSeedChanged: (seed) {
+                if (_aesthetic == PrismAesthetic.monetExpressive &&
+                    seed != _dynamicSeed) {
+                  setState(() => _dynamicSeed = seed);
+                } else {
+                  _dynamicSeed = seed;
+                }
+              },
+            ),
+    );
+  }
+}
+
+class _BootstrapScreen extends StatelessWidget {
+  const _BootstrapScreen({
+    required this.bootstrapping,
+    required this.errorMessage,
+    required this.onRetry,
+  });
+
+  final bool bootstrapping;
+  final String? errorMessage;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return Scaffold(
+      backgroundColor: p.canvas,
+      body: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 28),
+            child: bootstrapping
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(
+                        color: p.pillActiveBg,
+                        strokeWidth: 2.5,
+                      ),
+                      const SizedBox(height: 18),
+                      Text(
+                        '正在初始化 Prism Rust 核心…',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  )
+                : Container(
+                    padding: const EdgeInsets.all(22),
+                    decoration: BoxDecoration(
+                      color: p.card,
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(color: p.specularBorder),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Icon(
+                          Icons.error_outline_rounded,
+                          size: 36,
+                          color: p.liveRed,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          '原生 Rust 核心启动失败',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          errorMessage ?? '未知初始化错误',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: p.textMuted,
+                            fontSize: 12.5,
+                            height: 1.45,
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        FilledButton(
+                          onPressed: onRetry,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: p.pillActiveBg,
+                            foregroundColor: p.pillActiveFg,
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                          ),
+                          child: const Text(
+                            '重新初始化核心',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+          ),
+        ),
       ),
     );
   }

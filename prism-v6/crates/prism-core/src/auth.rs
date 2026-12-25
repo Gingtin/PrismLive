@@ -99,10 +99,28 @@ pub fn auth_login_spec(platform_id: &str) -> Option<AuthLoginSpec> {
             DESKTOP_CHROME_UA,
             false,
         )),
+        "kuaishou" => Some(spec(
+            "kuaishou",
+            "https://passport.kuaishou.com/pc/account/login/",
+            &["kuaishou.com", "live.kuaishou.com"],
+            &["userId"],
+            &["https://live.kuaishou.com/", "https://www.kuaishou.com/"],
+            DESKTOP_CHROME_UA,
+            false,
+        )),
+        "kick" => Some(spec(
+            "kick",
+            "https://kick.com/",
+            &["kick.com"],
+            &[],
+            &["https://kick.com/"],
+            DESKTOP_CHROME_UA,
+            false,
+        )),
         "fc2live" => Some(spec(
             "fc2live",
-            "https://secure.id.fc2.com/index.php?mode=login&switch_language=ja",
-            &["fc2.com", "live.fc2.com"],
+            "https://live.fc2.com/login/",
+            &["fc2.com", "id.fc2.com", "live.fc2.com"],
             &[],
             &["https://live.fc2.com/"],
             DESKTOP_CHROME_UA,
@@ -177,6 +195,18 @@ mod tests {
 
         let nico = auth_login_spec("niconico").unwrap();
         assert!(nico.cookie_domains.iter().any(|d| d == "nicovideo.jp"));
+
+        let kuaishou = auth_login_spec("kuaishou").unwrap();
+        assert!(kuaishou.login_url.starts_with("https://"));
+        assert!(kuaishou.cookie_domains.iter().any(|d| d == "kuaishou.com"));
+
+        let kick = auth_login_spec("kick").unwrap();
+        assert!(kick.login_url.starts_with("https://"));
+        assert!(kick.cookie_domains.iter().any(|d| d == "kick.com"));
+
+        let fc2 = auth_login_spec("fc2live").unwrap();
+        assert_eq!(fc2.login_url, "https://live.fc2.com/login/");
+        assert!(fc2.cookie_domains.iter().any(|d| d == "id.fc2.com"));
 
         assert!(auth_login_spec("unknown_platform").is_none());
     }

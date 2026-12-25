@@ -80,6 +80,16 @@ class MultiViewController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void updateSlotByKey(
+    String roomKey,
+    LiveCardItem Function(LiveCardItem current) updater,
+  ) {
+    final index = _slots.indexWhere((s) => s.roomKey == roomKey);
+    if (index < 0) return;
+    _slots[index] = updater(_slots[index]);
+    notifyListeners();
+  }
+
   void removeSlot(int index) {
     if (index < 0 || index >= _slots.length) return;
     _slots.removeAt(index);
