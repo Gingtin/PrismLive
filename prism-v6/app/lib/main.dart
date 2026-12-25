@@ -30,11 +30,13 @@ class PrismLiveApp extends StatefulWidget {
     this.initialAesthetic = PrismAesthetic.obsidianCinema,
     this.animateArtwork = true,
     this.clientOverride,
+    this.enablePreviewSeed,
   });
 
   final PrismAesthetic initialAesthetic;
   final bool animateArtwork;
   final PrismCoreClient? clientOverride;
+  final bool? enablePreviewSeed;
 
   @override
   State<PrismLiveApp> createState() => _PrismLiveAppState();
@@ -50,6 +52,8 @@ class _PrismLiveAppState extends State<PrismLiveApp>
   String? _coreVersion;
   String? _appFilesDir;
   bool _nativeConnected = false;
+  late bool _enablePreviewSeed =
+      widget.enablePreviewSeed ?? (widget.clientOverride == null);
 
   @override
   void initState() {
@@ -67,6 +71,23 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         _client = c;
         _coreVersion = ver;
         _nativeConnected = c is! StubPrismCoreClient;
+        _enablePreviewSeed = widget.enablePreviewSeed ?? false;
+      });
+      return;
+    }
+
+    final isWidgetTest = WidgetsBinding.instance.runtimeType
+        .toString()
+        .contains('TestWidgets');
+    if (isWidgetTest) {
+      final stub = StubPrismCoreClient();
+      final ver = await stub.initCore();
+      if (!mounted) return;
+      setState(() {
+        _client = stub;
+        _coreVersion = ver;
+        _nativeConnected = false;
+        _enablePreviewSeed = widget.enablePreviewSeed ?? true;
       });
       return;
     }
@@ -78,7 +99,9 @@ class _PrismLiveAppState extends State<PrismLiveApp>
       if (filesDir != null && filesDir.isNotEmpty) {
         final dbPath = '$filesDir${Platform.pathSeparator}prism_v6.sqlite';
         ffiClient.configureDatabasePath(dbPath);
-        final keyHex = await PrismPlatformBridge.getOrCreateVaultMasterKeyHex();
+        final keyHex = await PrismPlatformBridge.getOrCreateVaultMasterKeyHex(
+          filesDir: filesDir,
+        );
         if (keyHex != null && keyHex.length == 64) {
           await ffiClient.configureAuthVault(dbPath, keyHex);
         }
@@ -92,6 +115,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         _coreVersion = ver;
         _appFilesDir = filesDir;
         _nativeConnected = true;
+        _enablePreviewSeed = false;
       });
     } on Object catch (e) {
       debugPrint('FfiPrismCoreClient unavailable, using stub fallback: $e');
@@ -102,6 +126,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         _client = stub;
         _coreVersion = ver;
         _nativeConnected = false;
+        _enablePreviewSeed = widget.enablePreviewSeed ?? true;
       });
     }
   }
@@ -154,6 +179,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         coreVersion: _coreVersion,
         appFilesDir: _appFilesDir,
         nativeConnected: _nativeConnected,
+        enablePreviewSeed: _enablePreviewSeed,
         onThemeModeChanged: (mode) => setState(() => _themeMode = mode),
         onAestheticChanged: _setAesthetic,
         onDynamicSeedChanged: (seed) {

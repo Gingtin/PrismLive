@@ -8,10 +8,14 @@ import 'package:prism_live_app/bridge/prism_core_client.dart';
 import 'package:prism_live_app/models/prism_models.dart';
 
 void main() {
+  final sep = Platform.pathSeparator;
+  final libName = Platform.isWindows
+      ? 'prism_ffi.dll'
+      : (Platform.isMacOS ? 'libprism_ffi.dylib' : 'libprism_ffi.so');
   final dllCandidates = [
     Platform.environment['PRISM_FFI_LIB'],
-    '${Directory.current.path}\\..\\target\\release\\prism_ffi.dll',
-    '${Directory.current.path}\\..\\target\\debug\\prism_ffi.dll',
+    '${Directory.current.path}$sep..${sep}target${sep}release$sep$libName',
+    '${Directory.current.path}$sep..${sep}target${sep}debug$sep$libName',
   ].whereType<String>().toList();
 
   final dllPath = dllCandidates.cast<String?>().firstWhere(
@@ -20,7 +24,7 @@ void main() {
   );
 
   test(
-    'FfiPrismCoreClient executes full end-to-end RPC suite over native library',
+    'FfiPrismCoreClient executes full end-to-end RPC suite over multi-isolate native pool',
     () async {
       final client = await FfiPrismCoreClient.open(libraryPath: dllPath);
       final tmpDb = File(
@@ -34,16 +38,25 @@ void main() {
         final keyHex = List.filled(64, 'a').join();
         await client.configureAuthVault(tmpDb.path, keyHex);
 
-        // 1. Platforms & URL resolution
-        final platforms = await client.listPlatforms();
+        // 1. Concurrent multi-isolate dispatch (verifies zero head-of-line race)
+        final concurrentResults = await Future.wait([
+          client.listPlatforms(),
+          client.resolveLiveInput('https://live.bilibili.com/21452505?from=t'),
+          client.resolveLiveInput('https://www.douyu.com/9999'),
+          client.searchAllPlatforms(''),
+          client.listSpaces(),
+        ]);
+        final platforms = concurrentResults[0] as List<PlatformSummary>;
         expect(platforms.length, 34);
-        final resolved = await client.resolveLiveInput(
-          'https://live.bilibili.com/21452505?from=test',
-        );
+        final resolved =
+            concurrentResults[1] as ({String platformId, String roomId})?;
         expect(resolved?.platformId, 'bilibili');
         expect(resolved?.roomId, '21452505');
+        final emptySearch = concurrentResults[3] as LiveRoomPageDto;
+        expect(emptySearch.rooms, isEmpty);
+        expect(emptySearch.hasMore, isFalse);
 
-        // 2. Policy + Spaces + Follows + Export + History
+        // 2. Policy + Spaces + Follows (with coverUrl/domain/aspect) + Export + History
         const policy = ContentFilterPolicy(allowNsfw: true, tvSafeLock: true);
         expect((await client.setContentFilterPolicy(policy)).ok, isTrue);
         final loadedPolicy = await client.getContentFilterPolicy();
@@ -63,13 +76,28 @@ void main() {
               roomId: '21452505',
               creatorName: '民谣拾光',
               title: '夜演',
+              coverUrl: '//i0.hdslb.com/bfs/live/cover_test.jpg',
+              domain: ContentDomainKind.musicPerformance,
+              aspect: AspectProfile.portrait9x16,
               followedAtMs: DateTime.now().millisecondsSinceEpoch,
             ),
           )).ok,
           isTrue,
         );
-        final follows = await client.listFollowsSummaryPage(limit: 20);
-        expect(follows.items.any((f) => f.roomId == '21452505'), isTrue);
+        final follows = await client.listFollowsSummaryPage(
+          limit: 20,
+          includePrivate: true,
+        );
+        final savedFollow = follows.items.firstWhere(
+          (f) => f.roomId == '21452505',
+        );
+        expect(
+          savedFollow.coverUrl,
+          'https://i0.hdslb.com/bfs/live/cover_test.jpg',
+        );
+        expect(savedFollow.domain, ContentDomainKind.musicPerformance);
+        expect(savedFollow.aspect, AspectProfile.portrait9x16);
+
         expect(
           (await client.moveFollowsToSpace(const [
             FollowRefDto(platformId: 'bilibili', roomId: '21452505'),
@@ -79,6 +107,30 @@ void main() {
         final exported = await client.exportFollowsJson(policy: policy);
         expect(exported, contains('21452505'));
         expect((await client.removeFollow('bilibili', '21452505')).ok, isTrue);
+
+        // v5 streaming import emits TaskProgress into EventRing -> client.events()
+        final importProgressFuture = client.events().firstWhere(
+          (ev) =>
+              ev.kind == 'task_progress' &&
+              ev.progress?.taskId == 'ffi_v5_import_task' &&
+              ev.progress?.done == true,
+        );
+        final importRep = await client.importV5FollowsChannel(
+          jsonEncode([
+            {
+              'platform': 'huya',
+              'room_id': '660000',
+              'name': '阿远在路上',
+              'title': '雪山慢直播',
+            },
+          ]),
+          taskId: 'ffi_v5_import_task',
+        );
+        expect(importRep.imported, 1);
+        final importDoneEv = await importProgressFuture.timeout(
+          const Duration(seconds: 3),
+        );
+        expect(importDoneEv.progress?.done, isTrue);
 
         final histAck = await client.recordHistory(
           WatchHistoryEntryDto(
@@ -92,23 +144,28 @@ void main() {
           ),
         );
         expect(histAck.ok, isTrue);
-        expect((await client.listHistoryPage(limit: 10)).items.length, 1);
+        final histPage = await client.listHistoryPage(limit: 10);
+        expect(histPage.items.length, 1);
+        expect(histPage.items.first.durationSecs, 42);
         expect((await client.deleteHistory('hist_ffi_1')).ok, isTrue);
         expect((await client.clearHistory()).ok, isTrue);
 
-        // 3. IPTV CRUD + M3U/XMLTV parsing + StrictSsrf rejection
+        // 3. IPTV CRUD + M3U/XMLTV parsing + StrictSsrf rejection on M3U & EPG
         expect(
           (await client.upsertIptvSubscription(
             IptvSubscriptionDto(
               id: 'iptv_1',
               name: 'Demo',
               m3uUrl: 'https://example.com/list.m3u',
+              epgUrl: 'https://example.com/epg.xml.gz',
               updatedAtMs: DateTime.now().millisecondsSinceEpoch,
             ),
           )).ok,
           isTrue,
         );
-        expect((await client.listIptvSubscriptions()).length, 1);
+        final savedSubs = await client.listIptvSubscriptions();
+        expect(savedSubs.length, 1);
+        expect(savedSubs.first.epgUrl, 'https://example.com/epg.xml.gz');
         expect((await client.deleteIptvSubscription('iptv_1')).ok, isTrue);
 
         final parsedChannels = await client.parseM3uFiltered(
@@ -126,6 +183,12 @@ void main() {
           () => client.fetchIptvM3u('http://127.0.0.1:9/list.m3u'),
           throwsA(isA<AppErrorDto>()),
         );
+        await expectLater(
+          () => client.fetchIptvEpg('http://127.0.0.1:9/epg.xml.gz', const [
+            'c1',
+          ], 20260408123000),
+          throwsA(isA<AppErrorDto>()),
+        );
 
         // 4. Auth vault roundtrip (no secret leak in metadata)
         final spec = await client.getAuthLoginSpec('chzzk');
@@ -136,7 +199,7 @@ void main() {
         expect(sessions.any((s) => s.platformId == 'chzzk'), isTrue);
         expect(await client.deleteAuthSession('chzzk'), isTrue);
 
-        // 5. Loopback relay registration & teardown + danmaku codec
+        // 5. Loopback relay registration & proxy hot-swap + danmaku sender metadata
         final relayUrl = await client.registerRelaySession(
           sessionId: 'dart_ffi_test',
           upstreamUrl: 'https://cdn.example.com/live.flv',
@@ -146,22 +209,27 @@ void main() {
         );
         expect(relayUrl, contains('http://127.0.0.1:'));
         expect(relayUrl, contains('/stream/dart_ffi_test?token=tok-test'));
+        expect((await client.setNetworkProxy(null)).ok, isTrue);
         expect(await client.relayUnregisterSession('dart_ffi_test'), isTrue);
 
         final dm = await client.decodeDanmakuPacket(
           'missevan',
           Uint8List.fromList(
             utf8.encode(
-              '{"type":"message","event":"new","message":"你好棱镜","user":{"username":"u1"}}',
+              '{"type":"message","event":"new","message":"你好棱镜","user":{"username":"声优迷"}}',
             ),
           ),
         );
         expect(dm.length, 1);
         expect(dm.first.text, '你好棱镜');
+        expect(dm.first.sender, '声优迷');
 
         // 6. Event bus delivery on batch probe
         final eventFuture = client.events().firstWhere(
-          (ev) => ev.kind == 'task_progress' && ev.progress?.done == true,
+          (ev) =>
+              ev.kind == 'task_progress' &&
+              ev.progress?.taskId == 'dart_ffi_probe' &&
+              ev.progress?.done == true,
         );
         await client.checkLiveBatch(const [], requestId: 'dart_ffi_probe');
         final ev = await eventFuture.timeout(const Duration(seconds: 3));
@@ -173,11 +241,11 @@ void main() {
           try {
             tmpDb.deleteSync();
           } on Object {
-            // Windows may release SQLite WAL file handle after pool drop.
+            // OS may release SQLite WAL file handle after pool drop.
           }
         }
       }
     },
-    skip: dllPath == null ? 'prism_ffi.dll not built yet' : false,
+    skip: dllPath == null ? '$libName not built yet' : false,
   );
 }

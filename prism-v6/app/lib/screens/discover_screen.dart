@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../bridge/prism_core_client.dart';
@@ -7,8 +9,9 @@ import '../theme/prism_theme.dart';
 import '../widgets/cinema_stage_artwork.dart';
 
 /// Editorial Discovery screen ("漫游 34 站") backed by live `PrismCoreClient`
-/// `listPlatforms()` + `fetchPopular()` + `listAuthSessions()`, keeping smooth
-/// procedural artwork fallback when offline or in preview tests.
+/// `listPlatforms()` + paginated `fetchPopular()` + `listAuthSessions()`,
+/// pull-to-refresh, scroll-driven load-more pagination, domain filtering, and
+/// request cancellation across rapid platform switches.
 class DiscoverScreen extends StatefulWidget {
   const DiscoverScreen({
     super.key,
@@ -36,13 +39,30 @@ class DiscoverScreen extends StatefulWidget {
 }
 
 class _DiscoverScreenState extends State<DiscoverScreen> {
+  final ScrollController _scrollController = ScrollController();
+
   String _selectedPlatform = 'ALL';
+  ContentDomainKind? _selectedDomain;
   List<PlatformSummary> _platforms = const [];
   List<PluginRecordDto> _pluginPlatforms = const [];
   Set<String> _validAuthPlatforms = const {};
   List<LiveCardItem> _liveRooms = const [];
+
+  int _page = 1;
+  bool _hasMore = false;
   bool _loading = false;
+  bool _loadingMore = false;
   String? _loadError;
+  String? _loadMoreError;
+  String? _activeRequestId;
+  int _fetchEpoch = 0;
+
+  static const _aggregatedPopularPlatforms = [
+    'bilibili',
+    'douyu',
+    'huya',
+    'douyin',
+  ];
 
   static const _quickPlatforms = [
     ('ALL', '精选'),
@@ -94,10 +114,17 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     PlatformSummary(id: 'fc2live', name: 'FC2 Live'),
   ];
 
+  bool get _hasLiveClient =>
+      widget.client != null && widget.client is! StubPrismCoreClient;
+
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     _loadMetadata();
+    if (_hasLiveClient) {
+      unawaited(_fetchPlatformRooms(_selectedPlatform));
+    }
   }
 
   @override
@@ -106,8 +133,29 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (oldWidget.client != widget.client ||
         oldWidget.includePrivate != widget.includePrivate) {
       _loadMetadata();
-      if (_selectedPlatform != 'ALL') {
-        _fetchPlatformRooms(_selectedPlatform);
+      if (_hasLiveClient) {
+        unawaited(_fetchPlatformRooms(_selectedPlatform));
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    final reqId = _activeRequestId;
+    if (reqId != null) {
+      unawaited(widget.client?.cancelRequest(reqId));
+    }
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.pixels >= pos.maxScrollExtent - 240) {
+      if (_hasMore && !_loading && !_loadingMore && _loadMoreError == null) {
+        unawaited(_loadMoreRooms());
       }
     }
   }
@@ -131,7 +179,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
             .map((s) => s.platformId.toLowerCase())
             .toSet();
       } on Object {
-        // Vault may not be configured on desktop/preview.
+        // Vault may not be configured on preview targets.
       }
       if (!mounted) return;
       setState(() {
@@ -145,75 +193,232 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   LiveCardItem _summaryToCard(RoomSummary r) {
-    final viewers = r.metadata['viewer_count'] ?? r.metadata['online'] ?? '';
+    final rawCount = r.viewerCount;
+    final rawLabel = r.metadata['viewer_count'] ?? r.metadata['online'] ?? '';
+    final formatted = rawCount > 0 ? formatViewerCount(rawCount) : rawLabel;
+    final effAspect = r.aspect == AspectProfile.auto
+        ? (r.platformId == 'douyin' || r.platformId == 'tiktok'
+              ? AspectProfile.portrait9x16
+              : AspectProfile.landscape16x9)
+        : r.aspect;
     return LiveCardItem(
       platformId: r.platformId,
       roomId: r.roomId,
       platformLabel: r.platformId.toUpperCase(),
       title: r.title.isEmpty ? '${r.platformId}:${r.roomId}' : r.title,
       creatorName: r.creatorName.isEmpty ? r.roomId : r.creatorName,
-      domain: ContentDomainKind.custom,
-      aspect: AspectProfile.landscape16x9,
+      domain: r.domain,
+      aspect: effAspect,
+      contentRating: r.contentRating,
       isLive: r.isLive,
-      viewerLabel: viewers.isEmpty ? 'LIVE' : viewers,
-      specBadge: r.isLive ? '直播中' : '离线',
+      viewerLabel: formatted.isEmpty ? 'LIVE' : formatted,
+      specBadge: r.isLive ? '原画直连' : '离线',
       coverUrl: r.coverUrl,
       isFollowed: false,
     );
   }
 
-  Future<void> _fetchPlatformRooms(String platformId) async {
+  Future<({List<LiveCardItem> items, bool hasMore})> _pullPage(
+    PrismCoreClient c,
+    String platformId,
+    int page,
+    String reqId,
+  ) async {
     if (platformId == 'ALL') {
+      Object? lastErr;
+      var anySuccess = false;
+      var anyHasMore = false;
+      final pages = await Future.wait(
+        _aggregatedPopularPlatforms.map((pid) async {
+          try {
+            final res = await c.fetchPopular(
+              pid,
+              page: page,
+              pageSize: 10,
+              includePrivate: widget.includePrivate,
+              requestId: '${reqId}_$pid',
+            );
+            anySuccess = true;
+            if (res.hasMore) anyHasMore = true;
+            return res.rooms;
+          } on Object catch (e) {
+            lastErr = e;
+            return const <RoomSummary>[];
+          }
+        }),
+      );
+      if (!anySuccess && lastErr != null) {
+        throw lastErr!;
+      }
+      final interleaved = <LiveCardItem>[];
+      final maxLen = pages.fold<int>(
+        0,
+        (acc, list) => list.length > acc ? list.length : acc,
+      );
+      final seen = <String>{};
+      for (var i = 0; i < maxLen; i++) {
+        for (final list in pages) {
+          if (i < list.length) {
+            final card = _summaryToCard(list[i]);
+            if (seen.add(card.roomKey)) {
+              interleaved.add(card);
+            }
+          }
+        }
+      }
+      return (items: interleaved, hasMore: anyHasMore);
+    }
+
+    final res = await c.fetchPopular(
+      platformId,
+      page: page,
+      pageSize: 20,
+      includePrivate: widget.includePrivate,
+      requestId: reqId,
+    );
+    return (
+      items: res.rooms.map(_summaryToCard).toList(),
+      hasMore: res.hasMore,
+    );
+  }
+
+  Future<void> _fetchPlatformRooms(String platformId) async {
+    final c = widget.client;
+    final prevReq = _activeRequestId;
+    if (prevReq != null && c != null) {
+      unawaited(c.cancelRequest(prevReq));
+    }
+
+    final epoch = ++_fetchEpoch;
+    final reqId = 'discover_${platformId}_${epoch}_p1';
+    _activeRequestId = reqId;
+
+    if (!_hasLiveClient) {
       setState(() {
-        _selectedPlatform = 'ALL';
+        _selectedPlatform = platformId;
         _liveRooms = const [];
+        _page = 1;
+        _hasMore = false;
         _loading = false;
+        _loadingMore = false;
         _loadError = null;
+        _loadMoreError = null;
       });
       return;
     }
 
     setState(() {
       _selectedPlatform = platformId;
+      _page = 1;
+      _hasMore = false;
       _loading = true;
+      _loadingMore = false;
       _loadError = null;
+      _loadMoreError = null;
     });
 
-    final c = widget.client;
-    if (c == null || c is StubPrismCoreClient) {
-      setState(() => _loading = false);
-      return;
-    }
-
     try {
-      final page = await c.fetchPopular(
-        platformId,
-        page: 1,
-        pageSize: 20,
-        includePrivate: widget.includePrivate,
-        requestId: 'discover_popular',
-      );
-      if (!mounted || _selectedPlatform != platformId) return;
+      final res = await _pullPage(c!, platformId, 1, reqId);
+      if (!mounted || epoch != _fetchEpoch) return;
       setState(() {
-        _liveRooms = page.rooms.map(_summaryToCard).toList();
+        _liveRooms = res.items;
+        _page = 1;
+        _hasMore = res.hasMore && res.items.isNotEmpty;
         _loading = false;
       });
     } on AppErrorDto catch (e) {
-      if (e.isCancelled || !mounted || _selectedPlatform != platformId) return;
+      if (e.isCancelled || !mounted || epoch != _fetchEpoch) return;
       setState(() {
         _liveRooms = const [];
         _loading = false;
+        _hasMore = false;
         _loadError = e.detail;
       });
     } on Object catch (e) {
-      if (!mounted || _selectedPlatform != platformId) return;
+      if (!mounted || epoch != _fetchEpoch) return;
       setState(() {
         _liveRooms = const [];
         _loading = false;
+        _hasMore = false;
         _loadError = e.toString();
       });
     }
   }
+
+  Future<void> _loadMoreRooms() async {
+    final c = widget.client;
+    if (!_hasLiveClient || c == null || _loading || _loadingMore || !_hasMore) {
+      return;
+    }
+    final epoch = _fetchEpoch;
+    final targetPlatform = _selectedPlatform;
+    final nextPage = _page + 1;
+    final reqId = 'discover_${targetPlatform}_${epoch}_p$nextPage';
+    _activeRequestId = reqId;
+
+    setState(() {
+      _loadingMore = true;
+      _loadMoreError = null;
+    });
+
+    try {
+      final res = await _pullPage(c, targetPlatform, nextPage, reqId);
+      if (!mounted || epoch != _fetchEpoch) return;
+      final existingKeys = _liveRooms.map((e) => e.roomKey).toSet();
+      final appended = res.items
+          .where((item) => existingKeys.add(item.roomKey))
+          .toList();
+      setState(() {
+        _liveRooms = [..._liveRooms, ...appended];
+        _page = nextPage;
+        _hasMore = res.hasMore && appended.isNotEmpty;
+        _loadingMore = false;
+      });
+    } on AppErrorDto catch (e) {
+      if (e.isCancelled || !mounted || epoch != _fetchEpoch) return;
+      setState(() {
+        _loadingMore = false;
+        _loadMoreError = e.detail;
+      });
+    } on Object catch (e) {
+      if (!mounted || epoch != _fetchEpoch) return;
+      setState(() {
+        _loadingMore = false;
+        _loadMoreError = e.toString();
+      });
+    }
+  }
+
+  Future<void> _handleRefresh() async {
+    await _loadMetadata();
+    await _fetchPlatformRooms(_selectedPlatform);
+  }
+
+  void _handleDomainShowcaseTap(ContentDomainKind domain, String label) {
+    if (_selectedDomain == domain) {
+      setState(() => _selectedDomain = null);
+      widget.onNotify?.call('已显示全部漫游品类');
+      return;
+    }
+    setState(() => _selectedDomain = domain);
+    final candidates = _filteredRooms;
+    if (candidates.isNotEmpty) {
+      widget.onNotify?.call('已筛选「$label」· ${candidates.length} 个在播现场');
+    } else {
+      widget.onSelectDomain(domain);
+    }
+  }
+
+  String _domainLabel(ContentDomainKind d) => switch (d) {
+    ContentDomainKind.danceStage => '9:16 竖屏剧场',
+    ContentDomainKind.slowLive => '24h 慢直播',
+    ContentDomainKind.musicPerformance => 'Hi-Fi 音乐现场',
+    ContentDomainKind.travelOutdoor => '户外漫游',
+    ContentDomainKind.gamingEsports => '游戏赛事',
+    ContentDomainKind.talkPodcast => '播客杂谈',
+    ContentDomainKind.liveTv => '电视频道',
+    ContentDomainKind.custom => '精选现场',
+  };
 
   bool _isPlatformReady(String id) {
     if (_validAuthPlatforms.contains(id.toLowerCase())) return true;
@@ -384,15 +589,36 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     );
   }
 
-  List<LiveCardItem> get _filteredRooms {
-    if (_selectedPlatform == 'ALL') return widget.rooms;
+  List<LiveCardItem> get _basePlatformRooms {
     if (_liveRooms.isNotEmpty) return _liveRooms;
     if (_loading || _loadError != null) return const [];
+    if (_selectedPlatform == 'ALL') {
+      return _hasLiveClient ? const [] : widget.rooms;
+    }
+    if (_hasLiveClient) return const [];
     return widget.rooms
         .where(
           (r) => r.platformId.toLowerCase() == _selectedPlatform.toLowerCase(),
         )
         .toList();
+  }
+
+  List<LiveCardItem> get _filteredRooms {
+    final base = _basePlatformRooms;
+    final dom = _selectedDomain;
+    if (dom == null) return base;
+    return base.where((r) {
+      if (r.domain == dom) return true;
+      if (dom == ContentDomainKind.danceStage &&
+          r.aspect == AspectProfile.portrait9x16) {
+        return true;
+      }
+      if (dom == ContentDomainKind.slowLive &&
+          r.domain == ContentDomainKind.travelOutdoor) {
+        return true;
+      }
+      return false;
+    }).toList();
   }
 
   @override
@@ -402,286 +628,481 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final topPad = MediaQuery.paddingOf(context).top;
     final count = _matrixItems.length;
 
-    return ListView(
-      key: const PageStorageKey<String>('discover_v3_scroll'),
-      padding: EdgeInsets.fromLTRB(16, topPad + 16, 16, 168),
-      children: [
-        // Editorial header
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'DISCOVERY',
-                  style: TextStyle(
-                    color: p.textMuted,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.6,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '漫游 $count 站',
-                  style: Theme.of(context).textTheme.headlineMedium,
-                ),
-              ],
-            ),
-            ExpressivePressable(
-              pressedScale: 0.94,
-              onTap: _openMatrixSheet,
-              child: Container(
-                height: 36,
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                decoration: BoxDecoration(
-                  color: p.pillIdleBg,
-                  borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
-                  border: Border.all(color: p.specularBorder),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.apps_rounded, size: 15, color: p.textPrimary),
-                    const SizedBox(width: 6),
-                    Text(
-                      '全网矩阵',
-                      style: TextStyle(
-                        color: p.textPrimary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 18),
-
-        // 7:5 Asymmetric Curated Bento Showcase
-        SizedBox(
-          height: 184,
-          child: Row(
+    return RefreshIndicator(
+      color: p.pillActiveFg,
+      backgroundColor: p.pillActiveBg,
+      onRefresh: _handleRefresh,
+      child: ListView(
+        key: const PageStorageKey<String>('discover_v3_scroll'),
+        controller: _scrollController,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.fromLTRB(16, topPad + 16, 16, 168),
+        children: [
+          // Editorial header
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Expanded(
-                flex: 7,
-                child: _BentoFeatureTile(
-                  scene: ArtworkScene.verticalSilk,
-                  badge: '9:16 竖屏剧场',
-                  trailingBadge: '60fps',
-                  title: '现代舞与街头直拍',
-                  subtitle: '全屏无黑边 · 上下滑秒切',
-                  animate: widget.animateArtwork,
-                  onTap: () =>
-                      widget.onSelectDomain(ContentDomainKind.danceStage),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                flex: 5,
-                child: Column(
-                  children: [
-                    Expanded(
-                      child: _BentoFeatureTile(
-                        scene: ArtworkScene.alpineRail,
-                        badge: '慢直播',
-                        title: '24h 极光与铁道',
-                        compact: true,
-                        animate: widget.animateArtwork,
-                        onTap: () =>
-                            widget.onSelectDomain(ContentDomainKind.slowLive),
-                      ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'DISCOVERY',
+                    style: TextStyle(
+                      color: p.textMuted,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.6,
                     ),
-                    const SizedBox(height: 12),
-                    Expanded(
-                      child: _BentoFeatureTile(
-                        scene: ArtworkScene.vinylSpotlight,
-                        badge: 'Hi-Fi 现场',
-                        title: '深夜黑胶弹唱',
-                        compact: true,
-                        animate: widget.animateArtwork,
-                        onTap: () => widget.onSelectDomain(
-                          ContentDomainKind.musicPerformance,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '漫游 $count 站',
+                    style: Theme.of(context).textTheme.headlineMedium,
+                  ),
+                ],
+              ),
+              ExpressivePressable(
+                pressedScale: 0.94,
+                onTap: _openMatrixSheet,
+                child: Container(
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  decoration: BoxDecoration(
+                    color: p.pillIdleBg,
+                    borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+                    border: Border.all(color: p.specularBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.apps_rounded, size: 15, color: p.textPrimary),
+                      const SizedBox(width: 6),
+                      Text(
+                        '全网矩阵',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ],
           ),
-        ),
-        const SizedBox(height: 18),
+          const SizedBox(height: 18),
 
-        // Monochrome platform pills
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              for (final plat in _quickPlatforms) ...[
-                ExpressivePressable(
-                  pressedScale: 0.94,
-                  onTap: () => _fetchPlatformRooms(plat.$1),
-                  child: Container(
+          // 7:5 Asymmetric Curated Bento Showcase
+          SizedBox(
+            height: 184,
+            child: Row(
+              children: [
+                Expanded(
+                  flex: 7,
+                  child: _BentoFeatureTile(
+                    scene: ArtworkScene.verticalSilk,
+                    badge: '9:16 竖屏剧场',
+                    trailingBadge: '60fps',
+                    title: '现代舞与街头直拍',
+                    subtitle: '全屏无黑边 · 上下滑秒切',
+                    selected: _selectedDomain == ContentDomainKind.danceStage,
+                    animate: widget.animateArtwork,
+                    onTap: () => _handleDomainShowcaseTap(
+                      ContentDomainKind.danceStage,
+                      '9:16 竖屏剧场',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 5,
+                  child: Column(
+                    children: [
+                      Expanded(
+                        child: _BentoFeatureTile(
+                          scene: ArtworkScene.alpineRail,
+                          badge: '慢直播',
+                          title: '24h 极光与铁道',
+                          compact: true,
+                          selected:
+                              _selectedDomain == ContentDomainKind.slowLive,
+                          animate: widget.animateArtwork,
+                          onTap: () => _handleDomainShowcaseTap(
+                            ContentDomainKind.slowLive,
+                            '24h 慢直播',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Expanded(
+                        child: _BentoFeatureTile(
+                          scene: ArtworkScene.vinylSpotlight,
+                          badge: 'Hi-Fi 现场',
+                          title: '深夜黑胶弹唱',
+                          compact: true,
+                          selected:
+                              _selectedDomain ==
+                              ContentDomainKind.musicPerformance,
+                          animate: widget.animateArtwork,
+                          onTap: () => _handleDomainShowcaseTap(
+                            ContentDomainKind.musicPerformance,
+                            'Hi-Fi 音乐现场',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+
+          // Monochrome platform pills
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final plat in _quickPlatforms) ...[
+                  ExpressivePressable(
+                    pressedScale: 0.94,
+                    onTap: () => _fetchPlatformRooms(plat.$1),
+                    child: Container(
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 15),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: _selectedPlatform == plat.$1
+                            ? p.pillActiveBg
+                            : p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        plat.$2,
+                        style: TextStyle(
+                          color: _selectedPlatform == plat.$1
+                              ? p.pillActiveFg
+                              : p.pillIdleFg,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                if (!_quickPlatforms.any((e) => e.$1 == _selectedPlatform)) ...[
+                  Container(
                     height: 34,
                     padding: const EdgeInsets.symmetric(horizontal: 15),
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
-                      color: _selectedPlatform == plat.$1
-                          ? p.pillActiveBg
-                          : p.pillIdleBg,
+                      color: p.pillActiveBg,
                       borderRadius: BorderRadius.circular(
                         PrismTheme.pillRadius,
                       ),
                     ),
                     child: Text(
-                      plat.$2,
+                      _selectedPlatform.toUpperCase(),
                       style: TextStyle(
-                        color: _selectedPlatform == plat.$1
-                            ? p.pillActiveFg
-                            : p.pillIdleFg,
+                        color: p.pillActiveFg,
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
-                        letterSpacing: 0.4,
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
+                ],
               ],
-            ],
+            ),
           ),
-        ),
-        const SizedBox(height: 16),
-
-        // Loading / Error / 2-column frameless poster grid
-        if (_loading)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 48),
-            child: Center(
-              child: SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: p.textPrimary,
+          if (_selectedDomain != null) ...[
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: ExpressivePressable(
+                pressedScale: 0.94,
+                onTap: () => setState(() => _selectedDomain = null),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.pillIdleBg,
+                    borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+                    border: Border.all(color: p.specularBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '筛选：${_domainLabel(_selectedDomain!)}',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Icon(Icons.close_rounded, size: 14, color: p.textMuted),
+                    ],
+                  ),
                 ),
               ),
             ),
-          )
-        else if (_loadError != null)
-          PrismOpticalSurface(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              children: [
-                Text(
-                  '拉取 ${_selectedPlatform.toUpperCase()} 失败',
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  _loadError!,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: p.textMuted, fontSize: 12),
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+          ],
+          const SizedBox(height: 16),
+
+          // Loading / Error / 2-column frameless poster grid
+          if (_loading)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 48),
+              child: Center(
+                child: Column(
                   children: [
-                    ExpressivePressable(
-                      onTap: () => _fetchPlatformRooms(_selectedPlatform),
-                      child: Container(
-                        height: 36,
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: p.pillActiveBg,
-                          borderRadius: BorderRadius.circular(
-                            PrismTheme.pillRadius,
-                          ),
-                        ),
-                        child: Text(
-                          '重试',
-                          style: TextStyle(
-                            color: p.pillActiveFg,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
+                    SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: p.textPrimary,
                       ),
                     ),
-                    if (widget.onOpenPassport != null) ...[
-                      const SizedBox(width: 8),
+                    const SizedBox(height: 10),
+                    Text(
+                      '正在拉取 ${_selectedPlatform == 'ALL' ? '多站精选' : _selectedPlatform.toUpperCase()} 实时频道…',
+                      style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (_loadError != null)
+            PrismOpticalSurface(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                children: [
+                  Text(
+                    '拉取 ${_selectedPlatform == 'ALL' ? '精选频道' : _selectedPlatform.toUpperCase()} 失败',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    _loadError!,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: p.textMuted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
                       ExpressivePressable(
-                        onTap: () => widget.onOpenPassport!(_selectedPlatform),
+                        onTap: () => _fetchPlatformRooms(_selectedPlatform),
                         child: Container(
                           height: 36,
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
-                            color: p.pillIdleBg,
+                            color: p.pillActiveBg,
                             borderRadius: BorderRadius.circular(
                               PrismTheme.pillRadius,
                             ),
                           ),
                           child: Text(
-                            '通行证验证',
+                            '重试',
                             style: TextStyle(
-                              color: p.textPrimary,
+                              color: p.pillActiveFg,
                               fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
                         ),
                       ),
+                      if (widget.onOpenPassport != null &&
+                          _selectedPlatform != 'ALL') ...[
+                        const SizedBox(width: 8),
+                        ExpressivePressable(
+                          onTap: () =>
+                              widget.onOpenPassport!(_selectedPlatform),
+                          child: Container(
+                            height: 36,
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: p.pillIdleBg,
+                              borderRadius: BorderRadius.circular(
+                                PrismTheme.pillRadius,
+                              ),
+                            ),
+                            child: Text(
+                              '通行证验证',
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
-                ),
-              ],
-            ),
-          )
-        else if (rooms.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 42),
-            child: Center(
-              child: Text(
-                '该站点暂无在播频道，可在顶部搜索框直接输入房间号或链接',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: p.textMuted, fontSize: 13),
+                  ),
+                ],
               ),
+            )
+          else if (rooms.isEmpty)
+            PrismOpticalSurface(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+              child: Column(
+                children: [
+                  Icon(Icons.explore_outlined, size: 30, color: p.textMuted),
+                  const SizedBox(height: 10),
+                  Text(
+                    _selectedDomain != null
+                        ? '当前站点暂无「${_domainLabel(_selectedDomain!)}」在播频道'
+                        : '该站点暂无在播频道，可下拉刷新或在搜索框直接粘贴链接',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: p.textMuted, fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  ExpressivePressable(
+                    onTap: () {
+                      if (_selectedDomain != null) {
+                        setState(() => _selectedDomain = null);
+                      } else {
+                        _fetchPlatformRooms(_selectedPlatform);
+                      }
+                    },
+                    child: Container(
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                        border: Border.all(color: p.specularBorder),
+                      ),
+                      child: Text(
+                        _selectedDomain != null ? '清除品类筛选' : '重新加载',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else ...[
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 2,
+                crossAxisSpacing: 12,
+                mainAxisSpacing: 12,
+                childAspectRatio: 0.94,
+              ),
+              itemCount: rooms.length,
+              itemBuilder: (context, index) {
+                final item = rooms[index];
+                return _PosterTile(
+                  item: item,
+                  animate: widget.animateArtwork,
+                  onTap: () => widget.onOpenRoom(item),
+                );
+              },
             ),
-          )
-        else
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 2,
-              crossAxisSpacing: 12,
-              mainAxisSpacing: 12,
-              childAspectRatio: 0.94,
-            ),
-            itemCount: rooms.length,
-            itemBuilder: (context, index) {
-              final item = rooms[index];
-              return _PosterTile(
-                item: item,
-                animate: widget.animateArtwork,
-                onTap: () => widget.onOpenRoom(item),
-              );
-            },
-          ),
-      ],
+            if (_loadingMore)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                ),
+              )
+            else if (_loadMoreError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 14),
+                child: Center(
+                  child: ExpressivePressable(
+                    onTap: _loadMoreRooms,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        '加载更多失败 · 点击重试',
+                        style: TextStyle(
+                          color: p.warnAmber,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else if (_hasMore)
+              Padding(
+                padding: const EdgeInsets.only(top: 14),
+                child: Center(
+                  child: ExpressivePressable(
+                    onTap: _loadMoreRooms,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: p.pillIdleBg,
+                        borderRadius: BorderRadius.circular(
+                          PrismTheme.pillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        '加载更多频道',
+                        style: TextStyle(
+                          color: p.textMuted,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -695,6 +1116,7 @@ class _BentoFeatureTile extends StatelessWidget {
     this.trailingBadge,
     this.subtitle,
     this.compact = false,
+    this.selected = false,
     this.animate = true,
   });
 
@@ -704,6 +1126,7 @@ class _BentoFeatureTile extends StatelessWidget {
   final String title;
   final String? subtitle;
   final bool compact;
+  final bool selected;
   final bool animate;
   final VoidCallback onTap;
 
@@ -735,7 +1158,10 @@ class _BentoFeatureTile extends StatelessWidget {
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(radius),
                   border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.12),
+                    color: selected
+                        ? Colors.white.withValues(alpha: 0.72)
+                        : Colors.white.withValues(alpha: 0.12),
+                    width: selected ? 1.6 : 1.0,
                   ),
                 ),
               ),
@@ -756,7 +1182,9 @@ class _BentoFeatureTile extends StatelessWidget {
                             vertical: 3,
                           ),
                           decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.16),
+                            color: selected
+                                ? Colors.white
+                                : Colors.white.withValues(alpha: 0.16),
                             borderRadius: BorderRadius.circular(
                               PrismTheme.pillRadius,
                             ),
@@ -765,10 +1193,10 @@ class _BentoFeatureTile extends StatelessWidget {
                             badge,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
+                            style: TextStyle(
+                              color: selected ? Colors.black : Colors.white,
                               fontSize: 11,
-                              fontWeight: FontWeight.w600,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
                         ),
@@ -837,7 +1265,7 @@ class _PosterTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final veiled = item.contentRating == ContentRating.nsfw;
-    final cover = item.coverUrl;
+    final cover = item.resolvedCoverUrl;
     return ExpressivePressable(
       onTap: onTap,
       child: ClipRRect(
@@ -845,16 +1273,17 @@ class _PosterTile extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            if (!veiled && cover != null && cover.startsWith('https://'))
+            if (!veiled && cover != null)
               Image.network(
                 cover,
                 fit: BoxFit.cover,
-                frameBuilder: (_, child, frame, __) => frame == null
-                    ? CinemaStageArtwork(
+                frameBuilder: (_, child, frame, wasSync) =>
+                    wasSync || frame != null
+                    ? child
+                    : CinemaStageArtwork(
                         scene: item.resolvedScene,
                         animate: animate,
-                      )
-                    : child,
+                      ),
                 errorBuilder: (_, __, ___) => CinemaStageArtwork(
                   scene: item.resolvedScene,
                   animate: animate,

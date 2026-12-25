@@ -22,6 +22,9 @@ class RoomSummary {
     required this.creatorName,
     required this.isLive,
     this.coverUrl,
+    this.domain = ContentDomainKind.custom,
+    this.aspect = AspectProfile.auto,
+    this.contentRating = ContentRating.general,
     this.language,
     this.tags = const [],
     this.metadata = const {},
@@ -33,9 +36,15 @@ class RoomSummary {
   final String creatorName;
   final bool isLive;
   final String? coverUrl;
+  final ContentDomainKind domain;
+  final AspectProfile aspect;
+  final ContentRating contentRating;
   final String? language;
   final List<String> tags;
   final Map<String, String> metadata;
+
+  int get viewerCount =>
+      int.tryParse(metadata['viewer_count'] ?? metadata['online'] ?? '') ?? 0;
 }
 
 /// Paginated directory / search response.
@@ -241,7 +250,8 @@ class FollowRefDto {
   final String roomId;
 }
 
-/// Summary card DTO strictly excluding large metadata blobs.
+/// Summary card DTO strictly excluding large metadata blobs while retaining
+/// domain, aspect, content rating, and optional cover URL.
 class FollowSummaryDto {
   const FollowSummaryDto({
     required this.platformId,
@@ -249,6 +259,10 @@ class FollowSummaryDto {
     required this.creatorName,
     required this.title,
     required this.followedAtMs,
+    this.coverUrl,
+    this.domain = ContentDomainKind.custom,
+    this.aspect = AspectProfile.auto,
+    this.contentRating = ContentRating.general,
     this.customSpaceId,
   });
 
@@ -256,8 +270,39 @@ class FollowSummaryDto {
   final String roomId;
   final String creatorName;
   final String title;
+  final String? coverUrl;
+  final ContentDomainKind domain;
+  final AspectProfile aspect;
+  final ContentRating contentRating;
   final String? customSpaceId;
   final int followedAtMs;
+
+  FollowSummaryDto copyWith({
+    String? creatorName,
+    String? title,
+    String? coverUrl,
+    ContentDomainKind? domain,
+    AspectProfile? aspect,
+    ContentRating? contentRating,
+    String? customSpaceId,
+    bool clearCustomSpaceId = false,
+    int? followedAtMs,
+  }) {
+    return FollowSummaryDto(
+      platformId: platformId,
+      roomId: roomId,
+      creatorName: creatorName ?? this.creatorName,
+      title: title ?? this.title,
+      coverUrl: coverUrl ?? this.coverUrl,
+      domain: domain ?? this.domain,
+      aspect: aspect ?? this.aspect,
+      contentRating: contentRating ?? this.contentRating,
+      customSpaceId: clearCustomSpaceId
+          ? null
+          : (customSpaceId ?? this.customSpaceId),
+      followedAtMs: followedAtMs ?? this.followedAtMs,
+    );
+  }
 }
 
 /// Single room live-status probe snapshot mirrored from Rust `LiveStatusSnapshot`.
@@ -468,6 +513,15 @@ class EpgProgrammeDto {
   final int stopKey;
 }
 
+/// Resolved `(now, next)` XMLTV programme pair for a single channel ID.
+class EpgNowNextEntryDto {
+  const EpgNowNextEntryDto({required this.channelId, this.now, this.next});
+
+  final String channelId;
+  final EpgProgrammeDto? now;
+  final EpgProgrammeDto? next;
+}
+
 /// Watch history record mirrored from Rust `WatchHistoryEntry`.
 class WatchHistoryEntryDto {
   const WatchHistoryEntryDto({
@@ -490,8 +544,8 @@ class WatchHistoryEntryDto {
 }
 
 /// 1:1 Dart interface matching `crates/prism-ffi/src/lib.rs` and `src/rpc.rs`.
-/// Implemented by [FfiPrismCoreClient] (dedicated background `dart:ffi` worker
-/// isolate talking to `libprism_ffi.so` / `prism_ffi.dll`) and [StubPrismCoreClient]
+/// Implemented by [FfiPrismCoreClient] (multi-isolate background `dart:ffi` pool
+/// talking to `libprism_ffi.so` / `prism_ffi.dll`) and [StubPrismCoreClient]
 /// (in-memory preview / widget-test implementation).
 abstract class PrismCoreClient {
   Future<String> initCore();
@@ -520,6 +574,14 @@ abstract class PrismCoreClient {
     String keyword, {
     int page = 1,
     bool includePrivate = false,
+    String? requestId,
+  });
+  Future<LiveRoomPageDto> searchAllPlatforms(
+    String keyword, {
+    List<String> platforms = const [],
+    int page = 1,
+    bool includePrivate = false,
+    int maxConcurrency = 4,
     String? requestId,
   });
   Future<RoomSummary> fetchRoomDetail(
@@ -558,9 +620,9 @@ abstract class PrismCoreClient {
   });
   Future<MutationAckDto> upsertFollow(
     FollowSummaryDto follow, {
-    ContentDomainKind domain = ContentDomainKind.custom,
-    AspectProfile aspect = AspectProfile.auto,
-    ContentRating contentRating = ContentRating.general,
+    ContentDomainKind? domain,
+    AspectProfile? aspect,
+    ContentRating? contentRating,
   });
   Future<MutationAckDto> removeFollow(String platformId, String roomId);
   Future<MutationAckDto> moveFollowsToSpace(
@@ -598,6 +660,12 @@ abstract class PrismCoreClient {
     String? etag,
     ContentFilterPolicy? policy,
     bool isTvMode = false,
+    String? requestId,
+  });
+  Future<List<EpgNowNextEntryDto>> fetchIptvEpg(
+    String url,
+    List<String> channelIds,
+    int nowKey, {
     String? requestId,
   });
   Future<List<IptvChannelDto>> parseM3uFiltered(
@@ -712,6 +780,8 @@ abstract class PrismCoreClient {
     required String sessionId,
     required String outputDir,
     required String filePrefix,
+    int maxSliceDurationSecs = 0,
+    int maxSliceBytes = 0,
   });
 
   Future<bool> stopZeroCopyRecord(String sessionId);
@@ -779,8 +849,40 @@ abstract class PrismCoreClient {
 }
 
 /// Zero-dependency in-memory implementation used for UI previews & widget tests
-/// prior to linking the compiled `libprism_ffi` native binary.
+/// when running without a compiled `libprism_ffi` native library.
 class StubPrismCoreClient implements PrismCoreClient {
+  static const List<SpaceCollectionDto> _builtinSpaces = [
+    SpaceCollectionDto(id: 'all', name: '全部关注', icon: 'sparkles'),
+    SpaceCollectionDto(
+      id: 'travel',
+      name: '旅行与慢直播',
+      icon: 'compass',
+      domains: [ContentDomainKind.travelOutdoor, ContentDomainKind.slowLive],
+    ),
+    SpaceCollectionDto(
+      id: 'music_stage',
+      name: '音乐与舞台',
+      icon: 'music',
+      domains: [
+        ContentDomainKind.musicPerformance,
+        ContentDomainKind.danceStage,
+        ContentDomainKind.talkPodcast,
+      ],
+    ),
+    SpaceCollectionDto(
+      id: 'gaming',
+      name: '游戏赛事',
+      icon: 'gamepad',
+      domains: [ContentDomainKind.gamingEsports],
+    ),
+    SpaceCollectionDto(
+      id: 'tv',
+      name: '电视频道',
+      icon: 'tv',
+      domains: [ContentDomainKind.liveTv],
+    ),
+  ];
+
   final Set<String> _recordingSessions = <String>{};
   final Set<int> _openLeases = <int>{};
   final Map<String, AccountSessionMetaDto> _sessions = {};
@@ -865,19 +967,36 @@ class StubPrismCoreClient implements PrismCoreClient {
   }) async => const LiveRoomPageDto(rooms: [], hasMore: false);
 
   @override
+  Future<LiveRoomPageDto> searchAllPlatforms(
+    String keyword, {
+    List<String> platforms = const [],
+    int page = 1,
+    bool includePrivate = false,
+    int maxConcurrency = 4,
+    String? requestId,
+  }) async => const LiveRoomPageDto(rooms: [], hasMore: false);
+
+  @override
   Future<RoomSummary> fetchRoomDetail(
     String platformId,
     String roomId, {
     bool includePrivate = false,
     bool isTvMode = false,
     String? requestId,
-  }) async => RoomSummary(
-    platformId: platformId,
-    roomId: roomId,
-    title: '$platformId:$roomId',
-    creatorName: roomId,
-    isLive: false,
-  );
+  }) async {
+    final saved = _follows['$platformId:$roomId'];
+    return RoomSummary(
+      platformId: platformId,
+      roomId: roomId,
+      title: saved?.title ?? '$platformId:$roomId',
+      creatorName: saved?.creatorName ?? roomId,
+      coverUrl: saved?.coverUrl,
+      domain: saved?.domain ?? ContentDomainKind.custom,
+      aspect: saved?.aspect ?? AspectProfile.auto,
+      contentRating: saved?.contentRating ?? ContentRating.general,
+      isLive: saved != null,
+    );
+  }
 
   @override
   Future<List<LiveStatusSnapshotDto>> checkLiveBatch(
@@ -899,26 +1018,36 @@ class StubPrismCoreClient implements PrismCoreClient {
         ),
       ),
     );
-    return targets
-        .map(
-          (t) => LiveStatusSnapshotDto(
-            platformId: t.platformId,
-            roomId: t.roomId,
-            isLive: false,
-            title: '${t.platformId}:${t.roomId}',
-            creatorName: t.roomId,
-            viewerCount: 0,
-            checkedAtMs: now,
-          ),
-        )
-        .toList();
+    return targets.map((t) {
+      final saved = _follows['${t.platformId}:${t.roomId}'];
+      return LiveStatusSnapshotDto(
+        platformId: t.platformId,
+        roomId: t.roomId,
+        isLive: saved != null,
+        title: saved?.title ?? '${t.platformId}:${t.roomId}',
+        creatorName: saved?.creatorName ?? t.roomId,
+        coverUrl: saved?.coverUrl,
+        viewerCount: 0,
+        checkedAtMs: now,
+      );
+    }).toList();
   }
 
   @override
   Future<List<SpaceCollectionDto>> listSpaces({
     ContentFilterPolicy? policy,
     bool isTvMode = false,
-  }) async => List.unmodifiable(_spaces.values);
+  }) async {
+    final eff = policy ?? _policy;
+    final allowPrivate = eff.allowNsfw && !(isTvMode && eff.tvSafeLock);
+    final merged = <String, SpaceCollectionDto>{
+      for (final s in _builtinSpaces) s.id: s,
+      ..._spaces,
+    };
+    return merged.values
+        .where((s) => allowPrivate || !s.requiresNsfwOptIn)
+        .toList(growable: false);
+  }
 
   @override
   Future<MutationAckDto> upsertSpace(
@@ -963,26 +1092,60 @@ class StubPrismCoreClient implements PrismCoreClient {
     bool includePrivate = false,
     bool isTvMode = false,
   }) async {
-    final filtered =
+    final policy = ContentFilterPolicy(allowNsfw: includePrivate);
+    final sorted =
         _follows.values
             .where(
-              (f) => customSpaceId == null || f.customSpaceId == customSpaceId,
+              (f) =>
+                  (customSpaceId == null || f.customSpaceId == customSpaceId) &&
+                  policy.allows(f.contentRating, isTvMode: isTvMode),
             )
             .toList()
-          ..sort((a, b) => b.followedAtMs.compareTo(a.followedAtMs));
-    final items = filtered.take(limit.clamp(1, 200)).toList();
-    return CursorPageDto(items: items, hasMore: filtered.length > items.length);
+          ..sort((a, b) {
+            final tsCmp = b.followedAtMs.compareTo(a.followedAtMs);
+            if (tsCmp != 0) return tsCmp;
+            return '${b.platformId}:${b.roomId}'.compareTo(
+              '${a.platformId}:${a.roomId}',
+            );
+          });
+
+    final afterCursor = cursor == null
+        ? sorted
+        : sorted.where((f) {
+            if (f.followedAtMs < cursor.sortTsMs) return true;
+            if (f.followedAtMs > cursor.sortTsMs) return false;
+            return '${f.platformId}:${f.roomId}'.compareTo(cursor.tieId) < 0;
+          }).toList();
+
+    final clamped = limit.clamp(1, 200);
+    final items = afterCursor.take(clamped).toList();
+    final hasMore = afterCursor.length > items.length;
+    final nextCursor = hasMore && items.isNotEmpty
+        ? PageCursorDto(
+            sortTsMs: items.last.followedAtMs,
+            tieId: '${items.last.platformId}:${items.last.roomId}',
+          )
+        : null;
+    return CursorPageDto(
+      items: items,
+      nextCursor: nextCursor,
+      hasMore: hasMore,
+    );
   }
 
   @override
   Future<MutationAckDto> upsertFollow(
     FollowSummaryDto follow, {
-    ContentDomainKind domain = ContentDomainKind.custom,
-    AspectProfile aspect = AspectProfile.auto,
-    ContentRating contentRating = ContentRating.general,
+    ContentDomainKind? domain,
+    AspectProfile? aspect,
+    ContentRating? contentRating,
   }) async {
     final key = '${follow.platformId}:${follow.roomId}';
-    _follows[key] = follow;
+    _follows[key] = follow.copyWith(
+      domain: domain ?? follow.domain,
+      aspect: aspect ?? follow.aspect,
+      contentRating: contentRating ?? follow.contentRating,
+    );
     return MutationAckDto(id: key, ok: true, updatedAtMs: follow.followedAtMs);
   }
 
@@ -1006,13 +1169,9 @@ class StubPrismCoreClient implements PrismCoreClient {
       final key = '${t.platformId}:${t.roomId}';
       final prev = _follows[key];
       if (prev != null) {
-        _follows[key] = FollowSummaryDto(
-          platformId: prev.platformId,
-          roomId: prev.roomId,
-          creatorName: prev.creatorName,
-          title: prev.title,
+        _follows[key] = prev.copyWith(
           customSpaceId: customSpaceId,
-          followedAtMs: prev.followedAtMs,
+          clearCustomSpaceId: customSpaceId == null,
         );
         moved++;
       }
@@ -1026,8 +1185,16 @@ class StubPrismCoreClient implements PrismCoreClient {
 
   @override
   Future<MutationAckDto> recordHistory(WatchHistoryEntryDto entry) async {
-    _history.removeWhere((e) => e.id == entry.id);
+    _history.removeWhere(
+      (e) =>
+          e.id == entry.id ||
+          (e.platformId == entry.platformId && e.roomId == entry.roomId),
+    );
     _history.insert(0, entry);
+    _history.sort((a, b) {
+      final tsCmp = b.watchedAtMs.compareTo(a.watchedAtMs);
+      return tsCmp != 0 ? tsCmp : b.id.compareTo(a.id);
+    });
     return MutationAckDto(
       id: entry.id,
       ok: true,
@@ -1039,17 +1206,34 @@ class StubPrismCoreClient implements PrismCoreClient {
   Future<CursorPageDto<WatchHistoryEntryDto>> listHistoryPage({
     PageCursorDto? cursor,
     int limit = 30,
-  }) async => CursorPageDto(
-    items: _history.take(limit.clamp(1, 200)).toList(),
-    hasMore: _history.length > limit,
-  );
+  }) async {
+    final afterCursor = cursor == null
+        ? _history
+        : _history.where((h) {
+            if (h.watchedAtMs < cursor.sortTsMs) return true;
+            if (h.watchedAtMs > cursor.sortTsMs) return false;
+            return h.id.compareTo(cursor.tieId) < 0;
+          }).toList();
+    final clamped = limit.clamp(1, 200);
+    final items = afterCursor.take(clamped).toList();
+    final hasMore = afterCursor.length > items.length;
+    final nextCursor = hasMore && items.isNotEmpty
+        ? PageCursorDto(sortTsMs: items.last.watchedAtMs, tieId: items.last.id)
+        : null;
+    return CursorPageDto(
+      items: items,
+      nextCursor: nextCursor,
+      hasMore: hasMore,
+    );
+  }
 
   @override
   Future<MutationAckDto> deleteHistory(String id) async {
+    final before = _history.length;
     _history.removeWhere((e) => e.id == id);
     return MutationAckDto(
       id: id,
-      ok: true,
+      ok: _history.length < before,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
   }
@@ -1068,7 +1252,24 @@ class StubPrismCoreClient implements PrismCoreClient {
   Future<String> exportFollowsJson({
     ContentFilterPolicy? policy,
     bool isTvMode = false,
-  }) async => '[]';
+  }) async {
+    final eff = policy ?? _policy;
+    final items = _follows.values
+        .where((f) => eff.allows(f.contentRating, isTvMode: isTvMode))
+        .map(
+          (f) => {
+            'platform_id': f.platformId,
+            'room_id': f.roomId,
+            'creator_name': f.creatorName,
+            'title': f.title,
+            'cover_url': f.coverUrl,
+            'custom_space_id': f.customSpaceId,
+            'followed_at_ms': f.followedAtMs,
+          },
+        )
+        .toList();
+    return jsonEncode(items);
+  }
 
   @override
   Future<({int imported, int skipped})> importV5FollowsChannel(
@@ -1076,20 +1277,21 @@ class StubPrismCoreClient implements PrismCoreClient {
     String taskId = 'import_v5',
     String? requestId,
   }) async {
+    final report = await importV5FollowsJson(jsonPayload);
     _eventController.add(
       AppEventDto(
         kind: 'task_progress',
         progress: ProgressEventDto(
           taskId: taskId,
           stage: 'completed',
-          current: 0,
-          total: 0,
-          message: '预览模式跳过导入',
+          current: report.imported + report.skipped,
+          total: report.imported + report.skipped,
+          message: '导入完成：${report.imported} 成功，${report.skipped} 跳过',
           done: true,
         ),
       ),
     );
-    return (imported: 0, skipped: 0);
+    return report;
   }
 
   @override
@@ -1126,6 +1328,14 @@ class StubPrismCoreClient implements PrismCoreClient {
     bool isTvMode = false,
     String? requestId,
   }) async => const IptvFetchResultDto(notModified: false, channels: []);
+
+  @override
+  Future<List<EpgNowNextEntryDto>> fetchIptvEpg(
+    String url,
+    List<String> channelIds,
+    int nowKey, {
+    String? requestId,
+  }) async => const [];
 
   @override
   Future<List<IptvChannelDto>> parseM3uFiltered(
@@ -1243,7 +1453,7 @@ class StubPrismCoreClient implements PrismCoreClient {
     ContentFilterPolicy? policy,
     bool isTvMode = false,
     String? requestId,
-  }) async => '{}';
+  }) async => jsonEncode({'room_id': roomId, 'status': 'stub_ok'});
 
   @override
   Future<PlayResolutionDto> fetchPlayResolution(
@@ -1369,6 +1579,8 @@ class StubPrismCoreClient implements PrismCoreClient {
     required String sessionId,
     required String outputDir,
     required String filePrefix,
+    int maxSliceDurationSecs = 0,
+    int maxSliceBytes = 0,
   }) async {
     _recordingSessions.add(sessionId);
     return true;
@@ -1490,10 +1702,37 @@ class StubPrismCoreClient implements PrismCoreClient {
     String raw,
   ) async {
     final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
     if (trimmed.contains(':') && !trimmed.contains('://')) {
       final parts = trimmed.split(':');
       if (parts.length == 2 && parts[0].isNotEmpty && parts[1].isNotEmpty) {
-        return (platformId: parts[0].toLowerCase(), roomId: parts[1]);
+        return (
+          platformId: parts[0].trim().toLowerCase(),
+          roomId: parts[1].trim(),
+        );
+      }
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.host.isNotEmpty) {
+      final host = uri.host.toLowerCase();
+      final segs = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+      if (host.contains('live.bilibili.com') && segs.isNotEmpty) {
+        return (platformId: 'bilibili', roomId: segs.first);
+      }
+      if (host.contains('douyu.com') && segs.isNotEmpty) {
+        return (platformId: 'douyu', roomId: segs.last);
+      }
+      if (host.contains('huya.com') && segs.isNotEmpty) {
+        return (platformId: 'huya', roomId: segs.last);
+      }
+      if (host.contains('live.douyin.com') && segs.isNotEmpty) {
+        return (platformId: 'douyin', roomId: segs.first);
+      }
+      if (host.contains('twitch.tv') && segs.isNotEmpty) {
+        return (platformId: 'twitch', roomId: segs.first);
+      }
+      if (host.contains('kick.com') && segs.isNotEmpty) {
+        return (platformId: 'kick', roomId: segs.first);
       }
     }
     return null;
@@ -1511,7 +1750,58 @@ class StubPrismCoreClient implements PrismCoreClient {
     String jsonPayload, {
     String? dbPath,
   }) async {
-    return (imported: 0, skipped: 0);
+    try {
+      final decoded = jsonDecode(jsonPayload);
+      if (decoded is! List) {
+        throw const AppErrorDto(
+          code: 'validation',
+          detail: 'expected JSON array',
+        );
+      }
+      var imported = 0;
+      var skipped = 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      for (final raw in decoded) {
+        if (raw is! Map) {
+          skipped++;
+          continue;
+        }
+        final pid =
+            (raw['platform_id'] ?? raw['platform'] ?? raw['siteId'])
+                ?.toString()
+                .trim()
+                .toLowerCase() ??
+            '';
+        final rid =
+            (raw['room_id'] ?? raw['roomId'] ?? raw['id'])?.toString().trim() ??
+            '';
+        if (pid.isEmpty || rid.isEmpty) {
+          skipped++;
+          continue;
+        }
+        final name =
+            (raw['creator_name'] ?? raw['name'] ?? raw['userName'])
+                ?.toString()
+                .trim() ??
+            rid;
+        final title =
+            (raw['title'] ?? raw['roomName'])?.toString().trim() ?? name;
+        _follows['$pid:$rid'] = FollowSummaryDto(
+          platformId: pid,
+          roomId: rid,
+          creatorName: name.isEmpty ? rid : name,
+          title: title.isEmpty ? name : title,
+          coverUrl: raw['cover_url']?.toString() ?? raw['face']?.toString(),
+          followedAtMs: now - imported,
+        );
+        imported++;
+      }
+      return (imported: imported, skipped: skipped);
+    } on AppErrorDto {
+      rethrow;
+    } on Object catch (e) {
+      throw AppErrorDto(code: 'validation', detail: '$e');
+    }
   }
 
   @override

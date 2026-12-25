@@ -24,28 +24,28 @@ use crate::{
     danmaku_connect_live_async, danmaku_session_close, danmaku_session_create,
     danmaku_session_drain_frame, danmaku_session_ingest_packet, danmaku_session_last_error,
     danmaku_session_stats, decode_danmaku_packet, failover_report_failure, failover_report_success,
-    failover_select_best, failover_session_close, failover_session_create, fetch_iptv_m3u_async,
-    fetch_play_resolution_async, fetch_popular_async, fetch_room_detail_async,
-    import_v5_follows_channel_async, import_v5_follows_json, init_core,
+    failover_select_best, failover_session_close, failover_session_create, fetch_iptv_epg_async,
+    fetch_iptv_m3u_async, fetch_play_resolution_async, fetch_popular_async,
+    fetch_room_detail_async, import_v5_follows_channel_async, import_v5_follows_json, init_core,
     install_plugin_bundle_async, lifecycle, list_default_spaces, list_tier1_platforms,
     load_plugins_from_store_async, on_app_pause, on_app_resume, on_app_shutdown,
     parse_m3u_filtered, parse_xmltv_now_next, plugin_probe_async, poll_events,
     relay_active_recordings, relay_is_recording, relay_register_for_lease, relay_register_session,
     relay_register_session_with_failover, relay_register_with_config_async, relay_session_stats,
     relay_shutdown, relay_start_record, relay_stop_record, relay_unregister_session,
-    resolve_live_input, resolve_scene_preset_json, search_rooms_async, set_network_proxy_async,
-    store_clear_history_async, store_delete_history_async, store_delete_iptv_subscription_async,
-    store_delete_plugin_async, store_delete_space_async, store_export_follows_json_async,
-    store_get_content_filter_policy_async, store_get_follow_detail_async,
-    store_list_follows_summary_page_async, store_list_history_page_async,
-    store_list_iptv_subscriptions, store_list_iptv_subscriptions_page_async,
-    store_list_plugins_async, store_list_spaces_async, store_move_follows_to_space_async,
-    store_record_history_async, store_remove_follow_async, store_set_content_filter_policy_async,
-    store_set_plugin_enabled_async, store_upsert_follow_async,
-    store_upsert_iptv_subscription_async, store_upsert_plugin_async, store_upsert_space_async,
-    stream_session_close, stream_session_danmaku_connect, stream_session_is_alive,
-    stream_session_last_error, stream_session_open_async, verify_plugin_manifest_json,
-    RelayRegisterRequest,
+    resolve_live_input, resolve_scene_preset_json, search_all_platforms_async, search_rooms_async,
+    set_network_proxy_async, store_clear_history_async, store_delete_history_async,
+    store_delete_iptv_subscription_async, store_delete_plugin_async, store_delete_space_async,
+    store_export_follows_json_async, store_get_content_filter_policy_async,
+    store_get_follow_detail_async, store_list_follows_summary_page_async,
+    store_list_history_page_async, store_list_iptv_subscriptions,
+    store_list_iptv_subscriptions_page_async, store_list_plugins_async, store_list_spaces_async,
+    store_move_follows_to_space_async, store_record_history_async, store_remove_follow_async,
+    store_set_content_filter_policy_async, store_set_plugin_enabled_async,
+    store_upsert_follow_async, store_upsert_iptv_subscription_async, store_upsert_plugin_async,
+    store_upsert_space_async, stream_session_close, stream_session_danmaku_connect,
+    stream_session_is_alive, stream_session_last_error, stream_session_open_async,
+    verify_plugin_manifest_json, RelayRegisterRequest,
 };
 
 fn ok_json<T: Serialize>(data: &T) -> String {
@@ -233,6 +233,14 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
             opt_u32(params, "page", 1),
             opt_bool(params, "include_private", false),
         ))?),
+        "search_all_platforms" => pack(block_on(search_all_platforms_async(
+            opt_str(params, "request_id"),
+            req_str(params, "keyword")?,
+            opt_typed::<Vec<String>>(params, "platforms")?.unwrap_or_default(),
+            opt_u32(params, "page", 1),
+            opt_bool(params, "include_private", false),
+            opt_usize(params, "max_concurrency", 4),
+        ))?),
         "fetch_room_detail" => pack(block_on(fetch_room_detail_async(
             opt_str(params, "request_id"),
             req_str(params, "platform_id")?,
@@ -400,6 +408,12 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
             let (now_prog, next_prog) = parse_xmltv_now_next(&xml, &channel_id, now_key);
             Ok(json!({ "now": now_prog, "next": next_prog }))
         }
+        "fetch_iptv_epg" => pack(block_on(fetch_iptv_epg_async(
+            opt_str(params, "request_id"),
+            req_str(params, "url")?,
+            opt_typed::<Vec<String>>(params, "channel_ids")?.unwrap_or_default(),
+            req_u64(params, "now_key")?,
+        ))?),
 
         // --- Plugins ---
         "list_plugins" => pack(block_on(store_list_plugins_async(
@@ -913,5 +927,88 @@ mod tests {
 
         let del = call("delete_plugin", json!({ "id": "demo_priv_rpc" }));
         assert_eq!(del["ok"], true);
+    }
+
+    #[test]
+    fn rpc_in_memory_pool_persists_cover_url_progress_ring_and_epg_ssrf() {
+        let _ = call("init_core", json!({}));
+
+        // 1. Pooled in-memory store persists across RPC calls when db_path is omitted,
+        //    and FollowSummary preserves cover_url + domain + aspect + content_rating.
+        let up = call(
+            "upsert_follow",
+            json!({
+                "record": {
+                    "platform_id": "bilibili",
+                    "room_id": "998877",
+                    "creator_name": "测试主播",
+                    "title": "极光慢直播",
+                    "domain": { "kind": "slow_live" },
+                    "aspect": "portrait9x16",
+                    "language": null,
+                    "content_rating": "general",
+                    "custom_space_id": "travel",
+                    "metadata": { "cover_url": "https://img.example.com/cover.jpg" },
+                    "followed_at_ms": 1700000000123i64
+                }
+            }),
+        );
+        assert_eq!(up["ok"], true);
+
+        let page = call(
+            "list_follows_summary_page",
+            json!({ "custom_space_id": "travel", "limit": 10 }),
+        );
+        assert_eq!(page["ok"], true);
+        let items = page["data"]["items"].as_array().unwrap();
+        let hit = items.iter().find(|i| i["room_id"] == "998877").unwrap();
+        assert_eq!(hit["cover_url"], "https://img.example.com/cover.jpg");
+        assert_eq!(hit["domain"]["kind"], "slow_live");
+        assert_eq!(hit["aspect"], "portrait9x16");
+
+        let _ = call(
+            "remove_follow",
+            json!({ "platform_id": "bilibili", "room_id": "998877" }),
+        );
+
+        // 2. import_v5_follows_channel pushes TaskProgress into event_ring for C-ABI pollers.
+        let before: Value = serde_json::from_str(&poll_events_json(0, 512)).unwrap();
+        let since = before["data"]["next_seq"].as_u64().unwrap_or(0);
+        let imp = call(
+            "import_v5_follows_channel",
+            json!({
+                "json_payload": r#"[{"siteId":"huya","roomId":"660000","userName":"阿远"}]"#,
+                "task_id": "ring_imp_check"
+            }),
+        );
+        assert_eq!(imp["ok"], true);
+        let after: Value = serde_json::from_str(&poll_events_json(since, 64)).unwrap();
+        let saw_ring_progress = after["data"]["events"].as_array().unwrap().iter().any(|e| {
+            e["event"]["kind"] == "task_progress"
+                && e["event"]["payload"]["task_id"] == "ring_imp_check"
+        });
+        assert!(
+            saw_ring_progress,
+            "expected task_progress in event_ring: {after}"
+        );
+
+        // 3. fetch_iptv_epg enforces StrictSsrf and search_all_platforms handles empty query cleanly.
+        let epg_blocked = call(
+            "fetch_iptv_epg",
+            json!({
+                "url": "http://127.0.0.1:9/epg.xml.gz",
+                "channel_ids": ["cctv1"],
+                "now_key": 20261225120000u64
+            }),
+        );
+        assert_eq!(epg_blocked["ok"], false);
+        assert_eq!(epg_blocked["error"]["code"], "security_policy");
+
+        let empty_multi = call(
+            "search_all_platforms",
+            json!({ "keyword": "   ", "page": 1 }),
+        );
+        assert_eq!(empty_multi["ok"], true);
+        assert_eq!(empty_multi["data"]["rooms"].as_array().unwrap().len(), 0);
     }
 }

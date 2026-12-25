@@ -46,14 +46,24 @@ class DanmakuItem {
   const DanmakuItem({
     required this.id,
     required this.text,
+    this.sender = '',
+    this.kind = 'chat',
+    this.repeatCount = 1,
+    this.timestampMs = 0,
     this.color = Colors.white,
     this.isPriority = false,
   });
 
   final int id;
   final String text;
+  final String sender;
+  final String kind;
+  final int repeatCount;
+  final int timestampMs;
   final Color color;
   final bool isPriority;
+
+  String get displayText => repeatCount > 1 ? '$text ×$repeatCount' : text;
 }
 
 class ActiveDanmaku {
@@ -302,7 +312,7 @@ class _DanmakuCanvasOverlayState extends State<DanmakuCanvasOverlay>
             ],
           ),
         );
-    builder.addText(item.text);
+    builder.addText(item.displayText);
     final paragraph = builder.build();
     paragraph.layout(const ui.ParagraphConstraints(width: double.infinity));
     return paragraph;

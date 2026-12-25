@@ -23,8 +23,14 @@ typedef _RpcFreeNative = Void Function(Pointer<Utf8> ptr);
 typedef _RpcFreeDart = void Function(Pointer<Utf8> ptr);
 
 class _WorkerInit {
-  const _WorkerInit({required this.replyPort, this.libraryPath});
+  const _WorkerInit({
+    required this.replyPort,
+    required this.enableEventPolling,
+    this.libraryPath,
+  });
+
   final SendPort replyPort;
+  final bool enableEventPolling;
   final String? libraryPath;
 }
 
@@ -34,14 +40,21 @@ class _WorkerRequest {
     required this.method,
     required this.paramsJson,
   });
+
   final int id;
   final String method;
   final String paramsJson;
 }
 
 class _WorkerReply {
-  const _WorkerReply({required this.id, required this.rawJson});
+  const _WorkerReply({
+    required this.id,
+    required this.workerIndex,
+    required this.rawJson,
+  });
+
   final int id;
+  final int workerIndex;
   final String rawJson;
 }
 
@@ -50,8 +63,32 @@ class _WorkerEventBatch {
   final String rawJson;
 }
 
+class _WorkerFlushEvents {
+  const _WorkerFlushEvents();
+}
+
 class _WorkerShutdown {
   const _WorkerShutdown();
+}
+
+class _WorkerSlot {
+  _WorkerSlot({
+    required this.index,
+    required this.isolate,
+    required this.sendPort,
+  });
+
+  final int index;
+  final Isolate isolate;
+  final SendPort sendPort;
+  int inFlight = 0;
+}
+
+class _TaggedWorkerInit {
+  const _TaggedWorkerInit({required this.workerIndex, required this.init});
+
+  final int workerIndex;
+  final _WorkerInit init;
 }
 
 DynamicLibrary _openPrismLibrary(String? explicitPath) {
@@ -65,24 +102,42 @@ DynamicLibrary _openPrismLibrary(String? explicitPath) {
   if (Platform.isAndroid) {
     return DynamicLibrary.open('libprism_ffi.so');
   }
+
+  final sep = Platform.pathSeparator;
+  final exeDir = File(Platform.resolvedExecutable).parent.path;
+  final cwd = Directory.current.path;
+  final String libFileName;
   if (Platform.isWindows) {
-    final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final adjacent = '$exeDir\\prism_ffi.dll';
-    if (File(adjacent).existsSync()) {
-      return DynamicLibrary.open(adjacent);
+    libFileName = 'prism_ffi.dll';
+  } else if (Platform.isMacOS) {
+    libFileName = 'libprism_ffi.dylib';
+  } else {
+    libFileName = 'libprism_ffi.so';
+  }
+
+  final candidates = <String>[
+    '$exeDir$sep$libFileName',
+    '$exeDir${sep}lib$sep$libFileName',
+    '$cwd$sep..${sep}target${sep}release$sep$libFileName',
+    '$cwd$sep..${sep}target${sep}debug$sep$libFileName',
+    '$cwd${sep}target${sep}release$sep$libFileName',
+    '$cwd${sep}target${sep}debug$sep$libFileName',
+  ];
+  for (final candidate in candidates) {
+    if (File(candidate).existsSync()) {
+      return DynamicLibrary.open(candidate);
     }
-    return DynamicLibrary.open('prism_ffi.dll');
   }
-  if (Platform.isLinux) {
-    return DynamicLibrary.open('libprism_ffi.so');
-  }
-  if (Platform.isMacOS) {
-    return DynamicLibrary.open('libprism_ffi.dylib');
+
+  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    return DynamicLibrary.open(libFileName);
   }
   return DynamicLibrary.process();
 }
 
-void _ffiWorkerEntry(_WorkerInit init) {
+void _ffiWorkerEntry(_TaggedWorkerInit tagged) {
+  final init = tagged.init;
+  final workerIndex = tagged.workerIndex;
   final inbox = ReceivePort();
   try {
     final lib = _openPrismLibrary(init.libraryPath);
@@ -96,14 +151,14 @@ void _ffiWorkerEntry(_WorkerInit init) {
       'prism_rpc_free_string',
     );
 
-    init.replyPort.send(inbox.sendPort);
+    init.replyPort.send((workerIndex, inbox.sendPort));
 
     var eventSeq = 0;
     Timer? pollTimer;
     var closed = false;
 
     void pollEvents() {
-      if (closed) return;
+      if (closed || !init.enableEventPolling) return;
       final ptr = rpcPoll(eventSeq, 64);
       if (ptr == nullptr) return;
       try {
@@ -127,16 +182,22 @@ void _ffiWorkerEntry(_WorkerInit init) {
       }
     }
 
-    pollTimer = Timer.periodic(
-      const Duration(milliseconds: 220),
-      (_) => pollEvents(),
-    );
+    if (init.enableEventPolling) {
+      pollTimer = Timer.periodic(
+        const Duration(milliseconds: 140),
+        (_) => pollEvents(),
+      );
+    }
 
     inbox.listen((msg) {
       if (msg is _WorkerShutdown) {
         closed = true;
         pollTimer?.cancel();
         inbox.close();
+        return;
+      }
+      if (msg is _WorkerFlushEvents) {
+        pollEvents();
         return;
       }
       if (msg is _WorkerRequest) {
@@ -159,9 +220,12 @@ void _ffiWorkerEntry(_WorkerInit init) {
           malloc.free(pPtr);
           if (outPtr != nullptr) rpcFree(outPtr);
         }
-        init.replyPort.send(_WorkerReply(id: msg.id, rawJson: raw));
-        // Flush any events emitted synchronously by this RPC immediately.
-        pollEvents();
+        init.replyPort.send(
+          _WorkerReply(id: msg.id, workerIndex: workerIndex, rawJson: raw),
+        );
+        if (init.enableEventPolling) {
+          pollEvents();
+        }
       }
     });
   } on Object catch (e) {
@@ -170,29 +234,65 @@ void _ffiWorkerEntry(_WorkerInit init) {
   }
 }
 
-/// Non-blocking `dart:ffi` implementation of [PrismCoreClient] that executes
-/// every Rust RPC call inside a dedicated background [Isolate], keeping the
-/// Flutter 120Hz UI isolate completely free of synchronous native blocking.
+/// Non-blocking, multi-isolate `dart:ffi` implementation of [PrismCoreClient].
+///
+/// Uses a dedicated **Fast Control Isolate** (handling real-time 50ms danmaku frame
+/// drains, instant request cancellation, relay telemetry, and monotonic event-ring
+/// polling) paired with a **4-Isolate Concurrent I/O Pool** (least-in-flight load
+/// balanced across network requests and SQLite queries) to eliminate head-of-line
+/// blocking while keeping the 120Hz Flutter UI thread completely non-blocking.
 class FfiPrismCoreClient implements PrismCoreClient {
   FfiPrismCoreClient._({
-    required Isolate isolate,
-    required SendPort workerPort,
+    required _WorkerSlot controlWorker,
+    required List<_WorkerSlot> ioWorkers,
     required ReceivePort mainPort,
     required StreamSubscription<Object?> mainSub,
-  }) : _isolate = isolate,
-       _workerPort = workerPort,
+  }) : _controlWorker = controlWorker,
+       _ioWorkers = ioWorkers,
        _mainPort = mainPort,
        _mainSub = mainSub {
     _mainSub.onData(_onWorkerMessage);
   }
 
-  /// Spawns the FFI worker isolate and opens `libprism_ffi.so` / `prism_ffi.dll`.
-  static Future<FfiPrismCoreClient> open({String? libraryPath}) async {
+  static const int _defaultIoWorkerCount = 4;
+
+  static const Set<String> _fastControlMethods = <String>{
+    'init_core',
+    'core_version',
+    'on_app_pause',
+    'on_app_resume',
+    'cancel_request',
+    'cancel_all_requests',
+    'poll_events',
+    'resolve_live_input',
+    'resolve_scene_preset',
+    'danmaku_session_drain_frame',
+    'danmaku_session_stats',
+    'danmaku_session_last_error',
+    'danmaku_session_close',
+    'relay_session_stats',
+    'relay_is_recording',
+    'relay_active_recordings',
+    'is_stream_session_alive',
+    'stream_session_last_error',
+  };
+
+  /// Spawns the FFI control + I/O worker pool and opens `libprism_ffi`.
+  static Future<FfiPrismCoreClient> open({
+    String? libraryPath,
+    int ioWorkers = _defaultIoWorkerCount,
+  }) async {
+    final totalWorkers = 1 + ioWorkers.clamp(1, 8);
     final mainPort = ReceivePort();
-    final ready = Completer<SendPort>();
+    final readyPorts = <int, SendPort>{};
+    final ready = Completer<void>();
+
     final sub = mainPort.listen((msg) {
-      if (msg is SendPort) {
-        if (!ready.isCompleted) ready.complete(msg);
+      if (msg is (int, SendPort)) {
+        readyPorts[msg.$1] = msg.$2;
+        if (readyPorts.length == totalWorkers && !ready.isCompleted) {
+          ready.complete();
+        }
       } else if (msg is String && msg.startsWith('ERR:')) {
         if (!ready.isCompleted) {
           ready.completeError(
@@ -202,29 +302,58 @@ class FfiPrismCoreClient implements PrismCoreClient {
       }
     });
 
-    final isolate = await Isolate.spawn(
-      _ffiWorkerEntry,
-      _WorkerInit(replyPort: mainPort.sendPort, libraryPath: libraryPath),
-      debugName: 'prism-ffi-worker',
-    );
+    final spawned = <Isolate>[];
     try {
-      final workerPort = await ready.future.timeout(const Duration(seconds: 5));
+      for (var idx = 0; idx < totalWorkers; idx++) {
+        final isControl = idx == 0;
+        final isolate = await Isolate.spawn(
+          _ffiWorkerEntry,
+          _TaggedWorkerInit(
+            workerIndex: idx,
+            init: _WorkerInit(
+              replyPort: mainPort.sendPort,
+              enableEventPolling: isControl,
+              libraryPath: libraryPath,
+            ),
+          ),
+          debugName: isControl ? 'prism-ffi-control' : 'prism-ffi-io-$idx',
+        );
+        spawned.add(isolate);
+      }
+
+      await ready.future.timeout(const Duration(seconds: 8));
+      final controlSlot = _WorkerSlot(
+        index: 0,
+        isolate: spawned[0],
+        sendPort: readyPorts[0]!,
+      );
+      final ioSlots = <_WorkerSlot>[
+        for (var idx = 1; idx < totalWorkers; idx++)
+          _WorkerSlot(
+            index: idx,
+            isolate: spawned[idx],
+            sendPort: readyPorts[idx]!,
+          ),
+      ];
+
       return FfiPrismCoreClient._(
-        isolate: isolate,
-        workerPort: workerPort,
+        controlWorker: controlSlot,
+        ioWorkers: ioSlots,
         mainPort: mainPort,
         mainSub: sub,
       );
     } on Object {
       await sub.cancel();
       mainPort.close();
-      isolate.kill(priority: Isolate.immediate);
+      for (final iso in spawned) {
+        iso.kill(priority: Isolate.immediate);
+      }
       rethrow;
     }
   }
 
-  final Isolate _isolate;
-  final SendPort _workerPort;
+  final _WorkerSlot _controlWorker;
+  final List<_WorkerSlot> _ioWorkers;
   final ReceivePort _mainPort;
   final StreamSubscription<Object?> _mainSub;
   final StreamController<AppEventDto> _eventController =
@@ -235,6 +364,7 @@ class FfiPrismCoreClient implements PrismCoreClient {
   final Map<int, bool> _danmakuDraining = {};
 
   int _nextId = 1;
+  int _rrCursor = 0;
   bool _disposed = false;
   String? _dbPath;
 
@@ -243,8 +373,41 @@ class FfiPrismCoreClient implements PrismCoreClient {
     _dbPath = dbPath;
   }
 
+  _WorkerSlot _selectWorker(String method) {
+    if (_fastControlMethods.contains(method)) {
+      return _controlWorker;
+    }
+    var best = _ioWorkers[_rrCursor % _ioWorkers.length];
+    _rrCursor = (_rrCursor + 1) % _ioWorkers.length;
+    for (final slot in _ioWorkers) {
+      if (slot.inFlight < best.inFlight) {
+        best = slot;
+      }
+    }
+    return best;
+  }
+
+  void _decrementInFlight(int workerIndex) {
+    if (workerIndex == 0) {
+      if (_controlWorker.inFlight > 0) _controlWorker.inFlight--;
+      return;
+    }
+    final ioIdx = workerIndex - 1;
+    if (ioIdx >= 0 && ioIdx < _ioWorkers.length) {
+      if (_ioWorkers[ioIdx].inFlight > 0) {
+        _ioWorkers[ioIdx].inFlight--;
+      }
+    }
+  }
+
   void _onWorkerMessage(Object? msg) {
     if (msg is _WorkerReply) {
+      _decrementInFlight(msg.workerIndex);
+      if (msg.workerIndex != 0 && !_disposed) {
+        // Nudge control isolate so any events pushed into Rust EventRing by
+        // this I/O RPC are delivered immediately without waiting for next tick.
+        _controlWorker.sendPort.send(const _WorkerFlushEvents());
+      }
       final completer = _pending.remove(msg.id);
       if (completer == null || completer.isCompleted) return;
       try {
@@ -301,7 +464,9 @@ class FfiPrismCoreClient implements PrismCoreClient {
     final id = _nextId++;
     final completer = Completer<Object?>();
     _pending[id] = completer;
-    _workerPort.send(
+    final slot = _selectWorker(method);
+    slot.inFlight++;
+    slot.sendPort.send(
       _WorkerRequest(id: id, method: method, paramsJson: jsonEncode(params)),
     );
     return completer.future;
@@ -354,6 +519,13 @@ class FfiPrismCoreClient implements PrismCoreClient {
         ContentDomainKind.slowLive => {'kind': 'slow_live'},
         ContentDomainKind.custom => {'kind': 'custom', 'value': 'general'},
       };
+
+  AspectProfile _parseAspect(Object? raw) => switch (raw?.toString()) {
+    'landscape16x9' || 'ultrawide' => AspectProfile.landscape16x9,
+    'portrait9x16' => AspectProfile.portrait9x16,
+    'audio_only' => AspectProfile.audioOnly,
+    _ => AspectProfile.auto,
+  };
 
   String _aspectJson(AspectProfile aspect) => switch (aspect) {
     AspectProfile.landscape16x9 => 'landscape16x9',
@@ -419,7 +591,10 @@ class FfiPrismCoreClient implements PrismCoreClient {
       title: m['title']?.toString() ?? '',
       creatorName: m['creator_name']?.toString() ?? '',
       isLive: m['is_live'] as bool? ?? false,
-      coverUrl: m['cover_url']?.toString(),
+      coverUrl: normalizeCoverUrl(m['cover_url']?.toString()),
+      domain: _parseDomain(m['domain']),
+      aspect: _parseAspect(m['aspect']),
+      contentRating: _parseRating(m['content_rating']),
       language: m['language']?.toString(),
       tags: rawTags.map((e) => e.toString()).toList(),
       metadata: rawMeta.map((k, v) => MapEntry(k, v?.toString() ?? '')),
@@ -501,6 +676,10 @@ class FfiPrismCoreClient implements PrismCoreClient {
       return DanmakuItem(
         id: (e['id'] as num?)?.toInt() ?? 0,
         text: e['text']?.toString() ?? '',
+        sender: e['sender']?.toString() ?? '',
+        kind: kind,
+        repeatCount: (e['repeat_count'] as num?)?.toInt() ?? 1,
+        timestampMs: (e['timestamp_ms'] as num?)?.toInt() ?? 0,
         color: Color(0xFF000000 | (rgb & 0xFFFFFF)),
         isPriority:
             kind == 'super_chat' || kind == 'highlight' || kind == 'gift',
@@ -549,6 +728,17 @@ class FfiPrismCoreClient implements PrismCoreClient {
 
   Map<String, Object?>? _cursorJson(PageCursorDto? c) =>
       c == null ? null : {'sort_ts_ms': c.sortTsMs, 'tie_id': c.tieId};
+
+  EpgProgrammeDto? _parseEpgProgramme(Object? raw) {
+    if (raw is! Map<String, Object?>) return null;
+    return EpgProgrammeDto(
+      channelId: raw['channel_id']?.toString() ?? '',
+      title: raw['title']?.toString() ?? '',
+      description: raw['description']?.toString(),
+      startKey: (raw['start_key'] as num?)?.toInt() ?? 0,
+      stopKey: (raw['stop_key'] as num?)?.toInt() ?? 0,
+    );
+  }
 
   // --- Lifecycle & Event Bus ---
 
@@ -636,6 +826,26 @@ class FfiPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<LiveRoomPageDto> searchAllPlatforms(
+    String keyword, {
+    List<String> platforms = const [],
+    int page = 1,
+    bool includePrivate = false,
+    int maxConcurrency = 4,
+    String? requestId,
+  }) async {
+    final raw = await _call('search_all_platforms', {
+      'request_id': requestId,
+      'keyword': keyword,
+      'platforms': platforms,
+      'page': page,
+      'include_private': includePrivate,
+      'max_concurrency': maxConcurrency,
+    });
+    return _parseRoomPage(raw);
+  }
+
+  @override
   Future<RoomSummary> fetchRoomDetail(
     String platformId,
     String roomId, {
@@ -680,7 +890,7 @@ class FfiPrismCoreClient implements PrismCoreClient {
         title: m['title']?.toString() ?? '',
         creatorName: m['creator_name']?.toString() ?? '',
         viewerCount: (m['viewer_count'] as num?)?.toInt() ?? 0,
-        coverUrl: m['cover_url']?.toString(),
+        coverUrl: normalizeCoverUrl(m['cover_url']?.toString()),
         checkedAtMs: (m['checked_at_ms'] as num?)?.toInt() ?? 0,
         error: errMap == null
             ? null
@@ -808,6 +1018,10 @@ class FfiPrismCoreClient implements PrismCoreClient {
             roomId: m['room_id']?.toString() ?? '',
             creatorName: m['creator_name']?.toString() ?? '',
             title: m['title']?.toString() ?? '',
+            coverUrl: normalizeCoverUrl(m['cover_url']?.toString()),
+            domain: _parseDomain(m['domain']),
+            aspect: _parseAspect(m['aspect']),
+            contentRating: _parseRating(m['content_rating']),
             customSpaceId: m['custom_space_id']?.toString(),
             followedAtMs: (m['followed_at_ms'] as num?)?.toInt() ?? 0,
           ),
@@ -823,27 +1037,35 @@ class FfiPrismCoreClient implements PrismCoreClient {
   @override
   Future<MutationAckDto> upsertFollow(
     FollowSummaryDto follow, {
-    ContentDomainKind domain = ContentDomainKind.custom,
-    AspectProfile aspect = AspectProfile.auto,
-    ContentRating contentRating = ContentRating.general,
-  }) async => _parseAck(
-    await _call('upsert_follow', {
-      'db_path': _dbPath,
-      'record': {
-        'platform_id': follow.platformId,
-        'room_id': follow.roomId,
-        'creator_name': follow.creatorName,
-        'title': follow.title,
-        'domain': _domainJson(domain),
-        'aspect': _aspectJson(aspect),
-        'language': null,
-        'content_rating': _ratingJson(contentRating),
-        'custom_space_id': follow.customSpaceId,
-        'metadata': const <String, String>{},
-        'followed_at_ms': follow.followedAtMs,
-      },
-    }),
-  );
+    ContentDomainKind? domain,
+    AspectProfile? aspect,
+    ContentRating? contentRating,
+  }) async {
+    final effDomain = domain ?? follow.domain;
+    final effAspect = aspect ?? follow.aspect;
+    final effRating = contentRating ?? follow.contentRating;
+    final normCover = normalizeCoverUrl(follow.coverUrl);
+    return _parseAck(
+      await _call('upsert_follow', {
+        'db_path': _dbPath,
+        'record': {
+          'platform_id': follow.platformId,
+          'room_id': follow.roomId,
+          'creator_name': follow.creatorName,
+          'title': follow.title,
+          'domain': _domainJson(effDomain),
+          'aspect': _aspectJson(effAspect),
+          'language': null,
+          'content_rating': _ratingJson(effRating),
+          'custom_space_id': follow.customSpaceId,
+          'metadata': normCover != null
+              ? <String, String>{'cover_url': normCover}
+              : const <String, String>{},
+          'followed_at_ms': follow.followedAtMs,
+        },
+      }),
+    );
+  }
 
   @override
   Future<MutationAckDto> removeFollow(String platformId, String roomId) async =>
@@ -1032,7 +1254,7 @@ class FfiPrismCoreClient implements PrismCoreClient {
     group: m['group']?.toString() ?? '',
     streamUrl: m['stream_url']?.toString() ?? '',
     tvgId: m['tvg_id']?.toString(),
-    logoUrl: m['logo_url']?.toString(),
+    logoUrl: normalizeCoverUrl(m['logo_url']?.toString()),
     contentRating: _parseRating(m['content_rating']),
   );
 
@@ -1062,6 +1284,34 @@ class FfiPrismCoreClient implements PrismCoreClient {
       etag: raw['etag']?.toString(),
       channels: channels,
     );
+  }
+
+  @override
+  Future<List<EpgNowNextEntryDto>> fetchIptvEpg(
+    String url,
+    List<String> channelIds,
+    int nowKey, {
+    String? requestId,
+  }) async {
+    final raw =
+        await _call('fetch_iptv_epg', {
+              'request_id': requestId,
+              'url': url,
+              'channel_ids': channelIds,
+              'now_key': nowKey,
+            })
+            as List<Object?>? ??
+        const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => EpgNowNextEntryDto(
+            channelId: m['channel_id']?.toString() ?? '',
+            now: _parseEpgProgramme(m['now']),
+            next: _parseEpgProgramme(m['next']),
+          ),
+        )
+        .toList();
   }
 
   @override
@@ -1097,18 +1347,10 @@ class FfiPrismCoreClient implements PrismCoreClient {
               'now_key': nowKey,
             })
             as Map<String, Object?>;
-    EpgProgrammeDto? parseProg(Object? p) {
-      if (p is! Map<String, Object?>) return null;
-      return EpgProgrammeDto(
-        channelId: p['channel_id']?.toString() ?? '',
-        title: p['title']?.toString() ?? '',
-        description: p['description']?.toString(),
-        startKey: (p['start_key'] as num?)?.toInt() ?? 0,
-        stopKey: (p['stop_key'] as num?)?.toInt() ?? 0,
-      );
-    }
-
-    return (now: parseProg(raw['now']), next: parseProg(raw['next']));
+    return (
+      now: _parseEpgProgramme(raw['now']),
+      next: _parseEpgProgramme(raw['next']),
+    );
   }
 
   // --- Plugins ---
@@ -1473,11 +1715,15 @@ class FfiPrismCoreClient implements PrismCoreClient {
     required String sessionId,
     required String outputDir,
     required String filePrefix,
+    int maxSliceDurationSecs = 0,
+    int maxSliceBytes = 0,
   }) async =>
       (await _call('relay_start_record', {
             'session_id': sessionId,
             'output_dir': outputDir,
             'file_prefix': filePrefix,
+            'max_slice_duration_secs': maxSliceDurationSecs,
+            'max_slice_bytes': maxSliceBytes,
           }))
           as bool? ??
       false;
@@ -1693,10 +1939,16 @@ class FfiPrismCoreClient implements PrismCoreClient {
       }
     }
     _pending.clear();
-    _workerPort.send(const _WorkerShutdown());
+    _controlWorker.sendPort.send(const _WorkerShutdown());
+    for (final slot in _ioWorkers) {
+      slot.sendPort.send(const _WorkerShutdown());
+    }
     await _mainSub.cancel();
     _mainPort.close();
     await _eventController.close();
-    _isolate.kill(priority: Isolate.beforeNextEvent);
+    _controlWorker.isolate.kill(priority: Isolate.beforeNextEvent);
+    for (final slot in _ioWorkers) {
+      slot.isolate.kill(priority: Isolate.beforeNextEvent);
+    }
   }
 }

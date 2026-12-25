@@ -373,7 +373,7 @@ fn extract_request_token<'a>(raw_path: &'a str, header_lines: &[&'a str]) -> Opt
 /// Native Loopback Relay Engine
 pub struct LoopbackRelayEngine {
     port: u16,
-    client: StealthTlsClient,
+    client: RwLock<Arc<StealthTlsClient>>,
     sessions: Arc<RwLock<HashMap<String, ActiveSession>>>,
     event_hook: RwLock<Option<RelayEventHook>>,
     shutdown_token: CancellationToken,
@@ -391,8 +391,10 @@ impl LoopbackRelayEngine {
 
         info!("LoopbackRelayEngine listening on http://127.0.0.1:{}", port);
 
-        let client = StealthTlsClient::new(proxy_config)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let client = RwLock::new(Arc::new(
+            StealthTlsClient::new(proxy_config)
+                .map_err(|e| std::io::Error::other(e.to_string()))?,
+        ));
 
         let sessions = Arc::new(RwLock::new(HashMap::new()));
         let shutdown_token = CancellationToken::new();
@@ -439,6 +441,14 @@ impl LoopbackRelayEngine {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Hot-swaps the upstream TLS/proxy client without closing the loopback TCP listener
+    /// or interrupting active recordings.
+    pub fn update_proxy(&self, proxy_config: ProxyConfig) -> Result<(), String> {
+        let next = StealthTlsClient::new(proxy_config).map_err(|e| e.to_string())?;
+        *self.client.write() = Arc::new(next);
+        Ok(())
     }
 
     pub fn is_running(&self) -> bool {
@@ -841,8 +851,8 @@ impl LoopbackRelayEngine {
             &target_url,
             range_header,
         );
-        let resp = match self
-            .client
+        let http_client = Arc::clone(&self.client.read());
+        let resp = match http_client
             .fetch_stream(
                 &target_url,
                 &req_headers,
@@ -1091,8 +1101,8 @@ impl LoopbackRelayEngine {
                 range_header,
             );
             let req_started = Instant::now();
-            let upstream_res = self
-                .client
+            let http_client = Arc::clone(&self.client.read());
+            let upstream_res = http_client
                 .fetch_stream(&target_url, &req_headers, &config.site, config.network_mode)
                 .await;
 

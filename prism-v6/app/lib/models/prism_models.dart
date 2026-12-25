@@ -24,6 +24,33 @@ enum ArtworkScene {
   privateVault,
 }
 
+/// Normalizes cover/poster URLs returned by diverse live platforms
+/// (including protocol-relative `//...`, `http://...`, and `https://...`).
+String? normalizeCoverUrl(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  if (trimmed.startsWith('//')) {
+    return 'https:$trimmed';
+  }
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    return trimmed;
+  }
+  return null;
+}
+
+/// Formats raw viewer / online popularity integers into compact Chinese badges.
+String formatViewerCount(int count) {
+  if (count <= 0) return '';
+  if (count >= 100000000) {
+    return '${(count / 100000000).toStringAsFixed(1)}亿';
+  }
+  if (count >= 10000) {
+    return '${(count / 10000).toStringAsFixed(1)}万';
+  }
+  return '$count';
+}
+
 /// Persisted user privacy/content filter policy (default: private space off, TV safe lock on).
 class ContentFilterPolicy {
   const ContentFilterPolicy({
@@ -77,6 +104,7 @@ class SpaceItem {
     required this.subtitle,
     required this.domains,
     this.requiresNsfwOptIn = false,
+    this.isCustom = false,
   });
 
   final String id;
@@ -84,6 +112,7 @@ class SpaceItem {
   final String subtitle;
   final List<ContentDomainKind> domains;
   final bool requiresNsfwOptIn;
+  final bool isCustom;
 }
 
 class LiveCardItem {
@@ -102,6 +131,7 @@ class LiveCardItem {
     this.accentColorValue = 0xFF38BDF8,
     this.streamUrl,
     this.coverUrl,
+    this.customSpaceId,
     this.isFollowed = true,
     this.scene,
   });
@@ -120,11 +150,16 @@ class LiveCardItem {
   final int accentColorValue;
   final String? streamUrl;
   final String? coverUrl;
+  final String? customSpaceId;
   final bool isFollowed;
   final ArtworkScene? scene;
 
+  String get roomKey => '$platformId:$roomId';
+
   String get displayPlatform =>
       platformLabel.isNotEmpty ? platformLabel : platformId.toUpperCase();
+
+  String? get resolvedCoverUrl => normalizeCoverUrl(coverUrl);
 
   ArtworkScene get resolvedScene {
     if (scene != null) return scene!;
@@ -164,6 +199,8 @@ class LiveCardItem {
     int? accentColorValue,
     String? streamUrl,
     String? coverUrl,
+    String? customSpaceId,
+    bool clearCustomSpaceId = false,
     bool? isFollowed,
     ArtworkScene? scene,
   }) {
@@ -182,6 +219,9 @@ class LiveCardItem {
       accentColorValue: accentColorValue ?? this.accentColorValue,
       streamUrl: streamUrl ?? this.streamUrl,
       coverUrl: coverUrl ?? this.coverUrl,
+      customSpaceId: clearCustomSpaceId
+          ? null
+          : (customSpaceId ?? this.customSpaceId),
       isFollowed: isFollowed ?? this.isFollowed,
       scene: scene ?? this.scene,
     );

@@ -78,6 +78,7 @@ class PlayerInteractionController extends ChangeNotifier {
   Timer? _recordingTimer;
 
   PlayerOverlayState get overlayState => _overlayState;
+  bool get isLocked => _overlayState == PlayerOverlayState.locked;
   bool get isPlaying => _isPlaying;
   bool get isMuted => _isMuted;
   bool get danmakuEnabled => _danmakuEnabled;

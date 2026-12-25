@@ -466,11 +466,17 @@ impl AcfunAdapter {
         })
     }
 
-    pub async fn fetch_popular(&self, page_size: u32) -> PrismResult<LiveRoomPage> {
+    pub async fn fetch_popular(&self, page: u32, page_size: u32) -> PrismResult<LiveRoomPage> {
+        let pcursor = if page <= 1 {
+            String::new()
+        } else {
+            (page - 1).to_string()
+        };
         let url = format!(
-            "{}/api/channel/list?count={}&pcursor=",
+            "{}/api/channel/list?count={}&pcursor={}",
             self.live_base,
-            page_size.clamp(1, 60)
+            page_size.clamp(1, 60),
+            pcursor
         );
         let resp = self
             .client

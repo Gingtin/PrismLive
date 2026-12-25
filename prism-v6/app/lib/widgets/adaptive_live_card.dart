@@ -20,6 +20,7 @@ class AdaptiveLiveCard extends StatefulWidget {
     required this.onTap,
     this.isTvMode = false,
     this.isExpanded = false,
+    this.isRecording = false,
     this.onToggleExpand,
     this.onToggleFollow,
     this.onPrefetchStart,
@@ -36,6 +37,7 @@ class AdaptiveLiveCard extends StatefulWidget {
   final VoidCallback onTap;
   final bool isTvMode;
   final bool isExpanded;
+  final bool isRecording;
   final VoidCallback? onToggleExpand;
   final VoidCallback? onToggleFollow;
   final VoidCallback? onPrefetchStart;
@@ -106,6 +108,7 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
     final coverHeight = widget.item.aspect == AspectProfile.portrait9x16
         ? 212.0
         : 158.0;
+    final coverUrl = widget.item.resolvedCoverUrl;
 
     return FocusableActionDetector(
       onShowFocusHighlight: (hasFocus) => setState(() => _focused = hasFocus),
@@ -157,19 +160,17 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                         child: Stack(
                           fit: StackFit.expand,
                           children: [
-                            if (!veiled &&
-                                widget.item.coverUrl != null &&
-                                widget.item.coverUrl!.startsWith('https://'))
+                            if (!veiled && coverUrl != null)
                               Image.network(
-                                widget.item.coverUrl!,
+                                coverUrl,
                                 fit: BoxFit.cover,
-                                frameBuilder: (_, child, frame, __) =>
-                                    frame == null
-                                    ? CinemaStageArtwork(
+                                frameBuilder: (_, child, frame, wasSync) =>
+                                    wasSync || frame != null
+                                    ? child
+                                    : CinemaStageArtwork(
                                         scene: widget.item.resolvedScene,
                                         animate: widget.animateArtwork,
-                                      )
-                                    : child,
+                                      ),
                                 errorBuilder: (_, __, ___) =>
                                     CinemaStageArtwork(
                                       scene: widget.item.resolvedScene,
@@ -251,18 +252,52 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                                   ),
                                   const SizedBox(width: 8),
                                   Flexible(
-                                    child: _OverlayPill(
-                                      child: Text(
-                                        widget.item.displayPlatform,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700,
-                                          letterSpacing: 0.6,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (widget.isRecording) ...[
+                                          _OverlayPill(
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Container(
+                                                  width: 6,
+                                                  height: 6,
+                                                  decoration: BoxDecoration(
+                                                    color: p.liveRed,
+                                                    shape: BoxShape.circle,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 4),
+                                                const Text(
+                                                  'REC',
+                                                  style: TextStyle(
+                                                    color: Colors.white,
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w800,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                        ],
+                                        Flexible(
+                                          child: _OverlayPill(
+                                            child: Text(
+                                              widget.item.displayPlatform,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w700,
+                                                letterSpacing: 0.6,
+                                              ),
+                                            ),
+                                          ),
                                         ),
-                                      ),
+                                      ],
                                     ),
                                   ),
                                 ],

@@ -202,6 +202,10 @@ pub enum AppEvent {
         room_id: String,
         is_live: bool,
         title: String,
+        #[serde(default)]
+        creator_name: String,
+        #[serde(default)]
+        cover_url: Option<String>,
         viewer_count: u64,
         checked_at_ms: i64,
     },

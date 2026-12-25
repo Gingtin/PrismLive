@@ -156,6 +156,14 @@ pub struct IptvFetchResult {
     pub channels: Vec<IptvChannel>,
 }
 
+/// Now/Next XMLTV programme pair for a single channel ID.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EpgNowNextEntry {
+    pub channel_id: String,
+    pub now: Option<EpgProgramme>,
+    pub next: Option<EpgProgramme>,
+}
+
 enum KeepAliveSession {
     Niconico(NiconicoSeatHandle),
     Fc2(Fc2ControlHandle),
@@ -216,6 +224,7 @@ impl Drop for RequestGuard {
 struct CoreLifecycle {
     runtime: Runtime,
     foreground_token: Mutex<CancellationToken>,
+    current_proxy: RwLock<Option<String>>,
     core_client: RwLock<Arc<LiveCoreClient>>,
     iptv_client: RwLock<Arc<StealthTlsClient>>,
     session_manager: Mutex<Option<Arc<SessionManager>>>,
@@ -257,6 +266,7 @@ fn lifecycle() -> PrismResult<&'static CoreLifecycle> {
         Ok(CoreLifecycle {
             runtime,
             foreground_token: Mutex::new(CancellationToken::new()),
+            current_proxy: RwLock::new(None),
             core_client: RwLock::new(core_client),
             iptv_client: RwLock::new(iptv_client),
             session_manager: Mutex::new(None),
@@ -409,8 +419,10 @@ pub async fn set_network_proxy_async(
 ) -> Result<MutationAck, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
     let cleaned = default_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let cfg_core = ProxyConfig {
         default_proxy: cleaned.clone(),
         ..ProxyConfig::default()
@@ -430,8 +442,18 @@ pub async fn set_network_proxy_async(
         .await
         .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
         .map_err(AppError::from)?;
+    *lc.current_proxy.write() = default_proxy
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     *lc.core_client.write() = new_core;
     *lc.iptv_client.write() = Arc::clone(&new_iptv);
+    if let Some(relay_engine) = lc.relay.lock().clone() {
+        let relay_proxy = lc.current_proxy.read().clone();
+        let _ = relay_engine.update_proxy(ProxyConfig {
+            default_proxy: relay_proxy,
+            ..ProxyConfig::default()
+        });
+    }
 
     // Rebuild the persistent QuickJS runtime with the new proxy client so plugin requests follow it.
     let active_plugins: Vec<VerifiedPlugin> = lc.loaded_plugins.read().values().cloned().collect();
@@ -535,8 +557,9 @@ pub fn relay_ensure_started(default_proxy: Option<String>) -> PrismResult<u16> {
         return Ok(existing.port());
     }
 
+    let effective_proxy = default_proxy.or_else(|| lc.current_proxy.read().clone());
     let proxy_cfg = ProxyConfig {
-        default_proxy,
+        default_proxy: effective_proxy,
         ..ProxyConfig::default()
     };
     let handle = lc.runtime.handle().clone();
@@ -1388,11 +1411,7 @@ pub fn store_upsert_iptv_subscription(
     db_path: Option<&str>,
     sub: &IptvSubscriptionRecord,
 ) -> PrismResult<()> {
-    let store = match db_path {
-        Some(path) => PrismStore::open(path)?,
-        None => PrismStore::open_in_memory()?,
-    };
-    store.upsert_iptv_subscription(sub)
+    open_store_opt(db_path.map(ToString::to_string))?.upsert_iptv_subscription(sub)
 }
 
 pub fn store_list_iptv_subscriptions(
@@ -1400,19 +1419,11 @@ pub fn store_list_iptv_subscriptions(
     policy: &ContentFilterPolicy,
     is_tv_mode: bool,
 ) -> PrismResult<Vec<IptvSubscriptionRecord>> {
-    let store = match db_path {
-        Some(path) => PrismStore::open(path)?,
-        None => PrismStore::open_in_memory()?,
-    };
-    store.list_iptv_subscriptions(policy, is_tv_mode)
+    open_store_opt(db_path.map(ToString::to_string))?.list_iptv_subscriptions(policy, is_tv_mode)
 }
 
 pub fn store_delete_iptv_subscription(db_path: Option<&str>, id: &str) -> PrismResult<bool> {
-    let store = match db_path {
-        Some(path) => PrismStore::open(path)?,
-        None => PrismStore::open_in_memory()?,
-    };
-    store.delete_iptv_subscription(id)
+    open_store_opt(db_path.map(ToString::to_string))?.delete_iptv_subscription(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,16 +1431,16 @@ pub fn store_delete_iptv_subscription(db_path: Option<&str>, id: &str) -> PrismR
 // ---------------------------------------------------------------------------
 
 fn open_store_opt(db_path: Option<String>) -> PrismResult<Arc<PrismStore>> {
-    let Some(raw_path) = db_path
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return PrismStore::open_in_memory().map(Arc::new);
-    };
     let lc = lifecycle()?;
-    let cache_key = std::fs::canonicalize(&raw_path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| raw_path.clone());
+    let cleaned = db_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cache_key = match cleaned.as_ref() {
+        Some(raw_path) => std::fs::canonicalize(raw_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| raw_path.clone()),
+        None => "__in_memory__".to_string(),
+    };
     let mut pool = lc.store_pool.lock();
     if let Some(existing) = pool.get(&cache_key) {
         return Ok(Arc::clone(existing));
@@ -1438,7 +1449,10 @@ fn open_store_opt(db_path: Option<String>) -> PrismResult<Arc<PrismStore>> {
         FOLLOW_CACHE_MAX_ENTRIES,
         Duration::from_secs(FOLLOW_CACHE_TTL_SECS),
     ));
-    let store = Arc::new(PrismStore::open_with_cache(&raw_path, cache)?);
+    let store = match cleaned {
+        Some(raw_path) => Arc::new(PrismStore::open_with_cache(&raw_path, cache)?),
+        None => Arc::new(PrismStore::open_in_memory_with_cache(cache)?),
+    };
     pool.insert(cache_key, Arc::clone(&store));
     Ok(store)
 }
@@ -1564,14 +1578,15 @@ pub async fn import_v5_follows_channel_async(
 ) -> Result<ImportReport, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
     let (token, _guard) = register_request(lc, request_id.as_deref());
-    let tx = lc.event_tx.clone();
     let task_id_done = task_id.clone();
     let fut = async move {
         lc.runtime
             .spawn_blocking(move || {
                 let store = open_store_opt(db_path)?;
                 import_v5_follows_json_with_progress(&store, &json_payload, &task_id, |ev| {
-                    let _ = tx.send(AppEvent::TaskProgress(ev));
+                    if let Ok(lc_inner) = lifecycle() {
+                        emit_event(lc_inner, AppEvent::TaskProgress(ev));
+                    }
                 })
             })
             .await
@@ -2116,9 +2131,16 @@ pub async fn search_rooms_async(
     }
     let (token, _guard) = register_request(lc, request_id.as_deref());
     let client = current_core_client(lc);
+    let (eff_cookie, _) = resolve_effective_cookie(&platform, None);
     run_cancellable(&token, async move {
         client
-            .search_rooms_with_policy(&platform, &keyword, page, include_nsfw)
+            .search_rooms_with_context(
+                &platform,
+                &keyword,
+                page,
+                include_nsfw,
+                eff_cookie.as_deref(),
+            )
             .await
             .map_err(AppError::from)
     })
@@ -2451,6 +2473,8 @@ pub async fn check_live_batch_async(
                         room_id: snap.room_id.clone(),
                         is_live: snap.is_live,
                         title: snap.title.clone(),
+                        creator_name: snap.creator_name.clone(),
+                        cover_url: snap.cover_url.clone(),
                         viewer_count: snap.viewer_count,
                         checked_at_ms: snap.checked_at_ms,
                     },
@@ -2545,6 +2569,225 @@ pub async fn fetch_iptv_m3u_async(
         })
     })
     .await
+}
+
+/// Fetches a remote XMLTV (`.xml` or `.xml.gz`) EPG document under `OutboundPolicy::StrictSsrf`
+/// and resolves `(now, next)` programmes for each requested `channel_id` at `now_key` (`YYYYMMDDHHMMSS`).
+pub async fn fetch_iptv_epg_async(
+    request_id: Option<String>,
+    url: String,
+    channel_ids: Vec<String>,
+    now_key: u64,
+) -> Result<Vec<EpgNowNextEntry>, AppError> {
+    use std::io::Read;
+
+    const MAX_XMLTV_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_iptv_client(lc);
+    run_cancellable(&token, async move {
+        let resp = client
+            .send_request_full(
+                Method::GET,
+                &url,
+                &HashMap::new(),
+                None,
+                "iptv_epg",
+                NetworkMode::Direct,
+            )
+            .await
+            .map_err(|e| match e {
+                prism_net::tls_client::TlsClientError::SecurityPolicy(m) => {
+                    AppError::SecurityPolicy(m)
+                }
+                other => AppError::Network(other.to_string()),
+            })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(AppError::Network(format!("EPG HTTP {}", resp.status)));
+        }
+        let raw_bytes = resp.body;
+        lc.runtime
+            .spawn_blocking(move || {
+                let xml_bytes: Vec<u8> =
+                    if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
+                        let decoder = flate2::read::GzDecoder::new(raw_bytes.as_ref());
+                        let mut out = Vec::new();
+                        decoder
+                            .take((MAX_XMLTV_DECOMPRESSED_BYTES + 1) as u64)
+                            .read_to_end(&mut out)
+                            .map_err(|e| AppError::Io(format!("invalid gzipped XMLTV: {e}")))?;
+                        if out.len() > MAX_XMLTV_DECOMPRESSED_BYTES {
+                            return Err(AppError::Validation(
+                                "XMLTV decompressed size exceeds 32 MiB limit".to_string(),
+                            ));
+                        }
+                        out
+                    } else {
+                        if raw_bytes.len() > MAX_XMLTV_DECOMPRESSED_BYTES {
+                            return Err(AppError::Validation(
+                                "XMLTV size exceeds 32 MiB limit".to_string(),
+                            ));
+                        }
+                        raw_bytes.to_vec()
+                    };
+                let xml_text = String::from_utf8_lossy(&xml_bytes);
+                let index = parse_xmltv(&xml_text);
+                let mut entries = Vec::with_capacity(channel_ids.len());
+                let mut seen = std::collections::HashSet::new();
+                for cid in channel_ids {
+                    let clean = cid.trim().to_string();
+                    if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let (now_p, next_p) = index.now_and_next(&clean, now_key);
+                    if now_p.is_some() || next_p.is_some() {
+                        entries.push(EpgNowNextEntry {
+                            channel_id: clean,
+                            now: now_p.cloned(),
+                            next: next_p.cloned(),
+                        });
+                    }
+                }
+                Ok(entries)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+    })
+    .await
+}
+
+/// Bounded-concurrency multi-platform live room search aggregating rooms across Tier-1 platforms
+/// and enabled QuickJS-NG plugins with unified cancellation.
+pub async fn search_all_platforms_async(
+    request_id: Option<String>,
+    keyword: String,
+    platforms: Vec<String>,
+    page: u32,
+    include_nsfw: bool,
+    max_concurrency: usize,
+) -> Result<LiveRoomPage, AppError> {
+    let trimmed = keyword.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(LiveRoomPage {
+            rooms: Vec::new(),
+            has_more: false,
+        });
+    }
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let target_platforms: Vec<String> = if platforms.is_empty() {
+        vec![
+            "bilibili".to_string(),
+            "douyu".to_string(),
+            "huya".to_string(),
+            "douyin".to_string(),
+            "twitch".to_string(),
+            "youtube".to_string(),
+        ]
+    } else {
+        platforms
+    };
+    let sem = Arc::new(Semaphore::new(max_concurrency.clamp(1, 8)));
+    let client = current_core_client(lc);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (order_idx, raw_pid) in target_platforms.into_iter().enumerate() {
+        let pid = raw_pid.trim().to_ascii_lowercase();
+        if pid.is_empty() {
+            continue;
+        }
+        let sem_c = Arc::clone(&sem);
+        let client_c = Arc::clone(&client);
+        let tok_c = token.clone();
+        let kw = trimmed.clone();
+        let (eff_cookie, _) = resolve_effective_cookie(&pid, None);
+        let plugin_meta = loaded_plugin_meta(lc, &pid);
+        join_set.spawn(async move {
+            let permit = tokio::select! {
+                _ = tok_c.cancelled() => return None,
+                p = sem_c.acquire_owned() => p.ok()?,
+            };
+            let _permit = permit;
+            if tok_c.is_cancelled() {
+                return None;
+            }
+            if let Some(meta) = plugin_meta {
+                if check_plugin_policy(&meta, include_nsfw, false).is_err() {
+                    return None;
+                }
+                let Ok(lc_inner) = lifecycle() else {
+                    return None;
+                };
+                let Ok(rt) = ensure_plugin_runtime(lc_inner) else {
+                    return None;
+                };
+                let plugin_id = meta.id.clone();
+                let res = lc_inner
+                    .runtime
+                    .spawn_blocking(move || {
+                        rt.search_rooms_with_cookie(
+                            &plugin_id,
+                            &kw,
+                            page.max(1),
+                            eff_cookie.as_deref(),
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                return res.map(|pg| (order_idx, pg));
+            }
+            let res = tokio::select! {
+                _ = tok_c.cancelled() => return None,
+                r = client_c.search_rooms_with_context(
+                    &pid,
+                    &kw,
+                    page.max(1),
+                    include_nsfw,
+                    eff_cookie.as_deref(),
+                ) => r.ok(),
+            };
+            res.map(|pg| (order_idx, pg))
+        });
+    }
+
+    let mut per_platform: Vec<(usize, LiveRoomPage)> = Vec::new();
+    while let Some(joined) = tokio::select! {
+        _ = token.cancelled() => {
+            join_set.abort_all();
+            return Err(AppError::Cancelled("multi-platform search cancelled".to_string()));
+        }
+        next = join_set.join_next() => next,
+    } {
+        if let Ok(Some(pair)) = joined {
+            per_platform.push(pair);
+        }
+    }
+    per_platform.sort_by_key(|(idx, _)| *idx);
+
+    // Round-robin interleave results across platforms so no single platform dominates the top fold
+    let any_has_more = per_platform.iter().any(|(_, pg)| pg.has_more);
+    let max_len = per_platform
+        .iter()
+        .map(|(_, pg)| pg.rooms.len())
+        .max()
+        .unwrap_or(0);
+    let mut rooms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..max_len {
+        for (_, pg) in &per_platform {
+            if let Some(r) = pg.rooms.get(i) {
+                let key = format!("{}:{}", r.platform_id, r.room_id);
+                if seen.insert(key) {
+                    rooms.push(r.clone());
+                }
+            }
+        }
+    }
+    Ok(LiveRoomPage {
+        rooms,
+        has_more: any_has_more,
+    })
 }
 
 /// Cancellable off-thread QuickJS-NG plugin probe returning structured `AppError`.

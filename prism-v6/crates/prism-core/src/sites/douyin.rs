@@ -801,6 +801,15 @@ impl DouyinAdapter {
     }
 
     pub async fn search_rooms(&self, keyword: &str, page: u32) -> PrismResult<LiveRoomPage> {
+        self.search_rooms_with_cookie(keyword, page, None).await
+    }
+
+    pub async fn search_rooms_with_cookie(
+        &self,
+        keyword: &str,
+        page: u32,
+        user_cookie: Option<&str>,
+    ) -> PrismResult<LiveRoomPage> {
         let trimmed = keyword.trim();
         if trimmed.is_empty() {
             return Ok(LiveRoomPage {
@@ -808,7 +817,7 @@ impl DouyinAdapter {
                 has_more: false,
             });
         }
-        let ck = self.ensure_cookie(None).await;
+        let ck = self.ensure_cookie(user_cookie).await;
         let part_url = format!(
             "{}/webcast/web/partition/search/?keyword={}&aid=6383",
             self.live_base,

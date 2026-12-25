@@ -930,6 +930,15 @@ impl BilibiliAdapter {
     }
 
     pub async fn search_rooms(&self, keyword: &str, page: u32) -> PrismResult<LiveRoomPage> {
+        self.search_rooms_with_cookie(keyword, page, None).await
+    }
+
+    pub async fn search_rooms_with_cookie(
+        &self,
+        keyword: &str,
+        page: u32,
+        user_cookie: Option<&str>,
+    ) -> PrismResult<LiveRoomPage> {
         let trimmed = keyword.trim();
         if trimmed.is_empty() {
             return Ok(LiveRoomPage {
@@ -943,8 +952,9 @@ impl BilibiliAdapter {
             "{}/x/web-interface/search/type?search_type=live&cover_type=user_cover&keyword={encoded}&page={p}",
             self.api_base
         );
-        let guest = self.ensure_guest_buvid("").await;
-        let cookie = build_cookie_header("", guest.as_ref());
+        let raw_ck = user_cookie.unwrap_or("");
+        let guest = self.ensure_guest_buvid(raw_ck).await;
+        let cookie = build_cookie_header(raw_ck, guest.as_ref());
         let body = self.get_text(&url, &cookie).await?;
         parse_search_json(&body)
     }

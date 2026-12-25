@@ -457,27 +457,92 @@ impl LiveCoreClient {
         page_size: u32,
         include_nsfw: bool,
     ) -> PrismResult<LiveRoomPage> {
+        let single_page = |fut_res: PrismResult<LiveRoomPage>| -> PrismResult<LiveRoomPage> {
+            let mut out = fut_res?;
+            out.has_more = false;
+            Ok(out)
+        };
+        let empty_page = || {
+            Ok(LiveRoomPage {
+                rooms: vec![],
+                has_more: false,
+            })
+        };
         match platform.trim().to_ascii_lowercase().as_str() {
             "bilibili" => self.bilibili.fetch_popular(page, page_size).await,
             "douyu" => self.douyu.fetch_popular(page).await,
             "huya" => self.huya.fetch_popular(page).await,
-            "douyin" => self.douyin.fetch_popular().await,
-            "twitch" => self.twitch.fetch_popular(page_size).await,
-            "youtube" => self.youtube.fetch_popular().await,
-            "fc2live" => self.fc2live.fetch_popular(include_nsfw).await,
+            "douyin" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.douyin.fetch_popular().await)
+                }
+            }
+            "twitch" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.twitch.fetch_popular(page_size).await)
+                }
+            }
+            "youtube" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.youtube.fetch_popular().await)
+                }
+            }
+            "fc2live" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.fc2live.fetch_popular(include_nsfw).await)
+                }
+            }
             "picarto" => self.picarto.fetch_popular(page, include_nsfw).await,
-            "chzzk" => self.chzzk.fetch_popular(include_nsfw).await,
+            "chzzk" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.chzzk.fetch_popular(include_nsfw).await)
+                }
+            }
             "pandalive" => self.pandalive.fetch_popular(page, include_nsfw).await,
             "soop" => self.soop.fetch_popular(page, include_nsfw).await,
-            "kuaishou" => self.kuaishou.fetch_popular().await,
+            "kuaishou" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.kuaishou.fetch_popular().await)
+                }
+            }
             "yy" => self.yy.fetch_popular(page, page_size).await,
             "cc" => self.cc.fetch_popular(page, page_size).await,
-            "acfun" => self.acfun.fetch_popular(page_size).await,
+            "acfun" => self.acfun.fetch_popular(page, page_size).await,
             "missevan" => self.missevan.fetch_popular(page).await,
-            "inke" => self.inke.fetch_popular().await,
+            "inke" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.inke.fetch_popular().await)
+                }
+            }
             "kilakila" => self.kilakila.fetch_popular(page, page_size).await,
-            "xiaohongshu" => self.xiaohongshu.fetch_popular().await,
-            "weibo" => self.weibo.fetch_popular().await,
+            "xiaohongshu" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.xiaohongshu.fetch_popular().await)
+                }
+            }
+            "weibo" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.weibo.fetch_popular().await)
+                }
+            }
             "jdlive" => self.jdlive.fetch_popular(page).await,
             "kugoulive" => self.kugoulive.fetch_popular(page).await,
             "baidulive" => self.baidulive.fetch_popular(page).await,
@@ -485,13 +550,37 @@ impl LiveCoreClient {
             "looklive" => self.looklive.fetch_popular(page).await,
             "kick" => self.kick.fetch_popular(page).await,
             "niconico" => self.niconico.fetch_popular(page).await,
-            "twitcasting" => self.twitcasting.fetch_popular().await,
-            "showroom" => self.showroom.fetch_popular().await,
-            "seventeenlive" => self.seventeenlive.fetch_popular().await,
+            "twitcasting" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.twitcasting.fetch_popular().await)
+                }
+            }
+            "showroom" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.showroom.fetch_popular().await)
+                }
+            }
+            "seventeenlive" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.seventeenlive.fetch_popular().await)
+                }
+            }
             "bigo" => self.bigo.fetch_popular(page).await,
             "steambroadcast" => self.steambroadcast.fetch_popular(page).await,
             "liveme" => self.liveme.fetch_popular(page, page_size).await,
-            "tiktok" => self.tiktok.fetch_popular().await,
+            "tiktok" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.tiktok.fetch_popular().await)
+                }
+            }
             other => Err(PrismError::InvalidArgument(format!(
                 "popular feed not supported for `{other}`"
             ))),
@@ -504,7 +593,7 @@ impl LiveCoreClient {
         keyword: &str,
         page: u32,
     ) -> PrismResult<LiveRoomPage> {
-        self.search_rooms_with_policy(platform, keyword, page, false)
+        self.search_rooms_with_context(platform, keyword, page, false, None)
             .await
     }
 
@@ -515,14 +604,63 @@ impl LiveCoreClient {
         page: u32,
         include_nsfw: bool,
     ) -> PrismResult<LiveRoomPage> {
+        self.search_rooms_with_context(platform, keyword, page, include_nsfw, None)
+            .await
+    }
+
+    pub async fn search_rooms_with_context(
+        &self,
+        platform: &str,
+        keyword: &str,
+        page: u32,
+        include_nsfw: bool,
+        cookie: Option<&str>,
+    ) -> PrismResult<LiveRoomPage> {
+        let single_page = |fut_res: PrismResult<LiveRoomPage>| -> PrismResult<LiveRoomPage> {
+            let mut out = fut_res?;
+            out.has_more = false;
+            Ok(out)
+        };
+        let empty_page = || {
+            Ok(LiveRoomPage {
+                rooms: vec![],
+                has_more: false,
+            })
+        };
         match platform.trim().to_ascii_lowercase().as_str() {
-            "bilibili" => self.bilibili.search_rooms(keyword, page).await,
+            "bilibili" => {
+                self.bilibili
+                    .search_rooms_with_cookie(keyword, page, cookie)
+                    .await
+            }
             "douyu" => self.douyu.search_rooms(keyword, page).await,
             "huya" => self.huya.search_rooms(keyword, page).await,
-            "douyin" => self.douyin.search_rooms(keyword, page).await,
-            "twitch" => self.twitch.search_rooms(keyword, page).await,
-            "youtube" => self.youtube.search_rooms(keyword).await,
-            "fc2live" => self.fc2live.search_rooms(keyword, include_nsfw).await,
+            "douyin" => {
+                self.douyin
+                    .search_rooms_with_cookie(keyword, page, cookie)
+                    .await
+            }
+            "twitch" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.twitch.search_rooms(keyword, page).await)
+                }
+            }
+            "youtube" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.youtube.search_rooms(keyword).await)
+                }
+            }
+            "fc2live" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.fc2live.search_rooms(keyword, include_nsfw).await)
+                }
+            }
             "picarto" => self.picarto.search_rooms(keyword, page).await,
             "chzzk" => self.chzzk.search_rooms(keyword, page).await,
             "pandalive" => {
@@ -536,20 +674,92 @@ impl LiveCoreClient {
             "cc" => self.cc.search_rooms(keyword, page, 20).await,
             "acfun" => self.acfun.search_rooms(keyword, page).await,
             "missevan" => self.missevan.search_rooms(keyword, page).await,
-            "inke" => self.inke.search_rooms(keyword).await,
+            "inke" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.inke.search_rooms(keyword).await)
+                }
+            }
             "kilakila" => self.kilakila.search_rooms(keyword, page).await,
-            "xiaohongshu" => self.xiaohongshu.search_rooms(keyword).await,
-            "weibo" => self.weibo.search_rooms(keyword).await,
-            "jdlive" => self.jdlive.search_rooms(keyword).await,
-            "kugoulive" => self.kugoulive.search_rooms(keyword).await,
-            "baidulive" => self.baidulive.search_rooms(keyword).await,
-            "sixroom" => self.sixroom.search_rooms(keyword).await,
-            "looklive" => self.looklive.search_rooms(keyword).await,
-            "kick" => self.kick.search_rooms(keyword).await,
+            "xiaohongshu" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.xiaohongshu.search_rooms(keyword).await)
+                }
+            }
+            "weibo" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.weibo.search_rooms(keyword).await)
+                }
+            }
+            "jdlive" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.jdlive.search_rooms(keyword).await)
+                }
+            }
+            "kugoulive" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.kugoulive.search_rooms(keyword).await)
+                }
+            }
+            "baidulive" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.baidulive.search_rooms(keyword).await)
+                }
+            }
+            "sixroom" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.sixroom.search_rooms(keyword).await)
+                }
+            }
+            "looklive" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.looklive.search_rooms(keyword).await)
+                }
+            }
+            "kick" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.kick.search_rooms(keyword).await)
+                }
+            }
             "niconico" => self.niconico.search_rooms(keyword, page).await,
-            "twitcasting" => self.twitcasting.search_rooms(keyword).await,
-            "showroom" => self.showroom.search_rooms(keyword).await,
-            "seventeenlive" => self.seventeenlive.search_rooms(keyword).await,
+            "twitcasting" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.twitcasting.search_rooms(keyword).await)
+                }
+            }
+            "showroom" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.showroom.search_rooms(keyword).await)
+                }
+            }
+            "seventeenlive" => {
+                if page > 1 {
+                    empty_page()
+                } else {
+                    single_page(self.seventeenlive.search_rooms(keyword).await)
+                }
+            }
             "bigo" => self.bigo.search_rooms(keyword, page).await,
             "steambroadcast" => self.steambroadcast.search_rooms(keyword, page).await,
             "liveme" => self.liveme.search_rooms(keyword, page).await,

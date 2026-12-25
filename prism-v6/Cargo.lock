@@ -1136,6 +1136,7 @@ name = "prism-ffi"
 version = "6.0.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "hex",
  "parking_lot",
  "prism-core",

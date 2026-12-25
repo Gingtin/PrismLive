@@ -37,6 +37,8 @@ pub struct FollowSummary {
     pub room_id: String,
     pub creator_name: String,
     pub title: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
     pub domain: ContentDomain,
     pub aspect: AspectProfile,
     pub content_rating: ContentRating,
@@ -794,7 +796,8 @@ impl PrismStore {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT platform_id, room_id, creator_name, title, domain_json, aspect_json,
-                            content_rating_json, custom_space_id, followed_at_ms
+                            content_rating_json, custom_space_id, followed_at_ms,
+                            json_extract(metadata_json, '$.cover_url')
                      FROM follows
                      WHERE (?1 IS NULL OR custom_space_id = ?1)
                        AND (?2 IS NULL OR followed_at_ms < ?2
@@ -817,6 +820,7 @@ impl PrismStore {
                             row.get::<_, String>(6)?,
                             row.get::<_, Option<String>>(7)?,
                             row.get::<_, i64>(8)?,
+                            row.get::<_, Option<String>>(9)?,
                         ))
                     },
                 )
@@ -837,6 +841,7 @@ impl PrismStore {
                     rating_json,
                     space_id,
                     followed_at_ms,
+                    cover_url,
                 ) = row.map_err(db_err)?;
                 let key = format!("{platform_id}:{room_id}");
                 last_seen = Some(PageCursor {
@@ -858,6 +863,7 @@ impl PrismStore {
                     room_id,
                     creator_name,
                     title,
+                    cover_url: cover_url.filter(|u| !u.trim().is_empty()),
                     domain: serde_json::from_str(&domain_json).map_err(json_err)?,
                     aspect: serde_json::from_str(&aspect_json).map_err(json_err)?,
                     content_rating,
