@@ -3,7 +3,7 @@ name: Prism v6 Android arm64 Build
 on:
   workflow_dispatch:
   push:
-    branches: [ ai/v6-backend-ui ]
+    branches: [ master ]
     paths:
       - 'prism-v6/**'
       - 'third_party/media_kit/**'
