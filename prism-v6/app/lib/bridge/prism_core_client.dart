@@ -634,6 +634,10 @@ abstract class PrismCoreClient {
   });
   Future<List<LocalProxyCandidateDto>> probeLocalProxies();
   Future<List<ProxySubscriptionNodeDto>> parseProxySubscription(String raw);
+  Future<List<ProxySubscriptionNodeDto>> fetchProxySubscription(
+    String url, {
+    String? requestId,
+  });
   Future<List<ProxySubscriptionNodeDto>> probeProxyNodes(
     List<ProxySubscriptionNodeDto> nodes, {
     int timeoutMs = 1800,
@@ -928,6 +932,9 @@ abstract class PrismCoreClient {
     String? profileId,
   });
   Future<AuthChallengeDto> getAuthChallenge(String platformId, String reason);
+  Future<MutationAckDto> setAppSecret(String key, String value);
+  Future<String?> getAppSecret(String key);
+  Future<bool> deleteAppSecret(String key);
 
   // --- Utilities & Scene Presets ---
   Future<({String platformId, String roomId})?> resolveLiveInput(String raw);
@@ -1084,6 +1091,36 @@ class StubPrismCoreClient implements PrismCoreClient {
     }
     return nodes;
   }
+
+  @override
+  Future<List<ProxySubscriptionNodeDto>> fetchProxySubscription(
+    String url, {
+    String? requestId,
+  }) async => const [];
+
+  final Map<String, String> _appSecrets = <String, String>{};
+
+  @override
+  Future<MutationAckDto> setAppSecret(String key, String value) async {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      _appSecrets.remove(key);
+    } else {
+      _appSecrets[key] = trimmed;
+    }
+    return MutationAckDto(
+      id: key,
+      ok: true,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
+  Future<String?> getAppSecret(String key) async => _appSecrets[key];
+
+  @override
+  Future<bool> deleteAppSecret(String key) async =>
+      _appSecrets.remove(key) != null;
 
   @override
   Future<List<ProxySubscriptionNodeDto>> probeProxyNodes(

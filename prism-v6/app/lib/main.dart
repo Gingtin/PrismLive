@@ -59,6 +59,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
   String? _vaultWarning;
   bool _bootstrapping = true;
   bool _nativeConnected = false;
+  bool _vaultReady = false;
   PrismUiPreferences _prefs = const PrismUiPreferences();
   late bool _enablePreviewSeed =
       widget.enablePreviewSeed ??
@@ -116,6 +117,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
       final filesDir = await PrismPlatformBridge.getAppFilesDir();
       final ver = await ffiClient.initCore();
       String? vaultWarning;
+      var vaultReady = false;
       if (filesDir != null && filesDir.isNotEmpty) {
         final dbPath = '$filesDir${Platform.pathSeparator}prism_v6.sqlite';
         ffiClient.configureDatabasePath(dbPath);
@@ -125,6 +127,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
           );
           if (keyHex != null && keyHex.length == 64) {
             await ffiClient.configureAuthVault(dbPath, keyHex);
+            vaultReady = true;
           } else {
             vaultWarning = '系统安全密钥不可用，账号通行证保险库未启用';
           }
@@ -132,7 +135,27 @@ class _PrismLiveAppState extends State<PrismLiveApp>
           vaultWarning = '通行证保险库初始化警告：$vaultErr';
         }
       }
-      final prefs = await PrismUiPreferences.load(filesDir);
+      var prefs = await PrismUiPreferences.load(filesDir);
+      if (vaultReady) {
+        try {
+          final legacyKey = prefs.translation.cloudApiKey.trim();
+          if (legacyKey.isNotEmpty) {
+            await ffiClient.setAppSecret('translate_cloud_api_key', legacyKey);
+            await prefs.save(filesDir, stripSecrets: true);
+          } else {
+            final vaultKey = await ffiClient.getAppSecret(
+              'translate_cloud_api_key',
+            );
+            if (vaultKey != null && vaultKey.isNotEmpty) {
+              prefs = prefs.copyWith(
+                translation: prefs.translation.copyWith(cloudApiKey: vaultKey),
+              );
+            }
+          }
+        } on Object catch (secErr) {
+          debugPrint('Failed to sync translation secret with vault: $secErr');
+        }
+      }
       try {
         final savedPolicy = await ffiClient.getContentFilterPolicy();
         final syncedPolicy = (prefs.isTvMode && !savedPolicy.tvSafeLock)
@@ -175,6 +198,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
             ? ThemeMode.light
             : ThemeMode.dark;
         _nativeConnected = true;
+        _vaultReady = vaultReady;
         _bootstrapping = false;
         _bootstrapError = null;
         _vaultWarning = vaultWarning;
@@ -225,7 +249,7 @@ class _PrismLiveAppState extends State<PrismLiveApp>
           : ThemeMode.dark;
     });
     if (!_isWidgetTest || _appFilesDir != null) {
-      unawaited(next.save(_appFilesDir));
+      unawaited(next.save(_appFilesDir, stripSecrets: _vaultReady));
     }
   }
 

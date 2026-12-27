@@ -196,6 +196,13 @@ class MediaKitVideoEngine implements PrismVideoEngine {
 
   bool get _isAndroid => _policy.platform == DecoderPlatform.android;
 
+  /// Clears the last observed playback/transport error before initiating recovery.
+  void clearLastError() {
+    if (!_disposed) {
+      lastError.value = null;
+    }
+  }
+
   void _bindStreams() {
     final s = player.stream;
     _subscriptions
@@ -233,6 +240,9 @@ class MediaKitVideoEngine implements PrismVideoEngine {
             debugPrint(msg);
             if (isHardwareDecoderFailureLog(log.text) && !_softwareActive) {
               decoderFailure.value = log.text.trim();
+            } else if ((lvl == 'fatal' || lvl == 'error') &&
+                isTransportOrHttpErrorLog(log.text)) {
+              lastError.value = log.text.trim();
             } else if (lvl == 'fatal' && videoSize.value == null) {
               lastError.value = log.text.trim();
             }

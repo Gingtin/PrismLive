@@ -138,6 +138,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   int _chatSeq = 1;
   final Set<int> _translatingSeqs = <int>{};
   int _transportRecoveryAttempts = 0;
+  DateTime? _lastTransportRecoveryAt;
+  bool _missingPackHintShown = false;
 
   final List<DanmakuItem> _pendingDanmaku = <DanmakuItem>[];
   final ValueNotifier<
@@ -496,29 +498,52 @@ class _PlayerScreenState extends State<PlayerScreen> {
     void onError() {
       if (!mounted || epoch != _connectEpoch) return;
       final err = engine.lastError.value;
-      if (err == null || _firstFrameReady) return;
+      if (err == null) return;
       if (isTransportOrHttpErrorLog(err) &&
           !isHardwareDecoderFailureLog(err) &&
-          _transportRecoveryAttempts < 2 &&
           _currentItem.platformId != 'local_recording' &&
           _useLiveBackend) {
-        _transportRecoveryAttempts++;
-        _frameWatchdog?.cancel();
-        setState(() {
-          _connecting = true;
-          _playbackError = null;
-          _statusLabel = '流链接失效或网络波动，正在刷新签名线路…';
-        });
-        unawaited(
-          _connectLiveSession(
-            isRetry: true,
-            qualityIdOverride: _appliedQualityId.isNotEmpty
-                ? _appliedQualityId
-                : null,
-          ),
-        );
-        return;
+        final now = DateTime.now();
+        if (_firstFrameReady &&
+            _lastTransportRecoveryAt != null &&
+            now.difference(_lastTransportRecoveryAt!) >=
+                const Duration(seconds: 30)) {
+          _transportRecoveryAttempts = 0;
+        }
+        if (_transportRecoveryAttempts < 2) {
+          final wasPlaying = _firstFrameReady;
+          _transportRecoveryAttempts++;
+          _lastTransportRecoveryAt = now;
+          engine.clearLastError();
+          _frameWatchdog?.cancel();
+          setState(() {
+            _connecting = true;
+            _playbackError = null;
+            _statusLabel = wasPlaying
+                ? '播放中断或签名过期，正在自动续签重连…'
+                : '流链接失效或网络波动，正在刷新签名线路…';
+          });
+          unawaited(
+            _connectLiveSession(
+              isRetry: true,
+              qualityIdOverride: _appliedQualityId.isNotEmpty
+                  ? _appliedQualityId
+                  : null,
+            ),
+          );
+          return;
+        }
+        if (_firstFrameReady) {
+          _frameWatchdog?.cancel();
+          setState(() {
+            _connecting = false;
+            _statusLabel = null;
+            _playbackError = '流连接已断开，请点击重试或切换线路';
+          });
+          return;
+        }
       }
+      if (_firstFrameReady) return;
       if (!engine.isUsingSoftwareDecoder && !_softFallbackAttempted) {
         unawaited(_triggerSoftwareFallback(engine, epoch));
       } else {
@@ -1025,6 +1050,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _pinnedSuperChatsNotifier.value = const [];
       _translatingSeqs.clear();
       _transportRecoveryAttempts = 0;
+      _lastTransportRecoveryAt = null;
+      _missingPackHintShown = false;
       _danmakuState = _DanmakuConnState.idle;
       _danmakuError = null;
       _playbackError = null;
@@ -1424,6 +1451,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
           pressedScale: 0.92,
           onTap: () {
             final next = tr.copyWith(enabled: !tr.enabled);
+            if (next.enabled) {
+              _missingPackHintShown = false;
+            }
             widget.onUiPreferencesChanged?.call(
               widget.uiPreferences.copyWith(translation: next),
             );
@@ -1482,8 +1512,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
         text,
         prefs: trPrefs,
         platformId: platformId,
+        proxyUrl: widget.uiPreferences.effectiveProxyUrl(),
       );
-      if (!mounted || epoch != _connectEpoch || res == null) return;
+      if (!mounted || epoch != _connectEpoch) return;
+      if (res == null) {
+        final errMsg = _translator.telemetry.value.lastError ?? '';
+        if (!_missingPackHintShown &&
+            (errMsg.contains('MODEL_MISSING') || errMsg.contains('语言包'))) {
+          _missingPackHintShown = true;
+          _controller.showFeedbackToast('未安装离线语言包 · 请前往设置下载或配置云端 BYOK');
+        }
+        return;
+      }
       final curFeed = _liveChatFeedNotifier.value;
       final feedIdx = curFeed.indexWhere((e) => e.seq == seq);
       if (feedIdx >= 0) {
@@ -3991,6 +4031,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         fontFeatures: PrismTheme.tabularFeatures,
                       ),
                     ),
+                    const SizedBox(width: 7),
+                    _buildProxyRoutePill(darkGlass: false),
                   ],
                 ),
               ),
@@ -4077,6 +4119,54 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     icon: Icons.grid_view_rounded,
                     onTap: () =>
                         setState(() => _mode = StageLayoutMode.director),
+                  ),
+                  const SizedBox(height: 12),
+                  ExpressivePressable(
+                    pressedScale: 0.90,
+                    onTap: () {
+                      final tr = widget.uiPreferences.translation;
+                      final next = tr.copyWith(enabled: !tr.enabled);
+                      if (next.enabled) {
+                        _missingPackHintShown = false;
+                      }
+                      widget.onUiPreferencesChanged?.call(
+                        widget.uiPreferences.copyWith(translation: next),
+                      );
+                      _controller.showFeedbackToast(
+                        next.enabled ? '已开启实时翻译' : '已关闭实时翻译',
+                      );
+                    },
+                    onLongPress: () {
+                      final tr = widget.uiPreferences.translation;
+                      final next = tr.copyWith(targetOnTop: !tr.targetOnTop);
+                      widget.onUiPreferencesChanged?.call(
+                        widget.uiPreferences.copyWith(translation: next),
+                      );
+                      _controller.showFeedbackToast(
+                        next.targetOnTop ? '双语顺序：译文在上' : '双语顺序：原文在上',
+                      );
+                    },
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: widget.uiPreferences.translation.enabled
+                            ? Colors.white
+                            : Colors.black.withValues(alpha: 0.50),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.16),
+                        ),
+                      ),
+                      child: Icon(
+                        Icons.translate_rounded,
+                        size: 20,
+                        color: widget.uiPreferences.translation.enabled
+                            ? Colors.black
+                            : Colors.white,
+                      ),
+                    ),
                   ),
                   const SizedBox(height: 12),
                   _StageRoundAction(

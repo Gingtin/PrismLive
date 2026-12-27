@@ -127,23 +127,57 @@ class MethodChannelOfflineTranslateBackend implements OfflineTranslateBackend {
   }
 }
 
+class _AsyncSemaphore {
+  _AsyncSemaphore(this._maxConcurrent);
+
+  final int _maxConcurrent;
+  int _active = 0;
+  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    if (_active >= _maxConcurrent) {
+      final gate = Completer<void>();
+      _waiters.addLast(gate);
+      await gate.future;
+    }
+    _active++;
+    try {
+      return await action();
+    } finally {
+      _active--;
+      if (_waiters.isNotEmpty) {
+        _waiters.removeFirst().complete();
+      }
+    }
+  }
+}
+
 /// Low-latency live danmaku/chat/SuperChat translation engine combining:
-/// 1. 0ms livestream slang fast-path (50+ EN/JA/KO terms)
+/// 1. 0ms livestream slang fast-path (50+ EN/JA/KO terms with punctuation stripping)
 /// 2. 4,096-entry LRU cache
-/// 3. `!command`, URL, pure-number, and same-language skip rules
-/// 4. Android on-device ML Kit offline neural engine (~20ms warm inference)
-/// 5. Cloud BYOK fallback (DeepSeek / OpenAI / DeepL / local llama-server)
+/// 3. In-flight request coalescing & bounded concurrency (max 4 parallel calls)
+/// 4. `!command`, URL, pure-number, and same-language skip rules
+/// 5. Android on-device ML Kit offline neural engine (~20ms warm inference)
+/// 6. Cloud BYOK fallback with persistent pooled `HttpClient` honoring proxy settings
 class LiveTranslationService {
-  LiveTranslationService({OfflineTranslateBackend? offlineBackend})
-    : offline = offlineBackend ?? MethodChannelOfflineTranslateBackend();
+  LiveTranslationService({
+    OfflineTranslateBackend? offlineBackend,
+    int maxConcurrent = 4,
+  }) : offline = offlineBackend ?? MethodChannelOfflineTranslateBackend(),
+       _semaphore = _AsyncSemaphore(maxConcurrent.clamp(1, 16));
 
   final OfflineTranslateBackend offline;
+  final _AsyncSemaphore _semaphore;
   final ValueNotifier<TranslationTelemetry> telemetry =
       ValueNotifier<TranslationTelemetry>(const TranslationTelemetry());
 
   static const int _maxCacheEntries = 4096;
   final LinkedHashMap<String, String> _lruCache =
       LinkedHashMap<String, String>();
+  final Map<String, Future<LiveTranslationResult?>> _inFlight =
+      <String, Future<LiveTranslationResult?>>{};
+  HttpClient? _httpClient;
+  String? _httpClientProxy;
 
   static const Map<String, String> _zhSlangFastPath = {
     'gg': '打得好',
@@ -303,6 +337,13 @@ class LiveTranslationService {
     }
   }
 
+  static final RegExp _slangEdgePunctRe = RegExp(
+    r'''^[\s!！?？.,。，~～]+|[\s!！?？.,。，~～]+$''',
+  );
+
+  static String _normalizeSlangKey(String raw) =>
+      raw.trim().replaceAll(_slangEdgePunctRe, '').toLowerCase();
+
   /// Synchronous 0ms lookup against LRU cache and livestream slang fast-path.
   String? translateSyncIfCached(String raw, TranslationPreferences prefs) {
     final t = raw.trim();
@@ -310,7 +351,9 @@ class LiveTranslationService {
     final cached = _cacheGet(_cacheKey(t, prefs.targetLang));
     if (cached != null) return cached;
     if (prefs.targetLang == 'zh') {
-      final slang = _zhSlangFastPath[t.toLowerCase()];
+      final slang =
+          _zhSlangFastPath[t.toLowerCase()] ??
+          _zhSlangFastPath[_normalizeSlangKey(t)];
       if (slang != null) return slang;
     }
     return null;
@@ -334,9 +377,12 @@ class LiveTranslationService {
     String raw, {
     required TranslationPreferences prefs,
     String platformId = '',
-  }) async {
+    String? proxyUrl,
+  }) {
     final text = raw.trim();
-    if (shouldSkipTranslation(text, prefs.targetLang)) return null;
+    if (shouldSkipTranslation(text, prefs.targetLang)) {
+      return Future<LiveTranslationResult?>.value(null);
+    }
 
     final cKey = _cacheKey(text, prefs.targetLang);
     final cached = _cacheGet(cKey);
@@ -348,16 +394,20 @@ class LiveTranslationService {
         lastLatencyMs: 0,
         cacheHits: telemetry.value.cacheHits + 1,
       );
-      return LiveTranslationResult(
-        translated: cached,
-        latencyMs: 0,
-        engineLabel: 'LRU 缓存',
-        fromCache: true,
+      return Future<LiveTranslationResult?>.value(
+        LiveTranslationResult(
+          translated: cached,
+          latencyMs: 0,
+          engineLabel: 'LRU 缓存',
+          fromCache: true,
+        ),
       );
     }
 
     if (prefs.targetLang == 'zh') {
-      final slang = _zhSlangFastPath[text.toLowerCase()];
+      final slang =
+          _zhSlangFastPath[text.toLowerCase()] ??
+          _zhSlangFastPath[_normalizeSlangKey(text)];
       if (slang != null) {
         _cachePut(cKey, slang);
         telemetry.value = TranslationTelemetry(
@@ -365,11 +415,13 @@ class LiveTranslationService {
           lastLatencyMs: 0,
           cacheHits: telemetry.value.cacheHits + 1,
         );
-        return LiveTranslationResult(
-          translated: slang,
-          latencyMs: 0,
-          engineLabel: '俚语快路径',
-          fromSlangFastPath: true,
+        return Future<LiveTranslationResult?>.value(
+          LiveTranslationResult(
+            translated: slang,
+            latencyMs: 0,
+            engineLabel: '俚语快路径',
+            fromSlangFastPath: true,
+          ),
         );
       }
     }
@@ -379,8 +431,39 @@ class LiveTranslationService {
       platformId: platformId,
       configuredSource: prefs.sourceLang,
     );
-    if (src == prefs.targetLang) return null;
+    if (src == prefs.targetLang) {
+      return Future<LiveTranslationResult?>.value(null);
+    }
 
+    final existing = _inFlight[cKey];
+    if (existing != null) {
+      return existing;
+    }
+
+    final future = _semaphore
+        .run(
+          () => _translateMiss(
+            text: text,
+            cKey: cKey,
+            src: src,
+            prefs: prefs,
+            proxyUrl: proxyUrl,
+          ),
+        )
+        .whenComplete(() {
+          _inFlight.remove(cKey);
+        });
+    _inFlight[cKey] = future;
+    return future;
+  }
+
+  Future<LiveTranslationResult?> _translateMiss({
+    required String text,
+    required String cKey,
+    required String src,
+    required TranslationPreferences prefs,
+    String? proxyUrl,
+  }) async {
     final tryOffline =
         prefs.engine == 'offline_mlkit' || prefs.engine == 'auto';
     final tryCloud = prefs.engine == 'cloud_byok' || prefs.engine == 'auto';
@@ -423,7 +506,12 @@ class LiveTranslationService {
     if (tryCloud && canUseCloud) {
       final sw = Stopwatch()..start();
       try {
-        final out = await _translateViaCloudByok(text, src, prefs);
+        final out = await _translateViaCloudByok(
+          text,
+          src,
+          prefs,
+          proxyUrl: proxyUrl,
+        );
         sw.stop();
         if (out.isNotEmpty) {
           _cachePut(cKey, out);
@@ -458,81 +546,116 @@ class LiveTranslationService {
     return null;
   }
 
+  HttpClient _getPooledHttpClient(String? proxyUrl) {
+    final normProxy = proxyUrl?.trim() ?? '';
+    if (_httpClient != null && _httpClientProxy == normProxy) {
+      return _httpClient!;
+    }
+    _httpClient?.close(force: true);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 6)
+      ..idleTimeout = const Duration(seconds: 60)
+      ..maxConnectionsPerHost = 4;
+    String? proxyDirective;
+    if (normProxy.isNotEmpty) {
+      final parsed = Uri.tryParse(normProxy);
+      final scheme = parsed?.scheme.toLowerCase() ?? '';
+      if (parsed != null &&
+          parsed.host.isNotEmpty &&
+          (scheme == 'http' || scheme == 'https')) {
+        final port = parsed.hasPort
+            ? parsed.port
+            : (scheme == 'https' ? 443 : 80);
+        proxyDirective = 'PROXY ${parsed.host}:$port';
+      }
+    }
+    client.findProxy = (uri) {
+      final host = uri.host.toLowerCase();
+      if (host == '127.0.0.1' || host == 'localhost' || host == '::1') {
+        return 'DIRECT';
+      }
+      return proxyDirective ?? 'DIRECT';
+    };
+    _httpClient = client;
+    _httpClientProxy = normProxy;
+    return client;
+  }
+
   Future<String> _translateViaCloudByok(
     String text,
     String srcLang,
-    TranslationPreferences prefs,
-  ) async {
+    TranslationPreferences prefs, {
+    String? proxyUrl,
+  }) async {
     final uri = Uri.parse(prefs.cloudEndpoint.trim());
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
-    try {
-      final req = await client.postUrl(uri);
-      req.headers.contentType = ContentType.json;
-      final apiKey = prefs.cloudApiKey.trim();
-      if (prefs.cloudPreset == 'deepl') {
-        if (apiKey.isNotEmpty) {
-          req.headers.set('Authorization', 'DeepL-Auth-Key $apiKey');
-        }
-        req.write(
-          jsonEncode({
-            'text': [text],
-            'target_lang': prefs.targetLang.toUpperCase(),
-          }),
-        );
-      } else {
-        if (apiKey.isNotEmpty) {
-          req.headers.set('Authorization', 'Bearer $apiKey');
-        }
-        final targetLabel = switch (prefs.targetLang) {
-          'zh' => 'Simplified Chinese',
-          'ja' => 'Japanese',
-          'en' => 'English',
-          _ => prefs.targetLang,
-        };
-        req.write(
-          jsonEncode({
-            'model': prefs.cloudModel.trim().isEmpty
-                ? 'deepseek-chat'
-                : prefs.cloudModel.trim(),
-            'temperature': 0.1,
-            'messages': [
-              {
-                'role': 'system',
-                'content':
-                    'Translate live stream chat from $srcLang to $targetLabel. Output ONLY the concise translation.',
-              },
-              {'role': 'user', 'content': text},
-            ],
-          }),
-        );
+    final client = _getPooledHttpClient(proxyUrl);
+    final req = await client.postUrl(uri);
+    req.headers.contentType = ContentType.json;
+    final apiKey = prefs.cloudApiKey.trim();
+    if (prefs.cloudPreset == 'deepl') {
+      if (apiKey.isNotEmpty) {
+        req.headers.set('Authorization', 'DeepL-Auth-Key $apiKey');
       }
-      final resp = await req.close().timeout(const Duration(seconds: 8));
-      final body = await resp.transform(utf8.decoder).join();
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        throw HttpException('HTTP ${resp.statusCode}: $body');
+      req.write(
+        jsonEncode({
+          'text': [text],
+          'target_lang': prefs.targetLang.toUpperCase(),
+        }),
+      );
+    } else {
+      if (apiKey.isNotEmpty) {
+        req.headers.set('Authorization', 'Bearer $apiKey');
       }
-      final decoded = jsonDecode(body);
-      if (prefs.cloudPreset == 'deepl' && decoded is Map) {
-        final list = decoded['translations'];
-        if (list is List && list.isNotEmpty && list.first is Map) {
-          return (list.first as Map)['text']?.toString().trim() ?? '';
-        }
-      } else if (decoded is Map) {
-        final choices = decoded['choices'];
-        if (choices is List && choices.isNotEmpty && choices.first is Map) {
-          final msg = (choices.first as Map)['message'];
-          if (msg is Map) {
-            return msg['content']?.toString().trim() ?? '';
-          }
-        }
-      }
-      return '';
-    } finally {
-      client.close(force: true);
+      final targetLabel = switch (prefs.targetLang) {
+        'zh' => 'Simplified Chinese',
+        'ja' => 'Japanese',
+        'en' => 'English',
+        _ => prefs.targetLang,
+      };
+      req.write(
+        jsonEncode({
+          'model': prefs.cloudModel.trim().isEmpty
+              ? 'deepseek-chat'
+              : prefs.cloudModel.trim(),
+          'temperature': 0.1,
+          'messages': [
+            {
+              'role': 'system',
+              'content':
+                  'Translate live stream chat from $srcLang to $targetLabel. Output ONLY the concise translation.',
+            },
+            {'role': 'user', 'content': text},
+          ],
+        }),
+      );
     }
+    final resp = await req.close().timeout(const Duration(seconds: 8));
+    final body = await resp.transform(utf8.decoder).join();
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw HttpException('HTTP ${resp.statusCode}: $body');
+    }
+    final decoded = jsonDecode(body);
+    if (prefs.cloudPreset == 'deepl' && decoded is Map) {
+      final list = decoded['translations'];
+      if (list is List && list.isNotEmpty && list.first is Map) {
+        return (list.first as Map)['text']?.toString().trim() ?? '';
+      }
+    } else if (decoded is Map) {
+      final choices = decoded['choices'];
+      if (choices is List && choices.isNotEmpty && choices.first is Map) {
+        final msg = (choices.first as Map)['message'];
+        if (msg is Map) {
+          return msg['content']?.toString().trim() ?? '';
+        }
+      }
+    }
+    return '';
   }
 
   void dispose() {
+    _httpClient?.close(force: true);
+    _httpClient = null;
+    _httpClientProxy = null;
     telemetry.dispose();
   }
 }

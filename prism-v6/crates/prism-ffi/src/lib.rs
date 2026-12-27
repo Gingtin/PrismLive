@@ -356,6 +356,15 @@ fn current_iptv_client(lc: &CoreLifecycle) -> Arc<StealthTlsClient> {
     Arc::clone(&lc.iptv_client.read())
 }
 
+fn current_proxy_config(lc: &CoreLifecycle) -> ProxyConfig {
+    ProxyConfig {
+        default_proxy: lc.current_proxy.read().clone(),
+        routing_mode: *lc.current_routing_mode.read(),
+        outbound_policy: OutboundPolicy::StrictSsrf,
+        ..ProxyConfig::default()
+    }
+}
+
 fn emit_event(lc: &CoreLifecycle, event: AppEvent) {
     lc.event_ring.lock().push(event.clone());
     let _ = lc.event_tx.send(event);
@@ -1488,9 +1497,9 @@ pub fn stream_session_danmaku_connect(
         }
     };
     let parent_cancel = lc.foreground_token.lock().clone();
-    let handle = LiveDanmakuHandle::spawn(
+    let handle = LiveDanmakuHandle::spawn_with_proxy(
         endpoint,
-        OutboundPolicy::StrictSsrf,
+        current_proxy_config(lc),
         parent_cancel,
         chat_cap,
         priority_cap,
@@ -1565,9 +1574,9 @@ pub fn danmaku_connect_live(
     ));
     let endpoint = handle_auth_error(platform, used_vault, endpoint_res)?;
     let parent_cancel = lc.foreground_token.lock().clone();
-    let handle = LiveDanmakuHandle::spawn(
+    let handle = LiveDanmakuHandle::spawn_with_proxy(
         endpoint,
-        OutboundPolicy::StrictSsrf,
+        current_proxy_config(lc),
         parent_cancel,
         chat_cap,
         priority_cap,
@@ -2237,6 +2246,46 @@ pub async fn auth_delete_session_async(
     })
 }
 
+/// Encrypts and persists an app secret (strictly isolated under `app_secret:`)
+/// inside the XChaCha20-Poly1305 SQLite vault; empty values delete the secret.
+pub async fn vault_set_app_secret_async(
+    key: String,
+    value: String,
+) -> Result<MutationAck, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let ack_id = key.trim().to_string();
+    lc.runtime
+        .spawn_blocking(move || require_session_manager()?.set_app_secret(&key, &value))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)?;
+    Ok(MutationAck {
+        id: ack_id,
+        ok: true,
+        updated_at_ms: now_epoch_ms(),
+    })
+}
+
+/// Reads and decrypts an app secret isolated under `app_secret:` from the vault.
+pub async fn vault_get_app_secret_async(key: String) -> Result<Option<String>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || require_session_manager()?.get_app_secret(&key))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+/// Deletes an app secret isolated under `app_secret:` from the vault.
+pub async fn vault_delete_app_secret_async(key: String) -> Result<bool, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || require_session_manager()?.delete_app_secret(&key))
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
 pub async fn auth_list_sessions_async() -> Result<Vec<AccountSessionMeta>, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
     lc.runtime
@@ -2518,9 +2567,9 @@ pub async fn danmaku_connect_live_async(
         let endpoint =
             handle_auth_error(&platform, used_vault, endpoint_res).map_err(AppError::from)?;
         let parent_cancel = lc.foreground_token.lock().clone();
-        let handle = LiveDanmakuHandle::spawn(
+        let handle = LiveDanmakuHandle::spawn_with_proxy(
             endpoint,
-            OutboundPolicy::StrictSsrf,
+            current_proxy_config(lc),
             parent_cancel,
             chat_cap,
             priority_cap,
@@ -3023,6 +3072,76 @@ async fn tcp_probe_ms(host: &str, port: u16, timeout_ms: u64) -> Option<u32> {
     }
 }
 
+/// Resolves `host:port` through `prism_net::ssrf::resolve_and_validate_host` and dials
+/// the validated `SocketAddr` directly so DNS rebinding and private/metadata IPs are blocked.
+async fn tcp_probe_safe_ms(
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+    policy: OutboundPolicy,
+) -> Option<u32> {
+    let budget = Duration::from_millis(timeout_ms);
+    let start = std::time::Instant::now();
+    let addrs = tokio::time::timeout(
+        budget,
+        prism_net::resolve_and_validate_host(host, port, policy),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let target = *addrs.first()?;
+    let remaining = budget.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return None;
+    }
+    match tokio::time::timeout(remaining, tokio::net::TcpStream::connect(target)).await {
+        Ok(Ok(_stream)) => {
+            let ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            Some(ms.max(1))
+        }
+        _ => None,
+    }
+}
+
+/// Fetches a remote proxy subscription URL through the configured `StrictSsrf`
+/// Rust TLS client (honoring active proxy routing & cancellation) and parses nodes.
+pub async fn fetch_proxy_subscription_async(
+    request_id: Option<String>,
+    url: String,
+) -> Result<Vec<ProxySubscriptionNode>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let (token, _guard) = register_request(lc, request_id.as_deref());
+    let client = current_iptv_client(lc);
+    run_cancellable(&token, async move {
+        let resp = client
+            .send_request_full(
+                Method::GET,
+                url.trim(),
+                &HashMap::new(),
+                None,
+                "subscription",
+                NetworkMode::ProxyRecommended,
+            )
+            .await
+            .map_err(|e| match e {
+                prism_net::tls_client::TlsClientError::SecurityPolicy(m) => {
+                    AppError::SecurityPolicy(m)
+                }
+                other => AppError::Network(other.to_string()),
+            })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(AppError::Network(format!(
+                "subscription HTTP {}",
+                resp.status
+            )));
+        }
+        let body = String::from_utf8(resp.body.to_vec())
+            .map_err(|e| AppError::Validation(format!("subscription not valid UTF-8: {e}")))?;
+        Ok(parse_proxy_subscription(&body))
+    })
+    .await
+}
+
 /// Concurrently probes well-known local proxy client ports on `127.0.0.1`
 /// (`v2rayNG`, `Clash/Mihomo`, `sing-box`) and optional Clash controller API ports.
 pub async fn probe_local_proxies_async() -> Result<Vec<LocalProxyCandidate>, AppError> {
@@ -3427,12 +3546,13 @@ pub async fn probe_proxy_nodes_async(
                 node.rtt_ms = None;
                 return node;
             };
-            let host_low = node.host.trim().to_ascii_lowercase();
-            if host_low.is_empty() || host_low == "localhost" || host_low.starts_with("127.") {
-                node.rtt_ms = None;
-                return node;
-            }
-            node.rtt_ms = tcp_probe_ms(&node.host, node.port, bounded_timeout).await;
+            node.rtt_ms = tcp_probe_safe_ms(
+                &node.host,
+                node.port,
+                bounded_timeout,
+                OutboundPolicy::StrictSsrf,
+            )
+            .await;
             node
         });
     }
@@ -4274,6 +4394,83 @@ pub(crate) mod tests {
         );
         assert_eq!(sub_sb["ok"], true);
         assert_eq!(sub_sb["data"][0]["name"], "SG-01");
+
+        // 2c. probe_proxy_nodes rejects loopback, IPv6 ::1, metadata, and RFC1918 targets via StrictSsrf
+        let probe_blocked = rpc_call(
+            "probe_proxy_nodes",
+            serde_json::json!({
+                "timeout_ms": 400,
+                "nodes": [
+                    { "name": "v6", "protocol": "vless", "host": "::1", "port": 443, "raw_uri": "vless://[::1]:443" },
+                    { "name": "meta", "protocol": "vless", "host": "169.254.169.254", "port": 80, "raw_uri": "vless://169.254.169.254:80" },
+                    { "name": "lan1", "protocol": "vless", "host": "192.168.1.1", "port": 443, "raw_uri": "vless://192.168.1.1:443" },
+                    { "name": "lan2", "protocol": "vless", "host": "10.0.0.1", "port": 443, "raw_uri": "vless://10.0.0.1:443" },
+                    { "name": "lh", "protocol": "vless", "host": "localhost", "port": 443, "raw_uri": "vless://localhost:443" },
+                    { "name": "lo", "protocol": "vless", "host": "127.0.0.1", "port": 443, "raw_uri": "vless://127.0.0.1:443" }
+                ]
+            }),
+        );
+        assert_eq!(probe_blocked["ok"], true);
+        for item in probe_blocked["data"].as_array().unwrap() {
+            assert!(
+                item["rtt_ms"].is_null(),
+                "expected blocked node rtt_ms to be null: {item}"
+            );
+        }
+
+        // 2d. fetch_proxy_subscription enforces StrictSsrf against loopback URL
+        let fetch_blocked = rpc_call(
+            "fetch_proxy_subscription",
+            serde_json::json!({ "url": "http://127.0.0.1:9/sub" }),
+        );
+        assert_eq!(fetch_blocked["ok"], false);
+        assert_eq!(fetch_blocked["error"]["code"], "security_policy");
+
+        // 2e. Encrypted app_secret roundtrip + invalid key rejection + exclusion from list_sessions
+        let vault_key = "11".repeat(32);
+        let cfg_vault = rpc_call(
+            "auth_configure_vault",
+            serde_json::json!({ "db_path": db_str, "master_key_hex": vault_key }),
+        );
+        assert_eq!(cfg_vault["ok"], true);
+        let set_bad = rpc_call(
+            "vault_set_app_secret",
+            serde_json::json!({ "key": "bad:key!", "value": "secret" }),
+        );
+        assert_eq!(set_bad["ok"], false);
+        let set_ok = rpc_call(
+            "vault_set_app_secret",
+            serde_json::json!({ "key": "translate_cloud_api_key", "value": "tok_test_value_123" }),
+        );
+        assert_eq!(set_ok["ok"], true);
+        let get_ok = rpc_call(
+            "vault_get_app_secret",
+            serde_json::json!({ "key": "translate_cloud_api_key" }),
+        );
+        assert_eq!(get_ok["ok"], true);
+        assert_eq!(get_ok["data"], "tok_test_value_123");
+        let sessions = rpc_call("auth_list_sessions", serde_json::json!({}));
+        assert_eq!(sessions["ok"], true);
+        assert!(sessions["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| !s["account_key"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("app_secret:")));
+        let del_ok = rpc_call(
+            "vault_delete_app_secret",
+            serde_json::json!({ "key": "translate_cloud_api_key" }),
+        );
+        assert_eq!(del_ok["ok"], true);
+        assert_eq!(del_ok["data"], true);
+        let get_after = rpc_call(
+            "vault_get_app_secret",
+            serde_json::json!({ "key": "translate_cloud_api_key" }),
+        );
+        assert_eq!(get_after["ok"], true);
+        assert!(get_after["data"].is_null());
 
         // 3. relay_switch_route hot-updates registered session
         let reg_resp = rpc_call(

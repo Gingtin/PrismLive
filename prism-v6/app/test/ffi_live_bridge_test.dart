@@ -309,6 +309,65 @@ void main() {
         );
         expect(jsonNodes.length, 1);
         expect(jsonNodes.first.port, 8443);
+
+        // SSRF-safe node probe rejects loopback, IPv6 ::1, metadata, and RFC1918
+        final probed = await client.probeProxyNodes(const [
+          ProxySubscriptionNodeDto(
+            name: 'lo4',
+            protocol: 'vless',
+            host: '127.0.0.1',
+            port: 443,
+            rawUri: 'vless://127.0.0.1:443',
+          ),
+          ProxySubscriptionNodeDto(
+            name: 'lo6',
+            protocol: 'vless',
+            host: '::1',
+            port: 443,
+            rawUri: 'vless://[::1]:443',
+          ),
+          ProxySubscriptionNodeDto(
+            name: 'meta',
+            protocol: 'vless',
+            host: '169.254.169.254',
+            port: 80,
+            rawUri: 'vless://169.254.169.254:80',
+          ),
+          ProxySubscriptionNodeDto(
+            name: 'lan',
+            protocol: 'vless',
+            host: '192.168.1.1',
+            port: 443,
+            rawUri: 'vless://192.168.1.1:443',
+          ),
+        ], timeoutMs: 400);
+        for (final node in probed) {
+          expect(node.rttMs, isNull);
+        }
+
+        // Remote subscription fetch enforces StrictSsrf
+        await expectLater(
+          () => client.fetchProxySubscription('http://127.0.0.1:9/sub'),
+          throwsA(isA<AppErrorDto>()),
+        );
+
+        // Encrypted app_secret roundtrip via AuthVault (excluded from listAuthSessions)
+        expect(
+          (await client.setAppSecret(
+            'translate_cloud_api_key',
+            'tok_ffi_secret_1',
+          )).ok,
+          isTrue,
+        );
+        expect(
+          await client.getAppSecret('translate_cloud_api_key'),
+          'tok_ffi_secret_1',
+        );
+        final metaList = await client.listAuthSessions();
+        expect(metaList.any((s) => s.platformId == 'app_secret'), isFalse);
+        expect(await client.deleteAppSecret('translate_cloud_api_key'), isTrue);
+        expect(await client.getAppSecret('translate_cloud_api_key'), isNull);
+
         expect(await client.relayUnregisterSession('dart_ffi_test'), isTrue);
 
         final dm = await client.decodeDanmakuPacket(

@@ -386,6 +386,25 @@ class PrismUiPreferences {
     'multiViewPresets': multiViewPresets.map((p) => p.toJson()).toList(),
   };
 
+  /// Local disk JSON representation that keeps `lastSubscriptionUrl` while
+  /// omitting sensitive credentials (`cloudApiKey`) when `stripSecrets` is true.
+  Map<String, Object?> toDiskJson({bool stripSecrets = false}) => {
+    'aesthetic': aesthetic.name,
+    'proxyPreset': proxyPreset,
+    'proxyRoutingMode': proxyRoutingMode,
+    'customProxyUrl': customProxyUrl,
+    'lastSubscriptionUrl': lastSubscriptionUrl,
+    'isTvMode': isTvMode,
+    'preferHardwareDecode': preferHardwareDecode,
+    'defaultBufferProfile': defaultBufferProfile,
+    'danmaku': danmaku.toJson(),
+    'translation': stripSecrets
+        ? translation.toPortableJson()
+        : translation.toJson(),
+    'favoriteIptvUrls': favoriteIptvUrls,
+    'multiViewPresets': multiViewPresets.map((p) => p.toJson()).toList(),
+  };
+
   /// Export-safe JSON representation omitting secrets such as `cloudApiKey`.
   Map<String, Object?> toPortableBackupJson() => {
     'aesthetic': aesthetic.name,
@@ -498,7 +517,7 @@ class PrismUiPreferences {
     return const PrismUiPreferences();
   }
 
-  Future<void> save(String? appFilesDir) async {
+  Future<void> save(String? appFilesDir, {bool stripSecrets = false}) async {
     if (appFilesDir == null || appFilesDir.trim().isEmpty) return;
     final dir = Directory(appFilesDir);
     if (!await dir.exists()) {
@@ -506,7 +525,7 @@ class PrismUiPreferences {
     }
     final targetPath = '$appFilesDir${Platform.pathSeparator}$_fileName';
     final tmpFile = File('$targetPath.tmp');
-    final payload = jsonEncode(toJson());
+    final payload = jsonEncode(toDiskJson(stripSecrets: stripSecrets));
     await tmpFile.writeAsString(payload, flush: true);
     final targetFile = File(targetPath);
     try {

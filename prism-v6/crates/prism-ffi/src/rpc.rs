@@ -27,10 +27,10 @@ use crate::{
     danmaku_session_stats, decode_danmaku_packet, failover_report_failure, failover_report_success,
     failover_select_best, failover_session_close, failover_session_create, fetch_iptv_epg_async,
     fetch_iptv_m3u_async, fetch_play_resolution_async, fetch_popular_async,
-    fetch_room_detail_async, import_v5_follows_channel_async, import_v5_follows_json, init_core,
-    install_plugin_bundle_async, lifecycle, list_default_spaces, list_tier1_platforms,
-    load_plugins_from_store_async, on_app_pause, on_app_resume, on_app_shutdown,
-    parse_m3u_filtered, parse_m3u_playlist_filtered, parse_proxy_subscription,
+    fetch_proxy_subscription_async, fetch_room_detail_async, import_v5_follows_channel_async,
+    import_v5_follows_json, init_core, install_plugin_bundle_async, lifecycle, list_default_spaces,
+    list_tier1_platforms, load_plugins_from_store_async, on_app_pause, on_app_resume,
+    on_app_shutdown, parse_m3u_filtered, parse_m3u_playlist_filtered, parse_proxy_subscription,
     parse_xmltv_now_next, plugin_probe_async, poll_events, probe_local_proxies_async,
     probe_proxy_nodes_async, relay_active_recordings, relay_is_recording, relay_register_for_lease,
     relay_register_session, relay_register_session_with_failover, relay_register_with_config_async,
@@ -48,7 +48,8 @@ use crate::{
     store_set_plugin_enabled_async, store_upsert_follow_async,
     store_upsert_iptv_subscription_async, store_upsert_plugin_async, store_upsert_space_async,
     stream_session_close, stream_session_danmaku_connect, stream_session_is_alive,
-    stream_session_last_error, stream_session_open_async, verify_plugin_manifest_json,
+    stream_session_last_error, stream_session_open_async, vault_delete_app_secret_async,
+    vault_get_app_secret_async, vault_set_app_secret_async, verify_plugin_manifest_json,
     RelayRegisterRequest,
 };
 
@@ -200,6 +201,10 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
         }
         "probe_local_proxies" => pack(block_on(probe_local_proxies_async())?),
         "parse_proxy_subscription" => pack(parse_proxy_subscription(&req_str(params, "raw")?)),
+        "fetch_proxy_subscription" => pack(block_on(fetch_proxy_subscription_async(
+            opt_str(params, "request_id"),
+            req_str(params, "url")?,
+        ))?),
         "probe_proxy_nodes" => {
             let nodes = opt_typed(params, "nodes")?.unwrap_or_default();
             let timeout_ms = opt_u64(params, "timeout_ms", 1800);
@@ -784,6 +789,16 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
             )
             .map_err(AppError::from)?,
         ),
+        "vault_set_app_secret" => pack(block_on(vault_set_app_secret_async(
+            req_str(params, "key")?,
+            req_str(params, "value")?,
+        ))?),
+        "vault_get_app_secret" => pack(block_on(vault_get_app_secret_async(req_str(
+            params, "key",
+        )?))?),
+        "vault_delete_app_secret" => pack(block_on(vault_delete_app_secret_async(req_str(
+            params, "key",
+        )?))?),
 
         other => Err(AppError::Validation(format!(
             "unknown RPC method `{other}`"

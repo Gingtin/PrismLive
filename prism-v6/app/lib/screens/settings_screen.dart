@@ -401,6 +401,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       backgroundColor: Colors.transparent,
       builder: (_) => _TranslationSettingsSheet(
         initialPrefs: widget.uiPreferences.translation,
+        client: widget.client,
+        proxyUrl: widget.uiPreferences.effectiveProxyUrl(),
         service: widget.translationService,
         onNotify: widget.onNotify,
         onChanged: (next) {
@@ -2317,23 +2319,12 @@ class _NetworkProxySheetState extends State<_NetworkProxySheet> {
       _subMessage = null;
     });
     try {
-      var payload = rawInput;
+      final List<ProxySubscriptionNodeDto> nodes;
       if (rawInput.startsWith('https://') || rawInput.startsWith('http://')) {
-        final uri = Uri.parse(rawInput);
-        final http = HttpClient()
-          ..connectionTimeout = const Duration(seconds: 8);
-        try {
-          final req = await http.getUrl(uri);
-          final resp = await req.close().timeout(const Duration(seconds: 10));
-          if (resp.statusCode < 200 || resp.statusCode >= 300) {
-            throw HttpException('HTTP ${resp.statusCode}');
-          }
-          payload = await resp.transform(utf8.decoder).join();
-        } finally {
-          http.close(force: true);
-        }
+        nodes = await c.fetchProxySubscription(rawInput);
+      } else {
+        nodes = await c.parseProxySubscription(rawInput);
       }
-      final nodes = await c.parseProxySubscription(payload);
       if (!mounted) return;
       setState(() {
         _parsedNodes = nodes;
@@ -2864,12 +2855,16 @@ class _TranslationSettingsSheet extends StatefulWidget {
   const _TranslationSettingsSheet({
     required this.initialPrefs,
     required this.onChanged,
+    this.client,
+    this.proxyUrl,
     this.service,
     this.onNotify,
   });
 
   final TranslationPreferences initialPrefs;
   final ValueChanged<TranslationPreferences> onChanged;
+  final PrismCoreClient? client;
+  final String? proxyUrl;
   final LiveTranslationService? service;
   final ValueChanged<String>? onNotify;
 
@@ -2910,7 +2905,8 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
   bool _mlKitSupported = false;
   bool _checkingModels = true;
   Set<String> _installedModels = const {};
-  String? _busyLang;
+  final Set<String> _busyLangs = <String>{};
+  String? _modelStatusMessage;
   bool _testing = false;
   String? _testResult;
 
@@ -2949,23 +2945,38 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
   }
 
   Future<void> _toggleModelPack(String lang, bool installed) async {
-    setState(() => _busyLang = lang);
+    if (_busyLangs.contains(lang)) return;
+    setState(() {
+      _busyLangs.add(lang);
+      _modelStatusMessage = null;
+    });
     try {
       final ok = installed
-          ? await _service.offline.deleteModel(lang)
-          : await _service.offline.downloadModel(lang);
+          ? await _service.offline
+                .deleteModel(lang)
+                .timeout(const Duration(seconds: 30))
+          : await _service.offline
+                .downloadModel(lang)
+                .timeout(const Duration(seconds: 90));
       await _refreshModels();
       if (!mounted) return;
-      widget.onNotify?.call(
-        ok
-            ? (installed ? '已删除 $lang 语言包' : '已下载 $lang 离线语言包')
-            : '操作未成功，请检查网络或存储空间',
-      );
+      final msg = ok
+          ? (installed ? '已删除 $lang 语言包' : '已下载 $lang 离线语言包')
+          : '$lang 操作未成功，请检查网络或存储空间后重试';
+      setState(() => _modelStatusMessage = msg);
+      widget.onNotify?.call(msg);
+    } on TimeoutException {
+      if (!mounted) return;
+      final msg = '$lang ${installed ? '删除' : '下载'}超时，请检查代理或网络后重试';
+      setState(() => _modelStatusMessage = msg);
+      widget.onNotify?.call(msg);
     } on Object catch (e) {
       if (!mounted) return;
-      widget.onNotify?.call('语言包操作失败：$e');
+      final msg = '$lang 语言包操作失败：$e';
+      setState(() => _modelStatusMessage = msg);
+      widget.onNotify?.call(msg);
     } finally {
-      if (mounted) setState(() => _busyLang = null);
+      if (mounted) setState(() => _busyLangs.remove(lang));
     }
   }
 
@@ -2976,7 +2987,11 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
       _testing = true;
       _testResult = null;
     });
-    final res = await _service.translate(input, prefs: _prefs);
+    final res = await _service.translate(
+      input,
+      prefs: _prefs,
+      proxyUrl: widget.proxyUrl,
+    );
     if (!mounted) return;
     setState(() {
       _testing = false;
@@ -3231,14 +3246,14 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                                 const SizedBox(width: 6),
                                 ExpressivePressable(
                                   pressedScale: 0.92,
-                                  onTap: _busyLang != null
+                                  onTap: _busyLangs.contains(entry.$1)
                                       ? null
                                       : () => _toggleModelPack(
                                           entry.$1,
                                           _installedModels.contains(entry.$1),
                                         ),
                                   child: Text(
-                                    _busyLang == entry.$1
+                                    _busyLangs.contains(entry.$1)
                                         ? '处理中'
                                         : (_installedModels.contains(entry.$1)
                                               ? '删除'
@@ -3255,6 +3270,13 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                           ),
                       ],
                     ),
+                  if (_modelStatusMessage != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      _modelStatusMessage!,
+                      style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    ),
+                  ],
                   const SizedBox(height: 14),
                   Divider(color: p.specularBorder, height: 1),
                   const SizedBox(height: 12),
@@ -3367,13 +3389,37 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                               borderSide: BorderSide.none,
                             ),
                           ),
-                          onChanged: (v) => _updatePrefs(
-                            _prefs.copyWith(cloudApiKey: v.trim()),
-                          ),
+                          onChanged: (v) {
+                            final trimmed = v.trim();
+                            _updatePrefs(_prefs.copyWith(cloudApiKey: trimmed));
+                            final c = widget.client;
+                            if (c != null) {
+                              unawaited(
+                                c
+                                    .setAppSecret(
+                                      'translate_cloud_api_key',
+                                      trimmed,
+                                    )
+                                    .then<void>((_) {}, onError: (_) {}),
+                              );
+                            }
+                          },
                         ),
                       ),
                     ],
                   ),
+                  if (widget.client != null &&
+                      _prefs.cloudApiKey.trim().isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    const Text(
+                      '已通过 AndroidKeyStore 加密保存（备份导出自动剥离）',
+                      style: TextStyle(
+                        color: Color(0xFF34C759),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 14),
                   Divider(color: p.specularBorder, height: 1),
                   const SizedBox(height: 12),

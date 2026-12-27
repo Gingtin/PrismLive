@@ -144,6 +144,75 @@ fn media_headers() -> BTreeMap<String, String> {
     headers
 }
 
+fn innertube_headers(cookie: &str, referer: &str, client_profile: &str) -> HashMap<String, String> {
+    let mut headers = api_headers(cookie, referer);
+    match client_profile {
+        "ANDROID" => {
+            headers.insert(
+                "user-agent".to_string(),
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip".to_string(),
+            );
+            headers.insert("x-youtube-client-name".to_string(), "3".to_string());
+            headers.insert(
+                "x-youtube-client-version".to_string(),
+                "20.10.38".to_string(),
+            );
+        }
+        "IOS" => {
+            headers.insert(
+                "user-agent".to_string(),
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+                    .to_string(),
+            );
+            headers.insert("x-youtube-client-name".to_string(), "5".to_string());
+            headers.insert(
+                "x-youtube-client-version".to_string(),
+                "20.10.4".to_string(),
+            );
+        }
+        "TVHTML5" => {
+            headers.insert(
+                "user-agent".to_string(),
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version".to_string(),
+            );
+            headers.insert("x-youtube-client-name".to_string(), "85".to_string());
+            headers.insert("x-youtube-client-version".to_string(), "2.0".to_string());
+        }
+        _ => {}
+    }
+    headers
+}
+
+fn innertube_client_payload(client_profile: &str) -> Value {
+    match client_profile {
+        "IOS" => json!({
+            "clientName": "IOS",
+            "clientVersion": "20.10.4",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+            "hl": "en",
+            "gl": "US"
+        }),
+        "TVHTML5" => json!({
+            "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            "clientVersion": "2.0",
+            "hl": "en",
+            "gl": "US"
+        }),
+        _ => json!({
+            "clientName": "ANDROID",
+            "clientVersion": "20.10.38",
+            "androidSdkVersion": 34,
+            "osName": "Android",
+            "osVersion": "14",
+            "hl": "en",
+            "gl": "US"
+        }),
+    }
+}
+
 fn validate_player_identity(player: &Value, expected_video_id: &str) -> Result<bool, String> {
     if let Some(status) = player
         .get("playabilityStatus")
@@ -264,29 +333,7 @@ impl YouTubeAdapter {
         client_profile: &str,
     ) -> PrismResult<Value> {
         let url = format!("{}/youtubei/v1/player?key={api_key}", self.origin_base);
-        let client_obj = match client_profile {
-            "IOS" => json!({
-                "clientName": "IOS",
-                "clientVersion": "20.10.4",
-                "deviceModel": "iPhone16,2",
-                "hl": "en",
-                "gl": "US"
-            }),
-            "TVHTML5" => json!({
-                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                "clientVersion": "2.0",
-                "hl": "en",
-                "gl": "US"
-            }),
-            _ => json!({
-                "clientName": "ANDROID",
-                "clientVersion": "21.08.266",
-                "platform": "DESKTOP",
-                "clientScreen": "EMBED",
-                "clientFormFactor": "UNKNOWN_FORM_FACTOR",
-                "browserName": "Chrome"
-            }),
-        };
+        let client_obj = innertube_client_payload(client_profile);
         let body = json!({
             "videoId": video_id,
             "contentCheckOk": true,
@@ -303,7 +350,7 @@ impl YouTubeAdapter {
             .send_request_full(
                 Method::POST,
                 &url,
-                &api_headers(cookie, &referer),
+                &innertube_headers(cookie, &referer, client_profile),
                 Some(Bytes::from(body.to_string())),
                 "youtube",
                 NetworkMode::ProxyRecommended,
@@ -942,5 +989,30 @@ mod tests {
         });
         let err = validate_player_identity(&login_req, "vid123").unwrap_err();
         assert!(err.contains("LOGIN_REQUIRED"));
+    }
+
+    #[test]
+    fn builds_matching_innertube_headers_and_client_payloads() {
+        let android_h = innertube_headers("", "https://www.youtube.com/watch?v=abc", "ANDROID");
+        assert_eq!(android_h["x-youtube-client-name"], "3");
+        assert_eq!(android_h["x-youtube-client-version"], "20.10.38");
+        assert!(android_h["user-agent"].contains("com.google.android.youtube/20.10.38"));
+        let android_p = innertube_client_payload("ANDROID");
+        assert_eq!(android_p["clientName"], "ANDROID");
+        assert_eq!(android_p["androidSdkVersion"], 34);
+        assert!(android_p.get("platform").is_none());
+
+        let ios_h = innertube_headers("", "https://www.youtube.com/watch?v=abc", "IOS");
+        assert_eq!(ios_h["x-youtube-client-name"], "5");
+        assert!(ios_h["user-agent"].contains("com.google.ios.youtube/20.10.4"));
+        let ios_p = innertube_client_payload("IOS");
+        assert_eq!(ios_p["deviceMake"], "Apple");
+        assert_eq!(ios_p["osName"], "iPhone");
+
+        let tv_h = innertube_headers("", "https://www.youtube.com/watch?v=abc", "TVHTML5");
+        assert_eq!(tv_h["x-youtube-client-name"], "85");
+        assert!(tv_h["user-agent"].contains("Cobalt"));
+        let tv_p = innertube_client_payload("TVHTML5");
+        assert_eq!(tv_p["clientName"], "TVHTML5_SIMPLY_EMBEDDED_PLAYER");
     }
 }

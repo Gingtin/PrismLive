@@ -17,6 +17,22 @@ use crate::vault::EncryptedSqliteVault;
 
 pub const DEFAULT_PROFILE: &str = "default";
 pub const MAX_COOKIE_HEADER_BYTES: usize = 16 * 1024;
+const APP_SECRET_PREFIX: &str = "app_secret:";
+
+fn app_secret_key(raw: &str) -> PrismResult<String> {
+    let k = raw.trim();
+    if k.is_empty()
+        || k.len() > 64
+        || !k
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(PrismError::InvalidArgument(
+            "app secret key must be 1..=64 ASCII alphanumeric, `_`, or `-` chars".to_string(),
+        ));
+    }
+    Ok(format!("{APP_SECRET_PREFIX}{k}"))
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -312,6 +328,9 @@ impl SessionManager {
         let rows = self.store.list_credential_metadata()?;
         let mut out = Vec::with_capacity(rows.len());
         for (key, status, updated_at_ms) in rows {
+            if key.starts_with(APP_SECRET_PREFIX) {
+                continue;
+            }
             let (platform_id, profile_id) = key
                 .split_once(':')
                 .map(|(p, prof)| (p.to_string(), prof.to_string()))
@@ -325,6 +344,39 @@ impl SessionManager {
             });
         }
         Ok(out)
+    }
+
+    /// Stores an encrypted app secret (e.g., BYOK API key) isolated under `app_secret:`.
+    /// Passing an empty/whitespace value deletes the secret cleanly.
+    pub fn set_app_secret(&self, key: &str, value: &str) -> PrismResult<()> {
+        let scoped = app_secret_key(key)?;
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return self.vault.delete_secret(&scoped);
+        }
+        if trimmed.len() > 4096 {
+            return Err(PrismError::InvalidArgument(
+                "app secret exceeds 4096 bytes".to_string(),
+            ));
+        }
+        self.vault.set_secret(&scoped, trimmed)
+    }
+
+    /// Decrypts an app secret previously stored via [`Self::set_app_secret`].
+    pub fn get_app_secret(&self, key: &str) -> PrismResult<Option<String>> {
+        let scoped = app_secret_key(key)?;
+        self.vault.get_secret(&scoped)
+    }
+
+    /// Removes an encrypted app secret and reports whether an entry existed.
+    pub fn delete_app_secret(&self, key: &str) -> PrismResult<bool> {
+        let scoped = app_secret_key(key)?;
+        let existed = self
+            .store
+            .get_encrypted_credential_status(&scoped)?
+            .is_some();
+        self.vault.delete_secret(&scoped)?;
+        Ok(existed)
     }
 }
 

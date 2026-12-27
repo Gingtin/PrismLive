@@ -833,6 +833,21 @@ class FfiPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<List<ProxySubscriptionNodeDto>> fetchProxySubscription(
+    String url, {
+    String? requestId,
+  }) async {
+    final res =
+        await _call('fetch_proxy_subscription', {
+              'url': url,
+              if (requestId != null) 'request_id': requestId,
+            })
+            as List<Object?>? ??
+        const [];
+    return _parseProxyNodes(res);
+  }
+
+  @override
   Future<List<ProxySubscriptionNodeDto>> probeProxyNodes(
     List<ProxySubscriptionNodeDto> nodes, {
     int timeoutMs = 1800,
@@ -2068,6 +2083,22 @@ class FfiPrismCoreClient implements PrismCoreClient {
     );
     return ack.ok;
   }
+
+  @override
+  Future<MutationAckDto> setAppSecret(String key, String value) async =>
+      _parseAck(
+        await _call('vault_set_app_secret', {'key': key, 'value': value}),
+      );
+
+  @override
+  Future<String?> getAppSecret(String key) async {
+    final res = await _call('vault_get_app_secret', {'key': key});
+    return res is String ? res : null;
+  }
+
+  @override
+  Future<bool> deleteAppSecret(String key) async =>
+      await _call('vault_delete_app_secret', {'key': key}) == true;
 
   @override
   Future<AuthSessionStatus> getAuthStatus(

@@ -5,19 +5,24 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use prism_core_types::{DanmakuEndpoint, DanmakuEvent, PrismError, PrismResult};
+use prism_net::is_overseas_site;
 use prism_net::ssrf::{validate_outbound_url_with_policy, OutboundPolicy};
 use prism_net::tls_client::{NetworkMode, ProxyConfig, StealthTlsClient};
 use reqwest::Method;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::runtime::Handle;
-use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{client_async_tls_with_config, connect_async_with_config};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -47,13 +52,39 @@ impl LiveDanmakuHandle {
         dedup_window: usize,
         rt: &Handle,
     ) -> PrismResult<Self> {
+        Self::spawn_with_proxy(
+            endpoint,
+            ProxyConfig {
+                outbound_policy,
+                ..ProxyConfig::default()
+            },
+            parent_cancel,
+            chat_cap,
+            priority_cap,
+            dedup_window,
+            rt,
+        )
+    }
+
+    /// Spawns a background danmaku worker honoring `proxy_config` (`default_proxy`,
+    /// `routing_mode`, `site_proxies`, and `outbound_policy`) for both HTTP polling
+    /// and WebSocket (HTTP CONNECT / SOCKS5) connections.
+    pub fn spawn_with_proxy(
+        endpoint: DanmakuEndpoint,
+        proxy_config: ProxyConfig,
+        parent_cancel: CancellationToken,
+        chat_cap: usize,
+        priority_cap: usize,
+        dedup_window: usize,
+        rt: &Handle,
+    ) -> PrismResult<Self> {
         if endpoint.urls.is_empty() {
             return Err(PrismError::InvalidArgument(
                 "danmaku endpoint has no URLs".to_string(),
             ));
         }
         for url in &endpoint.urls {
-            validate_outbound_url_with_policy(url, outbound_policy)?;
+            validate_outbound_url_with_policy(url, proxy_config.outbound_policy)?;
         }
 
         let pipeline = Arc::new(Mutex::new(DanmakuPipeline::new(
@@ -70,7 +101,7 @@ impl LiveDanmakuHandle {
         rt.spawn(async move {
             run_danmaku_loop(
                 endpoint,
-                outbound_policy,
+                proxy_config,
                 worker_pipe,
                 worker_err,
                 worker_cancel,
@@ -114,34 +145,34 @@ impl Drop for LiveDanmakuHandle {
 
 async fn run_danmaku_loop(
     endpoint: DanmakuEndpoint,
-    outbound_policy: OutboundPolicy,
+    proxy_config: ProxyConfig,
     pipeline: Arc<Mutex<DanmakuPipeline>>,
     last_error: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
 ) {
     let platform = endpoint.platform_id.trim().to_ascii_lowercase();
     if platform == "youtube" {
-        run_youtube_poll_loop(endpoint, outbound_policy, pipeline, last_error, cancel).await;
+        run_youtube_poll_loop(endpoint, proxy_config, pipeline, last_error, cancel).await;
         info!("Danmaku worker `youtube` stopped cleanly");
         return;
     }
     if platform == "kuaishou" {
-        run_kuaishou_poll_loop(endpoint, outbound_policy, pipeline, last_error, cancel).await;
+        run_kuaishou_poll_loop(endpoint, proxy_config, pipeline, last_error, cancel).await;
         info!("Danmaku worker `kuaishou` stopped cleanly");
         return;
     }
     if platform == "baidulive" {
-        run_baidulive_poll_loop(endpoint, outbound_policy, pipeline, last_error, cancel).await;
+        run_baidulive_poll_loop(endpoint, proxy_config, pipeline, last_error, cancel).await;
         info!("Danmaku worker `baidulive` stopped cleanly");
         return;
     }
     if platform == "steambroadcast" {
-        run_steambroadcast_poll_loop(endpoint, outbound_policy, pipeline, last_error, cancel).await;
+        run_steambroadcast_poll_loop(endpoint, proxy_config, pipeline, last_error, cancel).await;
         info!("Danmaku worker `steambroadcast` stopped cleanly");
         return;
     }
     if platform == "niconico" {
-        run_niconico_poll_loop(endpoint, outbound_policy, pipeline, last_error, cancel).await;
+        run_niconico_poll_loop(endpoint, proxy_config, pipeline, last_error, cancel).await;
         info!("Danmaku worker `niconico` stopped cleanly");
         return;
     }
@@ -158,7 +189,9 @@ async fn run_danmaku_loop(
         };
         url_idx = url_idx.wrapping_add(1);
 
-        if let Err(err) = validate_outbound_url_with_policy(target_url, outbound_policy) {
+        if let Err(err) =
+            validate_outbound_url_with_policy(target_url, proxy_config.outbound_policy)
+        {
             let msg = format!("SSRF check blocked `{target_url}`: {err}");
             warn!("Danmaku {msg}");
             *last_error.lock() = Some(msg);
@@ -169,7 +202,7 @@ async fn run_danmaku_loop(
             &platform,
             &endpoint,
             target_url,
-            outbound_policy,
+            &proxy_config,
             &pipeline,
             &last_error,
             &cancel,
@@ -201,15 +234,12 @@ async fn run_danmaku_loop(
 
 async fn run_kuaishou_poll_loop(
     endpoint: DanmakuEndpoint,
-    outbound_policy: OutboundPolicy,
+    proxy_config: ProxyConfig,
     pipeline: Arc<Mutex<DanmakuPipeline>>,
     last_error: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
 ) {
-    let client = match StealthTlsClient::new(ProxyConfig {
-        outbound_policy,
-        ..ProxyConfig::default()
-    }) {
+    let client = match StealthTlsClient::new(proxy_config) {
         Ok(c) => c,
         Err(err) => {
             *last_error.lock() = Some(format!("kuaishou http client init failed: {err}"));
@@ -269,15 +299,12 @@ async fn run_kuaishou_poll_loop(
 
 async fn run_youtube_poll_loop(
     endpoint: DanmakuEndpoint,
-    outbound_policy: OutboundPolicy,
+    proxy_config: ProxyConfig,
     pipeline: Arc<Mutex<DanmakuPipeline>>,
     last_error: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
 ) {
-    let client = match StealthTlsClient::new(ProxyConfig {
-        outbound_policy,
-        ..ProxyConfig::default()
-    }) {
+    let client = match StealthTlsClient::new(proxy_config) {
         Ok(c) => c,
         Err(err) => {
             *last_error.lock() = Some(format!("youtube http client init failed: {err}"));
@@ -377,15 +404,13 @@ async fn run_youtube_poll_loop(
 
 async fn run_baidulive_poll_loop(
     endpoint: DanmakuEndpoint,
-    outbound_policy: OutboundPolicy,
+    proxy_config: ProxyConfig,
     pipeline: Arc<Mutex<DanmakuPipeline>>,
     last_error: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
 ) {
-    let client = match StealthTlsClient::new(ProxyConfig {
-        outbound_policy,
-        ..ProxyConfig::default()
-    }) {
+    let outbound_policy = proxy_config.outbound_policy;
+    let client = match StealthTlsClient::new(proxy_config) {
         Ok(c) => c,
         Err(err) => {
             *last_error.lock() = Some(format!("baidulive http client init failed: {err}"));
@@ -461,15 +486,13 @@ async fn run_baidulive_poll_loop(
 
 async fn run_steambroadcast_poll_loop(
     endpoint: DanmakuEndpoint,
-    outbound_policy: OutboundPolicy,
+    proxy_config: ProxyConfig,
     pipeline: Arc<Mutex<DanmakuPipeline>>,
     last_error: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
 ) {
-    let client = match StealthTlsClient::new(ProxyConfig {
-        outbound_policy,
-        ..ProxyConfig::default()
-    }) {
+    let outbound_policy = proxy_config.outbound_policy;
+    let client = match StealthTlsClient::new(proxy_config) {
         Ok(c) => c,
         Err(err) => {
             *last_error.lock() = Some(format!("steambroadcast http client init failed: {err}"));
@@ -480,7 +503,7 @@ async fn run_steambroadcast_poll_loop(
     let info_url = endpoint.urls[0].clone();
     let info_resp = tokio::select! {
         _ = cancel.cancelled() => return,
-        res = client.send_request_full(Method::GET, &info_url, &headers, None, "steambroadcast", NetworkMode::Direct) => res,
+        res = client.send_request_full(Method::GET, &info_url, &headers, None, "steambroadcast", NetworkMode::ProxyRecommended) => res,
     };
     let template = match info_resp {
         Ok(r) => match steambroadcast::parse_chat_info(&String::from_utf8_lossy(&r.body)) {
@@ -504,7 +527,7 @@ async fn run_steambroadcast_poll_loop(
         }
         let resp = tokio::select! {
             _ = cancel.cancelled() => break,
-            res = client.send_request_full(Method::GET, &url, &headers, None, "steambroadcast", NetworkMode::Direct) => res,
+            res = client.send_request_full(Method::GET, &url, &headers, None, "steambroadcast", NetworkMode::ProxyRecommended) => res,
         };
         let delay = match resp {
             Ok(r) => match steambroadcast::parse_window(&String::from_utf8_lossy(&r.body)) {
@@ -535,15 +558,13 @@ async fn run_steambroadcast_poll_loop(
 
 async fn run_niconico_poll_loop(
     endpoint: DanmakuEndpoint,
-    outbound_policy: OutboundPolicy,
+    proxy_config: ProxyConfig,
     pipeline: Arc<Mutex<DanmakuPipeline>>,
     last_error: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
 ) {
-    let client = match StealthTlsClient::new(ProxyConfig {
-        outbound_policy,
-        ..ProxyConfig::default()
-    }) {
+    let outbound_policy = proxy_config.outbound_policy;
+    let client = match StealthTlsClient::new(proxy_config) {
         Ok(c) => Arc::new(c),
         Err(err) => {
             *last_error.lock() = Some(format!("niconico http client init failed: {err}"));
@@ -686,21 +707,257 @@ fn prism_meta<'a>(endpoint: &'a DanmakuEndpoint, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
+fn percent_decode_proxy_auth(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Dials a TCP tunnel to `target_host:target_port` via an HTTP CONNECT or SOCKS5/SOCKS5H proxy.
+async fn dial_tcp_via_proxy(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+) -> PrismResult<TcpStream> {
+    let parsed = url::Url::parse(proxy_url)
+        .map_err(|e| PrismError::InvalidArgument(format!("invalid proxy URL: {e}")))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let proxy_host = parsed
+        .host_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PrismError::InvalidArgument("proxy URL missing host".to_string()))?;
+    let default_port = match scheme.as_str() {
+        "http" | "https" => 8080,
+        "socks5" | "socks5h" => 1080,
+        other => {
+            return Err(PrismError::InvalidArgument(format!(
+                "unsupported proxy scheme `{other}` for danmaku WebSocket"
+            )));
+        }
+    };
+    let proxy_port = parsed.port().unwrap_or(default_port);
+    let proxy_addr = if proxy_host.contains(':') && !proxy_host.starts_with('[') {
+        format!("[{proxy_host}]:{proxy_port}")
+    } else {
+        format!("{proxy_host}:{proxy_port}")
+    };
+
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&proxy_addr))
+        .await
+        .map_err(|_| PrismError::Network(format!("proxy connect timeout ({proxy_addr})")))?
+        .map_err(|e| PrismError::Network(format!("proxy connect failed ({proxy_addr}): {e}")))?;
+
+    let user = if !parsed.username().is_empty() {
+        Some(percent_decode_proxy_auth(parsed.username()))
+    } else {
+        None
+    };
+    let pass = parsed.password().map(percent_decode_proxy_auth);
+
+    let handshake = async {
+        match scheme.as_str() {
+            "http" | "https" => {
+                let target_authority = if target_host.contains(':') && !target_host.starts_with('[')
+                {
+                    format!("[{target_host}]:{target_port}")
+                } else {
+                    format!("{target_host}:{target_port}")
+                };
+                let mut req_buf = format!(
+                    "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: keep-alive\r\n"
+                );
+                if let Some(ref u) = user {
+                    let creds = format!("{u}:{}", pass.as_deref().unwrap_or(""));
+                    req_buf.push_str(&format!(
+                        "Proxy-Authorization: Basic {}\r\n",
+                        BASE64_STD.encode(creds.as_bytes())
+                    ));
+                }
+                req_buf.push_str("\r\n");
+                stream
+                    .write_all(req_buf.as_bytes())
+                    .await
+                    .map_err(|e| PrismError::Network(format!("HTTP CONNECT write failed: {e}")))?;
+
+                let mut resp = Vec::with_capacity(256);
+                let mut byte = [0u8; 1];
+                while resp.len() < 8192 {
+                    let n = stream.read(&mut byte).await.map_err(|e| {
+                        PrismError::Network(format!("HTTP CONNECT read failed: {e}"))
+                    })?;
+                    if n == 0 {
+                        return Err(PrismError::Network(
+                            "HTTP CONNECT proxy closed connection".to_string(),
+                        ));
+                    }
+                    resp.push(byte[0]);
+                    if resp.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&resp);
+                let status_line = head.lines().next().unwrap_or("");
+                let code = status_line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0);
+                if !(200..300).contains(&code) {
+                    return Err(PrismError::Network(format!(
+                        "HTTP CONNECT rejected: {status_line}"
+                    )));
+                }
+                Ok(())
+            }
+            "socks5" | "socks5h" => {
+                let has_auth = user.is_some();
+                if has_auth {
+                    stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await
+                } else {
+                    stream.write_all(&[0x05, 0x01, 0x00]).await
+                }
+                .map_err(|e| PrismError::Network(format!("SOCKS5 greeting write failed: {e}")))?;
+
+                let mut method_resp = [0u8; 2];
+                stream.read_exact(&mut method_resp).await.map_err(|e| {
+                    PrismError::Network(format!("SOCKS5 greeting read failed: {e}"))
+                })?;
+                if method_resp[0] != 0x05 {
+                    return Err(PrismError::Network(
+                        "invalid SOCKS5 version reply".to_string(),
+                    ));
+                }
+                match method_resp[1] {
+                    0x00 => {}
+                    0x02 => {
+                        let u = user.as_deref().unwrap_or("").as_bytes();
+                        let p = pass.as_deref().unwrap_or("").as_bytes();
+                        if u.len() > 255 || p.len() > 255 {
+                            return Err(PrismError::InvalidArgument(
+                                "SOCKS5 credentials exceed 255 bytes".to_string(),
+                            ));
+                        }
+                        let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+                        auth.push(0x01);
+                        auth.push(u.len() as u8);
+                        auth.extend_from_slice(u);
+                        auth.push(p.len() as u8);
+                        auth.extend_from_slice(p);
+                        stream.write_all(&auth).await.map_err(|e| {
+                            PrismError::Network(format!("SOCKS5 auth write failed: {e}"))
+                        })?;
+                        let mut auth_resp = [0u8; 2];
+                        stream.read_exact(&mut auth_resp).await.map_err(|e| {
+                            PrismError::Network(format!("SOCKS5 auth read failed: {e}"))
+                        })?;
+                        if auth_resp[1] != 0x00 {
+                            return Err(PrismError::Network(
+                                "SOCKS5 username/password authentication rejected".to_string(),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(PrismError::Network(
+                            "SOCKS5 proxy rejected authentication methods".to_string(),
+                        ));
+                    }
+                }
+
+                let host_clean = target_host.trim_start_matches('[').trim_end_matches(']');
+                let host_bytes = host_clean.as_bytes();
+                if host_bytes.is_empty() || host_bytes.len() > 255 {
+                    return Err(PrismError::InvalidArgument(
+                        "SOCKS5 target host length invalid".to_string(),
+                    ));
+                }
+                let mut req_pkt = Vec::with_capacity(7 + host_bytes.len());
+                req_pkt.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+                req_pkt.extend_from_slice(host_bytes);
+                req_pkt.extend_from_slice(&target_port.to_be_bytes());
+                stream.write_all(&req_pkt).await.map_err(|e| {
+                    PrismError::Network(format!("SOCKS5 CONNECT write failed: {e}"))
+                })?;
+
+                let mut head = [0u8; 4];
+                stream
+                    .read_exact(&mut head)
+                    .await
+                    .map_err(|e| PrismError::Network(format!("SOCKS5 CONNECT read failed: {e}")))?;
+                if head[0] != 0x05 || head[1] != 0x00 {
+                    return Err(PrismError::Network(format!(
+                        "SOCKS5 CONNECT failed with code 0x{:02x}",
+                        head[1]
+                    )));
+                }
+                match head[3] {
+                    0x01 => {
+                        let mut skip = [0u8; 6];
+                        let _ = stream.read_exact(&mut skip).await.map_err(|e| {
+                            PrismError::Network(format!("SOCKS5 IPv4 reply read failed: {e}"))
+                        })?;
+                    }
+                    0x04 => {
+                        let mut skip = [0u8; 18];
+                        let _ = stream.read_exact(&mut skip).await.map_err(|e| {
+                            PrismError::Network(format!("SOCKS5 IPv6 reply read failed: {e}"))
+                        })?;
+                    }
+                    0x03 => {
+                        let mut len_b = [0u8; 1];
+                        let _ = stream.read_exact(&mut len_b).await.map_err(|e| {
+                            PrismError::Network(format!("SOCKS5 domain len read failed: {e}"))
+                        })?;
+                        let mut skip = vec![0u8; usize::from(len_b[0]) + 2];
+                        let _ = stream.read_exact(&mut skip).await.map_err(|e| {
+                            PrismError::Network(format!("SOCKS5 domain reply read failed: {e}"))
+                        })?;
+                    }
+                    other => {
+                        return Err(PrismError::Network(format!(
+                            "SOCKS5 reply returned unknown ATYP 0x{other:02x}"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            other => Err(PrismError::InvalidArgument(format!(
+                "unsupported proxy scheme `{other}`"
+            ))),
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), handshake)
+        .await
+        .map_err(|_| PrismError::Network(format!("proxy handshake timeout ({proxy_addr})")))??;
+    Ok(stream)
+}
+
 async fn connect_and_pump(
     platform: &str,
     endpoint: &DanmakuEndpoint,
     target_url: &str,
-    outbound_policy: OutboundPolicy,
+    proxy_config: &ProxyConfig,
     pipeline: &Arc<Mutex<DanmakuPipeline>>,
     last_error: &Arc<Mutex<Option<String>>>,
     cancel: &CancellationToken,
 ) -> PrismResult<()> {
-    let http_client = || {
-        StealthTlsClient::new(ProxyConfig {
-            outbound_policy,
-            ..ProxyConfig::default()
-        })
-    };
+    let outbound_policy = proxy_config.outbound_policy;
+    let http_client = || StealthTlsClient::new(proxy_config.clone());
     let req_headers = http_headers_from_endpoint(endpoint);
     let mut resolved_url = target_url.to_string();
     let mut jd_mask_key: Option<String> = None;
@@ -732,7 +989,7 @@ async fn connect_and_pump(
                         &h,
                         Some(Bytes::from(body)),
                         "twitcasting",
-                        NetworkMode::Direct,
+                        NetworkMode::ProxyRecommended,
                     )
                     .await?;
                 resolved_url =
@@ -800,7 +1057,7 @@ async fn connect_and_pump(
                     &h,
                     Some(Bytes::from(format!("deviceId={dev}"))),
                     "bigo",
-                    NetworkMode::Direct,
+                    NetworkMode::ProxyRecommended,
                 )
                 .await?;
             bigo_visitor = Some(bigo::parse_visitor(
@@ -820,7 +1077,7 @@ async fn connect_and_pump(
                         &h,
                         Some(Bytes::from_static(b"{}")),
                         "seventeenlive",
-                        NetworkMode::Direct,
+                        NetworkMode::ProxyRecommended,
                     )
                     .await?;
                 let tok = seventeenlive::parse_auth_token(&String::from_utf8_lossy(&resp.body))?;
@@ -924,7 +1181,7 @@ async fn connect_and_pump(
     validate_outbound_url_with_policy(&resolved_url, outbound_policy)?;
 
     let is_plain_ws = resolved_url.starts_with("ws://");
-    let mut req = resolved_url.into_client_request().map_err(|e| {
+    let mut req = resolved_url.as_str().into_client_request().map_err(|e| {
         PrismError::Network(jdlive::redact_token(&format!("invalid ws request: {e}")))
     })?;
     for (k, v) in &endpoint.headers {
@@ -945,10 +1202,39 @@ async fn connect_and_pump(
         }
     }
 
-    let (ws_stream, _) = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        res = connect_async_with_config(req, None, false) => {
-            res.map_err(|e| PrismError::Network(jdlive::redact_token(&format!("ws connect failed: {e}"))))?
+    let site_mode = if is_overseas_site(platform) {
+        NetworkMode::ProxyRecommended
+    } else {
+        NetworkMode::Direct
+    };
+    let proxy_url = proxy_config.resolve_proxy_for_site(platform, site_mode);
+    let (ws_stream, _) = if let Some(ref p_url) = proxy_url {
+        let target_parsed = url::Url::parse(&resolved_url).map_err(|e| {
+            PrismError::Network(jdlive::redact_token(&format!("invalid ws url: {e}")))
+        })?;
+        let target_host = target_parsed
+            .host_str()
+            .ok_or_else(|| PrismError::Network("ws url missing host".to_string()))?
+            .to_string();
+        let target_port = target_parsed
+            .port_or_known_default()
+            .unwrap_or(if is_plain_ws { 80 } else { 443 });
+        let tcp = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            res = dial_tcp_via_proxy(p_url, &target_host, target_port) => res?,
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            res = client_async_tls_with_config(req, tcp, None, None) => {
+                res.map_err(|e| PrismError::Network(jdlive::redact_token(&format!("proxied ws connect failed: {e}"))))?
+            }
+        }
+    } else {
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            res = connect_async_with_config(req, None, false) => {
+                res.map_err(|e| PrismError::Network(jdlive::redact_token(&format!("ws connect failed: {e}"))))?
+            }
         }
     };
     let (mut sink, mut stream) = ws_stream.split();
@@ -1890,6 +2176,151 @@ mod tests {
             assert_eq!(events[0].text, "Hello live WS!");
             handle.stop();
             srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn danmaku_ws_connects_via_http_connect_and_socks5_proxies() {
+        use prism_net::tls_client::ProxyRoutingMode;
+
+        // Shared mock Twitch WS server
+        let spawn_ws = || async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(tcp).await.unwrap();
+                for _ in 0..4 {
+                    let _ = ws.next().await;
+                }
+                ws.send(Message::Text(
+                    "@display-name=ProxyUser :p!p@p.tmi.twitch.tv PRIVMSG #room :Proxied hello!\r\n"
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            });
+            (port, task)
+        };
+
+        // 1. Mock HTTP CONNECT proxy
+        {
+            let (ws_port, ws_task) = spawn_ws().await;
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = proxy_listener.local_addr().unwrap().port();
+            let proxy_task = tokio::spawn(async move {
+                let (mut client, _) = proxy_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1];
+                while buf.len() < 4096 {
+                    if client.read(&mut b).await.unwrap() == 0 {
+                        break;
+                    }
+                    buf.push(b[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                assert!(req.starts_with(&format!("CONNECT 127.0.0.1:{ws_port} HTTP/1.1")));
+                let mut upstream = TcpStream::connect(("127.0.0.1", ws_port)).await.unwrap();
+                client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+
+            let handle = LiveDanmakuHandle::spawn_with_proxy(
+                DanmakuEndpoint {
+                    platform_id: "twitch".to_string(),
+                    room_id: "room".to_string(),
+                    urls: vec![format!("ws://127.0.0.1:{ws_port}")],
+                    token: String::new(),
+                    uid: 0,
+                    buvid: String::new(),
+                    headers: BTreeMap::new(),
+                },
+                ProxyConfig {
+                    default_proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+                    routing_mode: ProxyRoutingMode::SmartSplit,
+                    outbound_policy: OutboundPolicy::AllowLoopback,
+                    ..ProxyConfig::default()
+                },
+                CancellationToken::new(),
+                32,
+                8,
+                32,
+                &Handle::current(),
+            )
+            .unwrap();
+            let evs = wait_for_events(&handle, 1).await;
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].text, "Proxied hello!");
+            handle.stop();
+            let _ = ws_task.await;
+            let _ = proxy_task.await;
+        }
+
+        // 2. Mock SOCKS5 proxy (no-auth, ATYP=domain)
+        {
+            let (ws_port, ws_task) = spawn_ws().await;
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = proxy_listener.local_addr().unwrap().port();
+            let proxy_task = tokio::spawn(async move {
+                let (mut client, _) = proxy_listener.accept().await.unwrap();
+                let mut g = [0u8; 3];
+                client.read_exact(&mut g).await.unwrap();
+                assert_eq!(g[0], 0x05);
+                client.write_all(&[0x05, 0x00]).await.unwrap();
+                let mut hdr = [0u8; 5];
+                client.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(hdr[3], 0x03);
+                let mut domain = vec![0u8; usize::from(hdr[4])];
+                client.read_exact(&mut domain).await.unwrap();
+                let mut port_b = [0u8; 2];
+                client.read_exact(&mut port_b).await.unwrap();
+                let port = u16::from_be_bytes(port_b);
+                assert_eq!(String::from_utf8_lossy(&domain), "127.0.0.1");
+                assert_eq!(port, ws_port);
+                let mut upstream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+
+            let handle = LiveDanmakuHandle::spawn_with_proxy(
+                DanmakuEndpoint {
+                    platform_id: "twitch".to_string(),
+                    room_id: "room".to_string(),
+                    urls: vec![format!("ws://127.0.0.1:{ws_port}")],
+                    token: String::new(),
+                    uid: 0,
+                    buvid: String::new(),
+                    headers: BTreeMap::new(),
+                },
+                ProxyConfig {
+                    default_proxy: Some(format!("socks5h://127.0.0.1:{proxy_port}")),
+                    routing_mode: ProxyRoutingMode::SmartSplit,
+                    outbound_policy: OutboundPolicy::AllowLoopback,
+                    ..ProxyConfig::default()
+                },
+                CancellationToken::new(),
+                32,
+                8,
+                32,
+                &Handle::current(),
+            )
+            .unwrap();
+            let evs = wait_for_events(&handle, 1).await;
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].text, "Proxied hello!");
+            handle.stop();
+            let _ = ws_task.await;
+            let _ = proxy_task.await;
         }
     }
 }

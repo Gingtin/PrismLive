@@ -10,7 +10,12 @@ import 'package:prism_live_app/theme/prism_theme.dart';
 import 'package:prism_live_app/widgets/danmaku_canvas_overlay.dart';
 
 class _FakeOfflineBackend implements OfflineTranslateBackend {
+  _FakeOfflineBackend({this.delayMs = 0});
+
+  final int delayMs;
   final List<String> translatedCalls = [];
+  int activeCalls = 0;
+  int maxObservedConcurrency = 0;
 
   @override
   Future<bool> deleteModel(String lang) async => true;
@@ -32,8 +37,19 @@ class _FakeOfflineBackend implements OfflineTranslateBackend {
     required String to,
     bool autoDownload = false,
   }) async {
-    translatedCalls.add('$from->$to:$text');
-    return (translated: '译:$text', latencyMs: 18);
+    activeCalls++;
+    if (activeCalls > maxObservedConcurrency) {
+      maxObservedConcurrency = activeCalls;
+    }
+    try {
+      if (delayMs > 0) {
+        await Future<void>.delayed(Duration(milliseconds: delayMs));
+      }
+      translatedCalls.add('$from->$to:$text');
+      return (translated: '译:$text', latencyMs: 18);
+    } finally {
+      activeCalls--;
+    }
   }
 
   @override
@@ -150,12 +166,28 @@ void main() {
         isFalse,
       );
 
-      // Slang fast-path (0ms, bypasses backend)
+      // Slang fast-path (0ms, bypasses backend, strips edge punctuation)
       expect(service.translateSyncIfCached('PogChamp', prefs), '太神了');
-      final slangRes = await service.translate('PogChamp', prefs: prefs);
+      expect(service.translateSyncIfCached('PogChamp!!!', prefs), '太神了');
+      expect(service.translateSyncIfCached('GG!', prefs), '打得好');
+      final slangRes = await service.translate('PogChamp!', prefs: prefs);
       expect(slangRes?.translated, '太神了');
       expect(slangRes?.latencyMs, 0);
       expect(backend.translatedCalls, isEmpty);
+
+      // Disk JSON strips cloudApiKey while retaining lastSubscriptionUrl
+      const diskPrefs = PrismUiPreferences(
+        lastSubscriptionUrl: 'https://sub.example.com/list',
+        translation: prefs,
+      );
+      final diskMap = diskPrefs.toDiskJson(stripSecrets: true);
+      expect(diskMap['lastSubscriptionUrl'], 'https://sub.example.com/list');
+      expect(
+        (diskMap['translation']! as Map<String, Object?>).containsKey(
+          'cloudApiKey',
+        ),
+        isFalse,
+      );
 
       // Offline backend + LRU cache hit
       final first = await service.translate(
@@ -368,6 +400,104 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(prefs.translation.targetOnTop, isFalse);
       expect(find.text('★ Bob: PogChamp'), findsOneWidget);
+    },
+  );
+
+  test(
+    'LiveTranslationService coalesces duplicate burst messages and enforces concurrency cap',
+    () async {
+      final backend = _FakeOfflineBackend(delayMs: 30);
+      final service = LiveTranslationService(
+        offlineBackend: backend,
+        maxConcurrent: 4,
+      );
+      const prefs = TranslationPreferences(
+        enabled: true,
+        engine: 'auto',
+        targetLang: 'zh',
+      );
+
+      // 10 identical concurrent calls coalesce into 1 backend request
+      final burst = await Future.wait([
+        for (var i = 0; i < 10; i++)
+          service.translate(
+            'same burst message',
+            prefs: prefs,
+            platformId: 'twitch',
+          ),
+      ]);
+      expect(
+        burst.every((r) => r?.translated == '译:same burst message'),
+        isTrue,
+      );
+      expect(backend.translatedCalls.length, 1);
+
+      // 10 distinct concurrent calls stay bounded at <= 4 in-flight
+      backend.maxObservedConcurrency = 0;
+      await Future.wait([
+        for (var i = 0; i < 10; i++)
+          service.translate(
+            'distinct line number $i',
+            prefs: prefs,
+            platformId: 'twitch',
+          ),
+      ]);
+      expect(backend.maxObservedConcurrency, lessThanOrEqualTo(4));
+      service.dispose();
+    },
+  );
+
+  testWidgets(
+    'PlayerScreen vertical stage renders proxy route pill and translate toggle',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(430, 932));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final fakeClient = _FakeP0Client();
+      final backend = _FakeOfflineBackend();
+      final service = LiveTranslationService(offlineBackend: backend);
+      addTearDown(service.dispose);
+
+      PrismUiPreferences prefs = const PrismUiPreferences(
+        proxyPreset: 'system',
+        proxyRoutingMode: 'smart_split',
+        customProxyUrl: 'http://127.0.0.1:7897',
+        translation: TranslationPreferences(enabled: false),
+      );
+      const item = LiveCardItem(
+        platformId: 'twitch',
+        roomId: 'v_room',
+        title: 'Vertical Stage Stream',
+        creatorName: 'VStreamer',
+        domain: ContentDomainKind.gamingEsports,
+        aspect: AspectProfile.portrait9x16,
+        specBadge: '1080P60',
+        viewerLabel: '8K',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PrismTheme.build(PrismAesthetic.obsidianCinema),
+          home: StatefulBuilder(
+            builder: (context, setState) => PlayerScreen(
+              item: item,
+              initialMode: StageLayoutMode.vertical,
+              client: fakeClient,
+              translationService: service,
+              uiPreferences: prefs,
+              onUiPreferencesChanged: (next) => setState(() => prefs = next),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('海外代理'), findsOneWidget);
+      expect(find.byIcon(Icons.translate_rounded), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.translate_rounded));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(prefs.translation.enabled, isTrue);
     },
   );
 }

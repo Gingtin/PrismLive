@@ -211,6 +211,36 @@ pub struct ProxyConfig {
     pub outbound_policy: OutboundPolicy,
 }
 
+impl ProxyConfig {
+    /// Resolves the effective outbound proxy URL (if any) for `site` and `mode`,
+    /// serving as the single source of truth shared across HTTP, relay, and danmaku transports.
+    pub fn resolve_proxy_for_site(&self, site: &str, mode: NetworkMode) -> Option<String> {
+        let site_key = site.trim().to_ascii_lowercase();
+        let candidate = match self.routing_mode {
+            ProxyRoutingMode::Direct => None,
+            ProxyRoutingMode::GlobalProxy => self
+                .site_proxies
+                .get(&site_key)
+                .or_else(|| self.site_proxies.get(site))
+                .or(self.default_proxy.as_ref())
+                .cloned(),
+            ProxyRoutingMode::SmartSplit => self
+                .site_proxies
+                .get(&site_key)
+                .or_else(|| self.site_proxies.get(site))
+                .cloned()
+                .or_else(|| {
+                    if mode != NetworkMode::Direct || is_overseas_site(&site_key) {
+                        self.default_proxy.clone()
+                    } else {
+                        None
+                    }
+                }),
+        };
+        candidate.filter(|u| !u.trim().is_empty())
+    }
+}
+
 /// Stealth TLS Client Engine with browser fingerprint simulation
 #[derive(Clone)]
 pub struct StealthTlsClient {
@@ -390,28 +420,7 @@ impl StealthTlsClient {
     ) -> Result<Client, TlsClientError> {
         let (proxy_target, policy) = {
             let config = self.config.read();
-            let site_key = site.trim().to_ascii_lowercase();
-            let target = match config.routing_mode {
-                ProxyRoutingMode::Direct => None,
-                ProxyRoutingMode::GlobalProxy => config
-                    .site_proxies
-                    .get(&site_key)
-                    .or_else(|| config.site_proxies.get(site))
-                    .or(config.default_proxy.as_ref())
-                    .cloned(),
-                ProxyRoutingMode::SmartSplit => config
-                    .site_proxies
-                    .get(&site_key)
-                    .or_else(|| config.site_proxies.get(site))
-                    .cloned()
-                    .or_else(|| {
-                        if mode != NetworkMode::Direct || is_overseas_site(&site_key) {
-                            config.default_proxy.clone()
-                        } else {
-                            None
-                        }
-                    }),
-            };
+            let target = config.resolve_proxy_for_site(site, mode);
             (target, config.outbound_policy)
         };
 

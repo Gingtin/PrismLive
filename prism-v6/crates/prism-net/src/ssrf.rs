@@ -172,6 +172,54 @@ pub fn validate_outbound_url_with_policy(raw: &str, policy: OutboundPolicy) -> P
     Ok(parsed)
 }
 
+/// Resolves `host:port` and verifies that EVERY resolved IP satisfies `policy`,
+/// failing closed on loopback, RFC1918, metadata, or reserved addresses under `StrictSsrf`.
+pub async fn resolve_and_validate_host(
+    host: &str,
+    port: u16,
+    policy: OutboundPolicy,
+) -> PrismResult<Vec<SocketAddr>> {
+    let raw = host.trim();
+    if raw.is_empty() {
+        return Err(PrismError::SecurityPolicy("missing host".to_string()));
+    }
+    let unbracketed = raw.trim_start_matches('[').trim_end_matches(']');
+    if policy != OutboundPolicy::AllowLoopback {
+        let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if normalized == "localhost" || normalized.ends_with(".localhost") {
+            return Err(PrismError::SecurityPolicy(
+                "loopback hostname blocked".to_string(),
+            ));
+        }
+    }
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if !is_allowed_ip_with_policy(ip, policy) {
+            return Err(PrismError::SecurityPolicy(format!(
+                "disallowed target IP `{ip}`"
+            )));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((unbracketed, port))
+        .await
+        .map_err(|e| PrismError::Network(format!("DNS resolve failed for `{unbracketed}`: {e}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(PrismError::Network(format!(
+            "no DNS records found for `{unbracketed}`"
+        )));
+    }
+    for addr in &resolved {
+        if !is_allowed_ip_with_policy(addr.ip(), policy) {
+            return Err(PrismError::SecurityPolicy(format!(
+                "resolved IP `{}` for `{unbracketed}` blocked by SSRF policy",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(resolved)
+}
+
 #[derive(Debug, Clone)]
 struct DnsCacheEntry {
     expires_at: Instant,
@@ -331,5 +379,30 @@ mod tests {
             resolver.cache_get("example.com", now + DNS_CACHE_TTL + Duration::from_secs(1)),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_host_blocks_private_loopback_metadata_and_allows_fake_ip() {
+        for blocked in [
+            "::1",
+            "[::1]",
+            "169.254.169.254",
+            "192.168.1.1",
+            "10.0.0.1",
+            "localhost",
+            "127.0.0.1",
+        ] {
+            let res = resolve_and_validate_host(blocked, 443, OutboundPolicy::StrictSsrf).await;
+            assert!(
+                matches!(res, Err(PrismError::SecurityPolicy(_))),
+                "expected SecurityPolicy for {blocked}, got {res:?}"
+            );
+        }
+        let ok = resolve_and_validate_host("198.18.0.1", 443, OutboundPolicy::StrictSsrf)
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].ip().to_string(), "198.18.0.1");
+        assert_eq!(ok[0].port(), 443);
     }
 }
