@@ -566,6 +566,53 @@ class WatchHistoryEntryDto {
   final int durationSecs;
 }
 
+class LocalProxyCandidateDto {
+  const LocalProxyCandidateDto({
+    required this.name,
+    required this.scheme,
+    required this.host,
+    required this.port,
+    required this.proxyUrl,
+    required this.rttMs,
+    this.clashApiUrl,
+  });
+
+  final String name;
+  final String scheme;
+  final String host;
+  final int port;
+  final String proxyUrl;
+  final int rttMs;
+  final String? clashApiUrl;
+}
+
+class ProxySubscriptionNodeDto {
+  const ProxySubscriptionNodeDto({
+    required this.name,
+    required this.protocol,
+    required this.host,
+    required this.port,
+    required this.rawUri,
+    this.rttMs,
+  });
+
+  final String name;
+  final String protocol;
+  final String host;
+  final int port;
+  final String rawUri;
+  final int? rttMs;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'protocol': protocol,
+    'host': host,
+    'port': port,
+    'raw_uri': rawUri,
+    'rtt_ms': rttMs,
+  };
+}
+
 /// 1:1 Dart interface matching `crates/prism-ffi/src/lib.rs` and `src/rpc.rs`.
 /// Implemented by [FfiPrismCoreClient] (multi-isolate background `dart:ffi` pool
 /// talking to `libprism_ffi.so` / `prism_ffi.dll`) and [StubPrismCoreClient]
@@ -581,7 +628,16 @@ abstract class PrismCoreClient {
   Stream<AppEventDto> events();
   Future<bool> cancelRequest(String requestId);
   Future<int> cancelAllRequests();
-  Future<MutationAckDto> setNetworkProxy(String? defaultProxy);
+  Future<MutationAckDto> setNetworkProxy(
+    String? defaultProxy, {
+    String routingMode = 'smart_split',
+  });
+  Future<List<LocalProxyCandidateDto>> probeLocalProxies();
+  Future<List<ProxySubscriptionNodeDto>> parseProxySubscription(String raw);
+  Future<List<ProxySubscriptionNodeDto>> probeProxyNodes(
+    List<ProxySubscriptionNodeDto> nodes, {
+    int timeoutMs = 1800,
+  });
 
   // --- Discovery, Batch Probe & Room Metadata ---
   Future<List<PlatformSummary>> listPlatforms();
@@ -977,12 +1033,63 @@ class StubPrismCoreClient implements PrismCoreClient {
   Future<int> cancelAllRequests() async => 0;
 
   @override
-  Future<MutationAckDto> setNetworkProxy(String? defaultProxy) async =>
-      MutationAckDto(
-        id: 'network_proxy',
-        ok: true,
-        updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+  Future<MutationAckDto> setNetworkProxy(
+    String? defaultProxy, {
+    String routingMode = 'smart_split',
+  }) async => MutationAckDto(
+    id: 'network_proxy',
+    ok: true,
+    updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+  );
+
+  @override
+  Future<List<LocalProxyCandidateDto>> probeLocalProxies() async => const [];
+
+  @override
+  Future<List<ProxySubscriptionNodeDto>> parseProxySubscription(
+    String raw,
+  ) async {
+    final nodes = <ProxySubscriptionNodeDto>[];
+    for (final line in raw.split(RegExp(r'\r?\n'))) {
+      final t = line.trim();
+      final idx = t.indexOf('://');
+      if (idx <= 0) continue;
+      final proto = t.substring(0, idx).toLowerCase();
+      final rest = t.substring(idx + 3);
+      final hashIdx = rest.indexOf('#');
+      final name = hashIdx >= 0
+          ? Uri.decodeComponent(rest.substring(hashIdx + 1)).trim()
+          : proto.toUpperCase();
+      final main = hashIdx >= 0 ? rest.substring(0, hashIdx) : rest;
+      final atIdx = main.lastIndexOf('@');
+      final hostPort = (atIdx >= 0 ? main.substring(atIdx + 1) : main)
+          .split('?')
+          .first
+          .split('/')
+          .first;
+      final colon = hostPort.lastIndexOf(':');
+      if (colon <= 0) continue;
+      final host = hostPort.substring(0, colon);
+      final port = int.tryParse(hostPort.substring(colon + 1)) ?? 0;
+      if (host.isEmpty || port <= 0) continue;
+      nodes.add(
+        ProxySubscriptionNodeDto(
+          name: name.isEmpty ? '$host:$port' : name,
+          protocol: proto,
+          host: host,
+          port: port,
+          rawUri: t,
+        ),
       );
+    }
+    return nodes;
+  }
+
+  @override
+  Future<List<ProxySubscriptionNodeDto>> probeProxyNodes(
+    List<ProxySubscriptionNodeDto> nodes, {
+    int timeoutMs = 1800,
+  }) async => nodes;
 
   @override
   Future<List<PlatformSummary>> listPlatforms() async => const [

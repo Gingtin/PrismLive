@@ -149,9 +149,12 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         debugPrint('Failed to sync saved policy on boot: $polErr');
       }
       final proxy = prefs.effectiveProxyUrl();
-      if (proxy != null) {
+      if (proxy != null || prefs.proxyRoutingMode == 'direct') {
         try {
-          await ffiClient.setNetworkProxy(proxy);
+          await ffiClient.setNetworkProxy(
+            proxy,
+            routingMode: prefs.proxyRoutingMode,
+          );
         } on Object catch (proxyErr) {
           vaultWarning = vaultWarning == null
               ? '已保存代理配置无效，暂未启用代理：$proxyErr'

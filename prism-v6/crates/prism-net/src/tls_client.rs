@@ -154,11 +154,59 @@ pub enum NetworkMode {
     ProxyRequired,
 }
 
+/// Global proxy routing strategy for live adapters, relay sessions, and plugins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyRoutingMode {
+    /// Domestic platforms & IPTV connect directly; overseas platforms & external plugins use proxy.
+    #[default]
+    SmartSplit,
+    /// All platforms (except direct loopback) route through the configured proxy.
+    GlobalProxy,
+    /// All platforms bypass the configured proxy and connect directly.
+    Direct,
+}
+
+/// Domestic live platforms and IPTV that should connect directly under `SmartSplit`.
+const DOMESTIC_DIRECT_SITES: &[&str] = &[
+    "bilibili",
+    "douyu",
+    "huya",
+    "douyin",
+    "kuaishou",
+    "xiaohongshu",
+    "weibo",
+    "yy",
+    "cc",
+    "acfun",
+    "inke",
+    "kilakila",
+    "missevan",
+    "jdlive",
+    "kugoulive",
+    "baidulive",
+    "sixroom",
+    "looklive",
+    "iptv",
+];
+
+/// Returns `true` when `site` is an overseas platform or external plugin that benefits
+/// from routing through the configured outbound proxy under `ProxyRoutingMode::SmartSplit`.
+pub fn is_overseas_site(site: &str) -> bool {
+    let key = site.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    !DOMESTIC_DIRECT_SITES.contains(&key.as_str())
+}
+
 /// Proxy and outbound security configuration for routing
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub default_proxy: Option<String>,
     pub site_proxies: HashMap<String, String>,
+    #[serde(default)]
+    pub routing_mode: ProxyRoutingMode,
     #[serde(default)]
     pub outbound_policy: OutboundPolicy,
 }
@@ -342,13 +390,27 @@ impl StealthTlsClient {
     ) -> Result<Client, TlsClientError> {
         let (proxy_target, policy) = {
             let config = self.config.read();
-            let target = match mode {
-                NetworkMode::Direct => None,
-                NetworkMode::ProxyRecommended | NetworkMode::ProxyRequired => config
+            let site_key = site.trim().to_ascii_lowercase();
+            let target = match config.routing_mode {
+                ProxyRoutingMode::Direct => None,
+                ProxyRoutingMode::GlobalProxy => config
                     .site_proxies
-                    .get(site)
+                    .get(&site_key)
+                    .or_else(|| config.site_proxies.get(site))
                     .or(config.default_proxy.as_ref())
                     .cloned(),
+                ProxyRoutingMode::SmartSplit => config
+                    .site_proxies
+                    .get(&site_key)
+                    .or_else(|| config.site_proxies.get(site))
+                    .cloned()
+                    .or_else(|| {
+                        if mode != NetworkMode::Direct || is_overseas_site(&site_key) {
+                            config.default_proxy.clone()
+                        } else {
+                            None
+                        }
+                    }),
             };
             (target, config.outbound_policy)
         };
@@ -651,5 +713,56 @@ Connection: close\r\n\r\nok";
             });
             assert!(res.is_ok(), "expected proxy `{good}` to validate");
         }
+    }
+
+    #[test]
+    fn smart_split_routes_domestic_direct_and_overseas_via_proxy() {
+        assert!(!is_overseas_site("bilibili"));
+        assert!(!is_overseas_site("HUYA"));
+        assert!(!is_overseas_site("iptv"));
+        assert!(is_overseas_site("twitch"));
+        assert!(is_overseas_site("youtube"));
+        assert!(is_overseas_site("custom_ext_plugin"));
+
+        let resolve_target = |routing_mode: ProxyRoutingMode, site: &str, mode: NetworkMode| {
+            let cfg = ProxyConfig {
+                default_proxy: Some("http://127.0.0.1:7890".to_string()),
+                routing_mode,
+                ..ProxyConfig::default()
+            };
+            let site_key = site.trim().to_ascii_lowercase();
+            match cfg.routing_mode {
+                ProxyRoutingMode::Direct => None,
+                ProxyRoutingMode::GlobalProxy => cfg.default_proxy.clone(),
+                ProxyRoutingMode::SmartSplit => {
+                    if mode != NetworkMode::Direct || is_overseas_site(&site_key) {
+                        cfg.default_proxy.clone()
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+
+        assert_eq!(
+            resolve_target(ProxyRoutingMode::SmartSplit, "douyu", NetworkMode::Direct),
+            None
+        );
+        assert_eq!(
+            resolve_target(ProxyRoutingMode::SmartSplit, "twitch", NetworkMode::Direct).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            resolve_target(ProxyRoutingMode::GlobalProxy, "douyu", NetworkMode::Direct).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            resolve_target(
+                ProxyRoutingMode::Direct,
+                "youtube",
+                NetworkMode::ProxyRequired
+            ),
+            None
+        );
     }
 }

@@ -791,10 +791,77 @@ class FfiPrismCoreClient implements PrismCoreClient {
       ((await _call('cancel_all_requests')) as num?)?.toInt() ?? 0;
 
   @override
-  Future<MutationAckDto> setNetworkProxy(String? defaultProxy) async =>
-      _parseAck(
-        await _call('set_network_proxy', {'default_proxy': defaultProxy}),
-      );
+  Future<MutationAckDto> setNetworkProxy(
+    String? defaultProxy, {
+    String routingMode = 'smart_split',
+  }) async => _parseAck(
+    await _call('set_network_proxy', {
+      'default_proxy': defaultProxy,
+      'routing_mode': routingMode,
+    }),
+  );
+
+  @override
+  Future<List<LocalProxyCandidateDto>> probeLocalProxies() async {
+    final raw =
+        await _call('probe_local_proxies') as List<Object?>? ?? const [];
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => LocalProxyCandidateDto(
+            name: m['name']?.toString() ?? '',
+            scheme: m['scheme']?.toString() ?? 'http',
+            host: m['host']?.toString() ?? '127.0.0.1',
+            port: (m['port'] as num?)?.toInt() ?? 0,
+            proxyUrl: m['proxy_url']?.toString() ?? '',
+            rttMs: (m['rtt_ms'] as num?)?.toInt() ?? 0,
+            clashApiUrl: m['clash_api_url']?.toString(),
+          ),
+        )
+        .toList();
+  }
+
+  @override
+  Future<List<ProxySubscriptionNodeDto>> parseProxySubscription(
+    String raw,
+  ) async {
+    final res =
+        await _call('parse_proxy_subscription', {'raw': raw})
+            as List<Object?>? ??
+        const [];
+    return _parseProxyNodes(res);
+  }
+
+  @override
+  Future<List<ProxySubscriptionNodeDto>> probeProxyNodes(
+    List<ProxySubscriptionNodeDto> nodes, {
+    int timeoutMs = 1800,
+  }) async {
+    final res =
+        await _call('probe_proxy_nodes', {
+              'nodes': nodes.map((n) => n.toJson()).toList(),
+              'timeout_ms': timeoutMs,
+            })
+            as List<Object?>? ??
+        const [];
+    return _parseProxyNodes(res);
+  }
+
+  List<ProxySubscriptionNodeDto> _parseProxyNodes(List<Object?> raw) {
+    return raw
+        .whereType<Map<String, Object?>>()
+        .map(
+          (m) => ProxySubscriptionNodeDto(
+            name: m['name']?.toString() ?? '',
+            protocol: m['protocol']?.toString() ?? 'proxy',
+            host: m['host']?.toString() ?? '',
+            port: (m['port'] as num?)?.toInt() ?? 0,
+            rawUri: m['raw_uri']?.toString() ?? '',
+            rttMs: (m['rtt_ms'] as num?)?.toInt(),
+          ),
+        )
+        .toList();
+  }
 
   // --- Discovery, Batch Probe & Scene Presets ---
 

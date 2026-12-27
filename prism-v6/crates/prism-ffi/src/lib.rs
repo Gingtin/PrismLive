@@ -27,7 +27,7 @@ use prism_iptv::{
     filter_channels, parse_m3u_playlist, parse_xmltv, EpgProgramme, IptvChannel, ParsedM3uPlaylist,
 };
 use prism_net::ssrf::OutboundPolicy;
-use prism_net::tls_client::{Method, NetworkMode, ProxyConfig, StealthTlsClient};
+use prism_net::tls_client::{Method, NetworkMode, ProxyConfig, ProxyRoutingMode, StealthTlsClient};
 use prism_plugin::{
     verify_plugin_bundle, JsPluginLimits, JsPluginRuntime, PluginManifest, PluginVerifyOptions,
     VerifiedPlugin,
@@ -280,6 +280,7 @@ struct CoreLifecycle {
     runtime: Runtime,
     foreground_token: Mutex<CancellationToken>,
     current_proxy: RwLock<Option<String>>,
+    current_routing_mode: RwLock<ProxyRoutingMode>,
     core_client: RwLock<Arc<LiveCoreClient>>,
     iptv_client: RwLock<Arc<StealthTlsClient>>,
     session_manager: Mutex<Option<Arc<SessionManager>>>,
@@ -323,6 +324,7 @@ fn lifecycle() -> PrismResult<&'static CoreLifecycle> {
             runtime,
             foreground_token: Mutex::new(CancellationToken::new()),
             current_proxy: RwLock::new(None),
+            current_routing_mode: RwLock::new(ProxyRoutingMode::SmartSplit),
             core_client: RwLock::new(core_client),
             iptv_client: RwLock::new(iptv_client),
             session_manager: Mutex::new(None),
@@ -470,11 +472,37 @@ fn check_plugin_policy(
     Ok(())
 }
 
-/// Updates the runtime proxy configuration for live adapters, IPTV fetching, and plugins.
+/// Candidate local proxy port detected on `127.0.0.1` without requiring `VpnService`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalProxyCandidate {
+    pub name: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub proxy_url: String,
+    pub rtt_ms: u32,
+    pub clash_api_url: Option<String>,
+}
+
+/// Lightweight parsed node from a proxy subscription (Base64 URI list, Clash YAML, or sing-box JSON).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProxySubscriptionNode {
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    pub raw_uri: String,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+}
+
+/// Updates the runtime proxy configuration & routing mode for live adapters, IPTV, relay, and plugins.
 pub async fn set_network_proxy_async(
     default_proxy: Option<String>,
+    routing_mode: Option<ProxyRoutingMode>,
 ) -> Result<MutationAck, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
+    let eff_routing = routing_mode.unwrap_or_else(|| *lc.current_routing_mode.read());
     let cleaned = default_proxy
         .as_deref()
         .map(str::trim)
@@ -482,10 +510,12 @@ pub async fn set_network_proxy_async(
         .map(ToString::to_string);
     let cfg_core = ProxyConfig {
         default_proxy: cleaned.clone(),
+        routing_mode: eff_routing,
         ..ProxyConfig::default()
     };
     let cfg_iptv = ProxyConfig {
-        default_proxy: cleaned,
+        default_proxy: cleaned.clone(),
+        routing_mode: eff_routing,
         outbound_policy: OutboundPolicy::StrictSsrf,
         ..ProxyConfig::default()
     };
@@ -499,16 +529,15 @@ pub async fn set_network_proxy_async(
         .await
         .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
         .map_err(AppError::from)?;
-    *lc.current_proxy.write() = default_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    *lc.current_proxy.write() = cleaned.clone();
+    *lc.current_routing_mode.write() = eff_routing;
     *lc.core_client.write() = new_core;
     *lc.iptv_client.write() = Arc::clone(&new_iptv);
     if let Some(relay_engine) = lc.relay.lock().clone() {
-        let relay_proxy = lc.current_proxy.read().clone();
         relay_engine
             .update_proxy(ProxyConfig {
-                default_proxy: relay_proxy,
+                default_proxy: cleaned,
+                routing_mode: eff_routing,
                 ..ProxyConfig::default()
             })
             .map_err(AppError::Validation)?;
@@ -630,8 +659,10 @@ pub fn relay_ensure_started(default_proxy: Option<String>) -> PrismResult<u16> {
     }
 
     let effective_proxy = default_proxy.or_else(|| lc.current_proxy.read().clone());
+    let eff_routing = *lc.current_routing_mode.read();
     let proxy_cfg = ProxyConfig {
         default_proxy: effective_proxy,
+        routing_mode: eff_routing,
         ..ProxyConfig::default()
     };
     let handle = lc.runtime.handle().clone();
@@ -2975,6 +3006,450 @@ pub async fn plugin_probe_async(
 // Sites, Spaces, IPTV, Scene Presets & Plugins FFI
 // ---------------------------------------------------------------------------
 
+async fn tcp_probe_ms(host: &str, port: u16, timeout_ms: u64) -> Option<u32> {
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let start = std::time::Instant::now();
+    let fut = tokio::net::TcpStream::connect(&addr);
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(Ok(_stream)) => {
+            let ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            Some(ms.max(1))
+        }
+        _ => None,
+    }
+}
+
+/// Concurrently probes well-known local proxy client ports on `127.0.0.1`
+/// (`v2rayNG`, `Clash/Mihomo`, `sing-box`) and optional Clash controller API ports.
+pub async fn probe_local_proxies_async() -> Result<Vec<LocalProxyCandidate>, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    let candidates: &[(&str, &str, u16, Option<u16>)] = &[
+        ("v2rayNG / v2rayN (SOCKS5)", "socks5", 10808, None),
+        ("v2rayNG / v2rayN (HTTP)", "http", 10809, None),
+        ("Clash / Mihomo (Mixed)", "http", 7897, Some(9097)),
+        ("Clash / Mihomo (HTTP)", "http", 7890, Some(9090)),
+        ("Clash (SOCKS5)", "socks5", 7891, Some(9090)),
+        ("sing-box (Mixed)", "http", 2080, None),
+    ];
+    let mut handles = Vec::with_capacity(candidates.len());
+    for &(name, scheme, port, api_port) in candidates {
+        handles.push(lc.runtime.spawn(async move {
+            let rtt_ms = tcp_probe_ms("127.0.0.1", port, 350).await?;
+            let clash_api_url = if let Some(ap) = api_port {
+                if tcp_probe_ms("127.0.0.1", ap, 200).await.is_some() {
+                    Some(format!("http://127.0.0.1:{ap}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some(LocalProxyCandidate {
+                name: name.to_string(),
+                scheme: scheme.to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+                proxy_url: format!("{scheme}://127.0.0.1:{port}"),
+                rtt_ms,
+                clash_api_url,
+            })
+        }));
+    }
+    let mut found = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.await {
+            found.push(item);
+        }
+    }
+    found.sort_by_key(|c| (c.rtt_ms, c.port));
+    Ok(found)
+}
+
+fn decode_lenient_base64(input: &str) -> Option<String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+
+    let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.len() < 8 {
+        return None;
+    }
+    for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+        if let Ok(bytes) = engine.decode(&compact) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn split_host_port_lenient(authority: &str) -> Option<(String, u16)> {
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    let clean = host_part.split(['/', '?', '#']).next().unwrap_or(host_part);
+    if let Some(after) = clean.strip_prefix('[') {
+        let (h, rest) = after.split_once(']')?;
+        let port_str = rest.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        if !h.is_empty() && port > 0 {
+            return Some((h.to_string(), port));
+        }
+        return None;
+    }
+    let (h, p) = clean.rsplit_once(':')?;
+    let port = p.parse::<u16>().ok()?;
+    let host = h.trim();
+    if !host.is_empty() && port > 0 {
+        Some((host.to_string(), port))
+    } else {
+        None
+    }
+}
+
+fn parse_uri_node(line: &str) -> Option<ProxySubscriptionNode> {
+    let trimmed = line.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let protocol = scheme_raw.to_ascii_lowercase();
+    if let Some(b64_body) = (protocol == "vmess").then_some(rest) {
+        let (payload, frag) = match b64_body.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (b64_body, None),
+        };
+        if let Some(decoded) = decode_lenient_base64(payload) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&decoded) {
+                let host = v
+                    .get("add")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let port = v
+                    .get("port")
+                    .and_then(|x| {
+                        x.as_u64()
+                            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    })
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(0);
+                if !host.is_empty() && port > 0 {
+                    let name = v
+                        .get("ps")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| frag.map(percent_decode_simple))
+                        .unwrap_or_else(|| format!("{host}:{port}"));
+                    return Some(ProxySubscriptionNode {
+                        name,
+                        protocol: "vmess".to_string(),
+                        host,
+                        port,
+                        raw_uri: trimmed.to_string(),
+                        rtt_ms: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if !matches!(
+        protocol.as_str(),
+        "vless" | "trojan" | "ss" | "hy2" | "hysteria2" | "socks5" | "socks" | "http" | "https"
+    ) {
+        return None;
+    }
+
+    let (without_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(percent_decode_simple(f))),
+        None => (rest, None),
+    };
+    let hp = if protocol == "ss" && !without_frag.contains('@') {
+        let decoded =
+            decode_lenient_base64(without_frag.split('?').next().unwrap_or(without_frag))?;
+        split_host_port_lenient(&decoded)?
+    } else {
+        split_host_port_lenient(without_frag)?
+    };
+    let name = frag
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}:{}", hp.0, hp.1));
+    let canonical_proto = if protocol == "hysteria2" {
+        "hy2".to_string()
+    } else {
+        protocol
+    };
+    Some(ProxySubscriptionNode {
+        name,
+        protocol: canonical_proto,
+        host: hp.0,
+        port: hp.1,
+        raw_uri: trimmed.to_string(),
+        rtt_ms: None,
+    })
+}
+
+fn parse_singbox_outbounds(text: &str) -> Vec<ProxySubscriptionNode> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(outbounds) = root.get("outbounds").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in outbounds {
+        let Some(host) = item
+            .get("server")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(port) = item
+            .get("server_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        let proto = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("proxy")
+            .trim()
+            .to_ascii_lowercase();
+        let name = item
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(host)
+            .to_string();
+        out.push(ProxySubscriptionNode {
+            name: name.clone(),
+            protocol: proto.clone(),
+            host: host.to_string(),
+            port,
+            raw_uri: format!("{proto}://{host}:{port}#{name}"),
+            rtt_ms: None,
+        });
+    }
+    out
+}
+
+fn yaml_unquote(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn extract_yaml_field(block: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    // Handle inline flow mapping `{ name: ..., server: ..., port: ... }`
+    let inner = block
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'));
+    if let Some(flow) = inner {
+        for part in flow.split(',') {
+            let p = part.trim();
+            if let Some(val) = p.strip_prefix(&prefix) {
+                let unq = yaml_unquote(val);
+                if !unq.is_empty() {
+                    return Some(unq);
+                }
+            }
+        }
+        return None;
+    }
+    for line in block.lines() {
+        let t = line.trim().trim_start_matches('-').trim();
+        if let Some(val) = t.strip_prefix(&prefix) {
+            let unq = yaml_unquote(val);
+            if !unq.is_empty() {
+                return Some(unq);
+            }
+        }
+    }
+    None
+}
+
+fn parse_clash_yaml_proxies(text: &str) -> Vec<ProxySubscriptionNode> {
+    let mut in_proxies = false;
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 && trimmed.starts_with("proxies:") {
+            in_proxies = true;
+            continue;
+        }
+        if in_proxies && indent == 0 && !trimmed.starts_with('-') {
+            break;
+        }
+        if !in_proxies {
+            continue;
+        }
+        if let Some(item_start) = trimmed.strip_prefix('-') {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+            current.push_str(item_start.trim());
+            current.push('\n');
+        } else {
+            current.push_str(trimmed);
+            current.push('\n');
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut nodes = Vec::new();
+    for block in blocks {
+        let Some(host) = extract_yaml_field(&block, "server") else {
+            continue;
+        };
+        let Some(port) = extract_yaml_field(&block, "port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        let protocol = extract_yaml_field(&block, "type")
+            .unwrap_or_else(|| "proxy".to_string())
+            .to_ascii_lowercase();
+        let name = extract_yaml_field(&block, "name").unwrap_or_else(|| format!("{host}:{port}"));
+        nodes.push(ProxySubscriptionNode {
+            name: name.clone(),
+            protocol: protocol.clone(),
+            host: host.clone(),
+            port,
+            raw_uri: format!("{protocol}://{host}:{port}#{name}"),
+            rtt_ms: None,
+        });
+    }
+    nodes
+}
+
+/// Tolerantly parses Base64 URI lists, plain URI lines, Clash/Mihomo YAML, and sing-box JSON
+/// subscriptions into deduplicated `ProxySubscriptionNode` records (capped at 256 nodes).
+pub fn parse_proxy_subscription(raw: &str) -> Vec<ProxySubscriptionNode> {
+    let cleaned = raw.trim().trim_start_matches('\u{feff}');
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let decoded_storage;
+    let body = if !cleaned.contains("://")
+        && !cleaned.contains("proxies:")
+        && !cleaned.contains("\"outbounds\"")
+    {
+        if let Some(dec) = decode_lenient_base64(cleaned) {
+            decoded_storage = dec;
+            decoded_storage.as_str()
+        } else {
+            cleaned
+        }
+    } else {
+        cleaned
+    };
+
+    let mut raw_nodes = if body.trim_start().starts_with('{') && body.contains("\"outbounds\"") {
+        parse_singbox_outbounds(body)
+    } else if body.contains("proxies:") {
+        parse_clash_yaml_proxies(body)
+    } else {
+        body.lines().filter_map(parse_uri_node).collect()
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    raw_nodes.retain(|n| {
+        if n.host.is_empty() || n.port == 0 {
+            return false;
+        }
+        seen.insert((n.protocol.clone(), n.host.to_ascii_lowercase(), n.port))
+    });
+    raw_nodes.truncate(256);
+    raw_nodes
+}
+
+/// Concurrently measures TCP connect RTT for parsed proxy subscription nodes.
+pub async fn probe_proxy_nodes_async(
+    nodes: Vec<ProxySubscriptionNode>,
+    timeout_ms: u64,
+) -> Result<Vec<ProxySubscriptionNode>, AppError> {
+    let _ = lifecycle().map_err(AppError::from)?;
+    let bounded_timeout = timeout_ms.clamp(250, 5000);
+    let sem = Arc::new(Semaphore::new(16));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for mut node in nodes {
+        let sem_c = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                node.rtt_ms = None;
+                return node;
+            };
+            let host_low = node.host.trim().to_ascii_lowercase();
+            if host_low.is_empty() || host_low == "localhost" || host_low.starts_with("127.") {
+                node.rtt_ms = None;
+                return node;
+            }
+            node.rtt_ms = tcp_probe_ms(&node.host, node.port, bounded_timeout).await;
+            node
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(n) = res {
+            results.push(n);
+        }
+    }
+    results.sort_by_key(|n| match n.rtt_ms {
+        Some(ms) => (0u8, ms),
+        None => (1u8, u32::MAX),
+    });
+    Ok(results)
+}
+
 pub fn list_default_spaces() -> Vec<SpaceCollection> {
     prism_store::default_spaces()
 }
@@ -3752,7 +4227,7 @@ pub(crate) mod tests {
         );
         assert_eq!(m3u_resp["data"]["channels"].as_array().unwrap().len(), 1);
 
-        // 2. set_network_proxy rejects malformed proxy URL fail-closed
+        // 2. set_network_proxy rejects malformed proxy URL fail-closed and honors routing_mode
         let bad_proxy_resp = rpc_call(
             "set_network_proxy",
             serde_json::json!({ "proxy_url": "ftp://invalid-proxy-scheme:1080" }),
@@ -3768,9 +4243,37 @@ pub(crate) mod tests {
         );
         let ok_proxy_resp = rpc_call(
             "set_network_proxy",
-            serde_json::json!({ "proxy_url": null }),
+            serde_json::json!({ "proxy_url": null, "routing_mode": "smart_split" }),
         );
         assert_eq!(ok_proxy_resp["ok"], true);
+
+        // 2b. parse_proxy_subscription handles Base64 URI list, Clash YAML, and sing-box JSON
+        use base64::Engine;
+        let raw_uris = "vless://uuid@edge.example.com:443?type=ws#US-Node\nhy2://pass@jp.example.com:8443#JP-Fast\n";
+        let b64_sub = base64::engine::general_purpose::STANDARD.encode(raw_uris);
+        let sub_b64 = rpc_call(
+            "parse_proxy_subscription",
+            serde_json::json!({ "raw": b64_sub }),
+        );
+        assert_eq!(sub_b64["ok"], true);
+        assert_eq!(sub_b64["data"].as_array().unwrap().len(), 2);
+
+        let clash_yaml =
+            "proxies:\n  - { name: HK-01, type: trojan, server: hk.example.com, port: 443 }\n";
+        let sub_yaml = rpc_call(
+            "parse_proxy_subscription",
+            serde_json::json!({ "raw": clash_yaml }),
+        );
+        assert_eq!(sub_yaml["ok"], true);
+        assert_eq!(sub_yaml["data"][0]["host"], "hk.example.com");
+
+        let singbox_json = r#"{"outbounds":[{"tag":"SG-01","type":"vless","server":"sg.example.com","server_port":443}]}"#;
+        let sub_sb = rpc_call(
+            "parse_proxy_subscription",
+            serde_json::json!({ "raw": singbox_json }),
+        );
+        assert_eq!(sub_sb["ok"], true);
+        assert_eq!(sub_sb["data"][0]["name"], "SG-01");
 
         // 3. relay_switch_route hot-updates registered session
         let reg_resp = rpc_call(

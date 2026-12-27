@@ -9,6 +9,7 @@ import '../bridge/platform_bridge.dart';
 import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
 import '../models/prism_preferences.dart';
+import '../services/live_translation_service.dart';
 import '../theme/prism_spring.dart';
 import '../theme/prism_theme.dart';
 import 'channels_screen.dart';
@@ -71,6 +72,7 @@ class SettingsScreen extends StatefulWidget {
     this.onRecordingsChanged,
     this.onNotify,
     this.onProxyPresetChanged,
+    this.translationService,
   });
 
   final ContentFilterPolicy policy;
@@ -94,8 +96,13 @@ class SettingsScreen extends StatefulWidget {
   final VoidCallback? onFollowsChanged;
   final VoidCallback? onRecordingsChanged;
   final ValueChanged<String>? onNotify;
-  final void Function(NetworkProxyPreset preset, String? proxyUrl)?
+  final void Function(
+    NetworkProxyPreset preset,
+    String? proxyUrl, {
+    String? routingMode,
+  })?
   onProxyPresetChanged;
+  final LiveTranslationService? translationService;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -105,7 +112,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late NetworkProxyPreset _proxyPreset = _presetFromName(
     widget.uiPreferences.proxyPreset,
   );
+  late String _proxyRoutingMode = widget.uiPreferences.proxyRoutingMode;
   late String _customProxyUrl = widget.uiPreferences.customProxyUrl;
+  late String _lastSubscriptionUrl = widget.uiPreferences.lastSubscriptionUrl;
   bool _showAllPassports = false;
   List<AccountSessionMetaDto> _authSessions = const [];
   List<PluginRecordDto> _plugins = const [];
@@ -140,6 +149,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _ => NetworkProxyPreset.transparent,
   };
 
+  static String _routingModeLabel(String mode) => switch (mode) {
+    'global_proxy' => '全局代理',
+    'direct' => '全部直连',
+    _ => '国内直连·海外代理',
+  };
+
   @override
   void initState() {
     super.initState();
@@ -151,10 +166,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.uiPreferences.proxyPreset !=
             widget.uiPreferences.proxyPreset ||
+        oldWidget.uiPreferences.proxyRoutingMode !=
+            widget.uiPreferences.proxyRoutingMode ||
         oldWidget.uiPreferences.customProxyUrl !=
-            widget.uiPreferences.customProxyUrl) {
+            widget.uiPreferences.customProxyUrl ||
+        oldWidget.uiPreferences.lastSubscriptionUrl !=
+            widget.uiPreferences.lastSubscriptionUrl) {
       _proxyPreset = _presetFromName(widget.uiPreferences.proxyPreset);
+      _proxyRoutingMode = widget.uiPreferences.proxyRoutingMode;
       _customProxyUrl = widget.uiPreferences.customProxyUrl;
+      _lastSubscriptionUrl = widget.uiPreferences.lastSubscriptionUrl;
     }
     if (oldWidget.client != widget.client ||
         oldWidget.appFilesDir != widget.appFilesDir ||
@@ -321,29 +342,71 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  static String _translationEngineLabel(String engine) => switch (engine) {
+    'offline_mlkit' => '离线 ML Kit',
+    'cloud_byok' => '云端 BYOK',
+    _ => '自动混合',
+  };
+
   void _openNetworkSheet() {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => _NetworkProxySheet(
+        client: widget.client,
         initialPreset: _proxyPreset,
+        initialRoutingMode: _proxyRoutingMode,
         initialCustomUrl: _customProxyUrl,
-        onApply: (preset, entered) {
+        initialSubscriptionUrl: _lastSubscriptionUrl,
+        onNotify: widget.onNotify,
+        onApply: (preset, entered, routingMode, subUrl) {
+          final persistedSub =
+              subUrl.startsWith('https://') || subUrl.startsWith('http://')
+              ? subUrl
+              : _lastSubscriptionUrl;
+          final effectiveRouting = preset == NetworkProxyPreset.direct
+              ? 'direct'
+              : routingMode;
           final nextPrefs = widget.uiPreferences.copyWith(
             proxyPreset: preset.name,
+            proxyRoutingMode: effectiveRouting,
             customProxyUrl: entered,
+            lastSubscriptionUrl: persistedSub,
           );
           setState(() {
             _proxyPreset = preset;
+            _proxyRoutingMode = effectiveRouting;
             _customProxyUrl = entered;
+            _lastSubscriptionUrl = persistedSub;
           });
           widget.onUiPreferencesChanged?.call(nextPrefs);
           widget.onProxyPresetChanged?.call(
             preset,
             nextPrefs.effectiveProxyUrl(),
+            routingMode: effectiveRouting,
           );
-          widget.onNotify?.call('网络策略已切换：${preset.label}');
+          widget.onNotify?.call(
+            '网络策略已切换：${_routingModeLabel(effectiveRouting)} · ${preset.label}',
+          );
+        },
+      ),
+    );
+  }
+
+  void _openTranslationSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _TranslationSettingsSheet(
+        initialPrefs: widget.uiPreferences.translation,
+        service: widget.translationService,
+        onNotify: widget.onNotify,
+        onChanged: (next) {
+          widget.onUiPreferencesChanged?.call(
+            widget.uiPreferences.copyWith(translation: next),
+          );
         },
       ),
     );
@@ -1425,7 +1488,7 @@ globalThis.getPlayResolution = (roomId) => {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '网络防护 · ${_proxyPreset.label}',
+                        '网络防护 · ${_routingModeLabel(_proxyRoutingMode)}',
                         style: TextStyle(
                           color: p.textPrimary,
                           fontSize: 14,
@@ -1435,11 +1498,53 @@ globalThis.getPlayResolution = (roomId) => {
                       const SizedBox(height: 2),
                       Text(
                         _customProxyUrl.isNotEmpty &&
-                                _proxyPreset != NetworkProxyPreset.direct
-                            ? '代理：$_customProxyUrl'
+                                _proxyPreset != NetworkProxyPreset.direct &&
+                                _proxyRoutingMode != 'direct'
+                            ? '${_proxyPreset.label} · 代理：$_customProxyUrl'
                             : (widget.uiPreferences.isSystemProxyMissingEnv
                                   ? '系统代理（当前未检测到环境变量，走直连）'
                                   : _proxyPreset.description),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: p.textMuted, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, color: p.textMuted),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 7b. Live Subtitle & Danmaku Translation Card
+        ExpressivePressable(
+          pressedScale: 0.985,
+          onTap: _openTranslationSheet,
+          child: PrismOpticalSurface(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Icon(Icons.translate_rounded, size: 20, color: p.textPrimary),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '实时字幕与弹幕翻译',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        widget.uiPreferences.translation.enabled
+                            ? '已启用 · ${_translationEngineLabel(widget.uiPreferences.translation.engine)} · ${widget.uiPreferences.translation.displayMode == 'target_only' ? '仅译文' : (widget.uiPreferences.translation.targetOnTop ? '双语（译文在上）' : '双语（原文在上）')}'
+                            : '未开启 · 支持本机离线 ML Kit 与云端 BYOK',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(color: p.textMuted, fontSize: 12),
@@ -2118,14 +2223,28 @@ class _PassportSheetState extends State<_PassportSheet> {
 
 class _NetworkProxySheet extends StatefulWidget {
   const _NetworkProxySheet({
+    this.client,
     required this.initialPreset,
+    required this.initialRoutingMode,
     required this.initialCustomUrl,
+    required this.initialSubscriptionUrl,
     required this.onApply,
+    this.onNotify,
   });
 
+  final PrismCoreClient? client;
   final NetworkProxyPreset initialPreset;
+  final String initialRoutingMode;
   final String initialCustomUrl;
-  final void Function(NetworkProxyPreset preset, String customUrl) onApply;
+  final String initialSubscriptionUrl;
+  final void Function(
+    NetworkProxyPreset preset,
+    String customUrl,
+    String routingMode,
+    String subscriptionUrl,
+  )
+  onApply;
+  final ValueChanged<String>? onNotify;
 
   @override
   State<_NetworkProxySheet> createState() => _NetworkProxySheetState();
@@ -2135,11 +2254,129 @@ class _NetworkProxySheetState extends State<_NetworkProxySheet> {
   late final TextEditingController _proxyCtrl = TextEditingController(
     text: widget.initialCustomUrl,
   );
+  late final TextEditingController _subCtrl = TextEditingController(
+    text: widget.initialSubscriptionUrl,
+  );
+  late String _routingMode = widget.initialRoutingMode;
+  bool _probingLocal = false;
+  String? _localProbeMessage;
+  List<LocalProxyCandidateDto> _localCandidates = const [];
+
+  bool _parsingSub = false;
+  bool _probingNodes = false;
+  String? _subMessage;
+  List<ProxySubscriptionNodeDto> _parsedNodes = const [];
 
   @override
   void dispose() {
     _proxyCtrl.dispose();
+    _subCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _probeLocalProxies() async {
+    final c = widget.client;
+    if (c == null) {
+      setState(() => _localProbeMessage = '当前核心未连接，无法探测本机端口');
+      return;
+    }
+    setState(() {
+      _probingLocal = true;
+      _localProbeMessage = null;
+    });
+    try {
+      final hits = await c.probeLocalProxies();
+      if (!mounted) return;
+      setState(() {
+        _localCandidates = hits;
+        _localProbeMessage = hits.isEmpty
+            ? '未发现活跃本机代理端口（已扫描 10808/10809/7897/7890/7891/2080）'
+            : '发现 ${hits.length} 个本机代理，点按即可填入并立即应用';
+      });
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() => _localProbeMessage = '探测失败：$e');
+    } finally {
+      if (mounted) setState(() => _probingLocal = false);
+    }
+  }
+
+  Future<void> _parseSubscription() async {
+    final c = widget.client;
+    if (c == null) {
+      setState(() => _subMessage = '当前核心未连接，无法解析订阅');
+      return;
+    }
+    final rawInput = _subCtrl.text.trim();
+    if (rawInput.isEmpty) {
+      setState(() => _subMessage = '请先粘贴订阅链接（HTTPS）或 Base64 / YAML / JSON 内容');
+      return;
+    }
+    setState(() {
+      _parsingSub = true;
+      _subMessage = null;
+    });
+    try {
+      var payload = rawInput;
+      if (rawInput.startsWith('https://') || rawInput.startsWith('http://')) {
+        final uri = Uri.parse(rawInput);
+        final http = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 8);
+        try {
+          final req = await http.getUrl(uri);
+          final resp = await req.close().timeout(const Duration(seconds: 10));
+          if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw HttpException('HTTP ${resp.statusCode}');
+          }
+          payload = await resp.transform(utf8.decoder).join();
+        } finally {
+          http.close(force: true);
+        }
+      }
+      final nodes = await c.parseProxySubscription(payload);
+      if (!mounted) return;
+      setState(() {
+        _parsedNodes = nodes;
+        _subMessage = nodes.isEmpty
+            ? '未解析出有效节点（支持 URI / Base64 / Clash YAML / sing-box JSON）'
+            : '已解析 ${nodes.length} 个节点，可一键测速或复制链接';
+      });
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() => _subMessage = '订阅解析失败：$e');
+    } finally {
+      if (mounted) setState(() => _parsingSub = false);
+    }
+  }
+
+  Future<void> _probeNodes() async {
+    final c = widget.client;
+    if (c == null || _parsedNodes.isEmpty) return;
+    setState(() {
+      _probingNodes = true;
+      _subMessage = '正在并发探测 ${_parsedNodes.length} 个节点延迟…';
+    });
+    try {
+      final results = await c.probeProxyNodes(_parsedNodes, timeoutMs: 1800);
+      if (!mounted) return;
+      final reachable = results.where((n) => n.rttMs != null).length;
+      setState(() {
+        _parsedNodes = results;
+        _subMessage = '测速完成：$reachable / ${results.length} 个节点可达';
+      });
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() => _subMessage = '节点测速失败：$e');
+    } finally {
+      if (mounted) setState(() => _probingNodes = false);
+    }
+  }
+
+  Color _rttColor(int? rttMs) {
+    if (rttMs == null) return const Color(0xFFFF453A);
+    if (rttMs < 150) return const Color(0xFF34C759);
+    if (rttMs < 400) return const Color(0xFFFF9F0A);
+    return const Color(0xFFFF453A);
   }
 
   @override
@@ -2153,105 +2390,1066 @@ class _NetworkProxySheetState extends State<_NetworkProxySheet> {
           10,
           MediaQuery.viewInsetsOf(context).bottom + 10,
         ),
-        child: PrismOpticalSurface(
-          color: p.sheet,
-          radius: PrismTheme.sheetRadius,
-          elevatedShadow: true,
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _SheetHandle(color: p.textMuted),
-              const SizedBox(height: 14),
-              Text(
-                '网络与 SSRF 防护策略',
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Rust SafeDnsResolver 已启用解析绑定，拦截内网、回环及异常跳转地址，并实时热更新至本地中继引擎。',
-                style: TextStyle(color: p.textMuted, fontSize: 12.5),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _proxyCtrl,
-                style: TextStyle(color: p.textPrimary, fontSize: 12.5),
-                decoration: InputDecoration(
-                  hintText: '可选代理地址，如 http://127.0.0.1:7890 或 socks5://...',
-                  hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
-                  filled: true,
-                  fillColor: p.pillIdleBg,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide.none,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.86,
+          ),
+          child: PrismOpticalSurface(
+            color: p.sheet,
+            radius: PrismTheme.sheetRadius,
+            elevatedShadow: true,
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _SheetHandle(color: p.textMuted),
+                  const SizedBox(height: 14),
+                  Text(
+                    '网络与智能分流策略',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              for (final preset in NetworkProxyPreset.values) ...[
-                ExpressivePressable(
-                  pressedScale: 0.98,
-                  onTap: () {
-                    final entered = _proxyCtrl.text.trim();
-                    Navigator.of(context).pop();
-                    widget.onApply(preset, entered);
-                  },
-                  child: Container(
-                    margin: const EdgeInsets.only(bottom: 8),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: preset == widget.initialPreset
-                          ? p.cardElevated
-                          : p.pillIdleBg,
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(
-                        color: preset == widget.initialPreset
-                            ? p.specularTop
-                            : p.specularBorder,
+                  const SizedBox(height: 6),
+                  Text(
+                    'Rust SafeDnsResolver 保持解析绑定，拦截内网、回环及异常跳转，并实时热更新至本地中继引擎。',
+                    style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '分流模式',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final mode in const [
+                        ('smart_split', '国内直连·海外代理'),
+                        ('global_proxy', '全局代理'),
+                        ('direct', '全部直连'),
+                      ])
+                        ExpressivePressable(
+                          pressedScale: 0.94,
+                          onTap: () => setState(() => _routingMode = mode.$1),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _routingMode == mode.$1
+                                  ? p.pillActiveBg
+                                  : p.pillIdleBg,
+                              borderRadius: BorderRadius.circular(
+                                PrismTheme.pillRadius,
+                              ),
+                              border: Border.all(
+                                color: _routingMode == mode.$1
+                                    ? p.pillActiveBg
+                                    : p.specularBorder,
+                              ),
+                            ),
+                            child: Text(
+                              mode.$2,
+                              style: TextStyle(
+                                color: _routingMode == mode.$1
+                                    ? p.pillActiveFg
+                                    : p.textPrimary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _proxyCtrl,
+                    style: TextStyle(color: p.textPrimary, fontSize: 12.5),
+                    decoration: InputDecoration(
+                      hintText: '可选代理地址，如 http://127.0.0.1:7890 或 socks5://...',
+                      hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
+                      filled: true,
+                      fillColor: p.pillIdleBg,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
                       ),
                     ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      ExpressivePressable(
+                        pressedScale: 0.95,
+                        onTap: _probingLocal ? null : _probeLocalProxies,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.cardElevated,
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
+                            border: Border.all(color: p.specularBorder),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
+                              Icon(
+                                Icons.radar_rounded,
+                                size: 15,
+                                color: p.textPrimary,
+                              ),
+                              const SizedBox(width: 6),
                               Text(
-                                preset.label,
+                                _probingLocal ? '正在探测…' : '一键探测本机代理',
                                 style: TextStyle(
                                   color: p.textPrimary,
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                preset.description,
-                                style: TextStyle(
-                                  color: p.textMuted,
                                   fontSize: 12,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        if (preset == widget.initialPreset)
-                          Icon(
-                            Icons.check_circle_rounded,
-                            size: 18,
-                            color: p.pillActiveBg,
+                      ),
+                    ],
+                  ),
+                  if (_localProbeMessage != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      _localProbeMessage!,
+                      style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    ),
+                  ],
+                  if (_localCandidates.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final hit in _localCandidates)
+                          ExpressivePressable(
+                            pressedScale: 0.94,
+                            onTap: () {
+                              _proxyCtrl.text = hit.proxyUrl;
+                              final nextPreset =
+                                  widget.initialPreset ==
+                                      NetworkProxyPreset.direct
+                                  ? NetworkProxyPreset.system
+                                  : widget.initialPreset;
+                              final nextRouting = _routingMode == 'direct'
+                                  ? 'smart_split'
+                                  : _routingMode;
+                              Navigator.of(context).pop();
+                              widget.onApply(
+                                nextPreset,
+                                hit.proxyUrl,
+                                nextRouting,
+                                _subCtrl.text.trim(),
+                              );
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.pillActiveBg,
+                                borderRadius: BorderRadius.circular(
+                                  PrismTheme.pillRadius,
+                                ),
+                              ),
+                              child: Text(
+                                '${hit.name} · ${hit.rttMs} ms',
+                                style: TextStyle(
+                                  color: p.pillActiveFg,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: PrismTheme.tabularFeatures,
+                                ),
+                              ),
+                            ),
                           ),
                       ],
                     ),
+                  ],
+                  const SizedBox(height: 14),
+                  for (final preset in NetworkProxyPreset.values) ...[
+                    ExpressivePressable(
+                      pressedScale: 0.98,
+                      onTap: () {
+                        final entered = _proxyCtrl.text.trim();
+                        final effectiveRouting =
+                            preset == NetworkProxyPreset.direct
+                            ? 'direct'
+                            : _routingMode;
+                        Navigator.of(context).pop();
+                        widget.onApply(
+                          preset,
+                          entered,
+                          effectiveRouting,
+                          _subCtrl.text.trim(),
+                        );
+                      },
+                      child: Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: preset == widget.initialPreset
+                              ? p.cardElevated
+                              : p.pillIdleBg,
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: preset == widget.initialPreset
+                                ? p.specularTop
+                                : p.specularBorder,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    preset.label,
+                                    style: TextStyle(
+                                      color: p.textPrimary,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    preset.description,
+                                    style: TextStyle(
+                                      color: p.textMuted,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (preset == widget.initialPreset)
+                              Icon(
+                                Icons.check_circle_rounded,
+                                size: 18,
+                                color: p.pillActiveBg,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Divider(color: p.specularBorder, height: 1),
+                  const SizedBox(height: 12),
+                  Text(
+                    '代理订阅导入与节点测速',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
-                ),
-              ],
-            ],
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: _subCtrl,
+                    minLines: 1,
+                    maxLines: 3,
+                    style: TextStyle(color: p.textPrimary, fontSize: 12),
+                    decoration: InputDecoration(
+                      hintText:
+                          '粘贴 HTTPS 订阅链接、Base64、URI、Clash YAML 或 sing-box JSON',
+                      hintStyle: TextStyle(color: p.textMuted, fontSize: 11.5),
+                      filled: true,
+                      fillColor: p.pillIdleBg,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      ExpressivePressable(
+                        pressedScale: 0.95,
+                        onTap: _parsingSub ? null : _parseSubscription,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.pillActiveBg,
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
+                          ),
+                          child: Text(
+                            _parsingSub ? '解析中…' : '解析订阅',
+                            style: TextStyle(
+                              color: p.pillActiveFg,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (_parsedNodes.isNotEmpty)
+                        ExpressivePressable(
+                          pressedScale: 0.95,
+                          onTap: _probingNodes ? null : _probeNodes,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.cardElevated,
+                              borderRadius: BorderRadius.circular(
+                                PrismTheme.pillRadius,
+                              ),
+                              border: Border.all(color: p.specularBorder),
+                            ),
+                            child: Text(
+                              _probingNodes ? '测速中…' : '一键测速',
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (_subMessage != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      _subMessage!,
+                      style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    ),
+                  ],
+                  if (_parsedNodes.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    for (final node in _parsedNodes.take(24))
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.pillIdleBg,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: p.specularBorder),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${node.protocol.toUpperCase()} · ${node.name}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: p.textPrimary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${node.host}:${node.port}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: p.textMuted,
+                                      fontSize: 11,
+                                      fontFeatures: PrismTheme.tabularFeatures,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _rttColor(
+                                  node.rttMs,
+                                ).withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Text(
+                                node.rttMs == null
+                                    ? '待测/超时'
+                                    : '${node.rttMs} ms',
+                                style: TextStyle(
+                                  color: _rttColor(node.rttMs),
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  fontFeatures: PrismTheme.tabularFeatures,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            ExpressivePressable(
+                              pressedScale: 0.92,
+                              onTap: () {
+                                unawaited(
+                                  Clipboard.setData(
+                                    ClipboardData(text: node.rawUri),
+                                  ),
+                                );
+                                widget.onNotify?.call('已复制节点：${node.name}');
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: p.cardElevated,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  '复制',
+                                  style: TextStyle(
+                                    color: p.textPrimary,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TranslationSettingsSheet extends StatefulWidget {
+  const _TranslationSettingsSheet({
+    required this.initialPrefs,
+    required this.onChanged,
+    this.service,
+    this.onNotify,
+  });
+
+  final TranslationPreferences initialPrefs;
+  final ValueChanged<TranslationPreferences> onChanged;
+  final LiveTranslationService? service;
+  final ValueChanged<String>? onNotify;
+
+  @override
+  State<_TranslationSettingsSheet> createState() =>
+      _TranslationSettingsSheetState();
+}
+
+class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
+  static const _modelLangs = [
+    ('en', '英语'),
+    ('ja', '日语'),
+    ('ko', '韩语'),
+    ('ru', '俄语'),
+    ('es', '西语'),
+    ('fr', '法语'),
+    ('zh', '中文'),
+  ];
+
+  late TranslationPreferences _prefs = widget.initialPrefs;
+  late final LiveTranslationService _service =
+      widget.service ?? LiveTranslationService();
+  late final bool _ownsService = widget.service == null;
+
+  late final TextEditingController _endpointCtrl = TextEditingController(
+    text: widget.initialPrefs.cloudEndpoint,
+  );
+  late final TextEditingController _modelCtrl = TextEditingController(
+    text: widget.initialPrefs.cloudModel,
+  );
+  late final TextEditingController _apiKeyCtrl = TextEditingController(
+    text: widget.initialPrefs.cloudApiKey,
+  );
+  final TextEditingController _testInputCtrl = TextEditingController(
+    text: 'PogChamp nice clutch!',
+  );
+
+  bool _mlKitSupported = false;
+  bool _checkingModels = true;
+  Set<String> _installedModels = const {};
+  String? _busyLang;
+  bool _testing = false;
+  String? _testResult;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refreshModels());
+  }
+
+  @override
+  void dispose() {
+    _endpointCtrl.dispose();
+    _modelCtrl.dispose();
+    _apiKeyCtrl.dispose();
+    _testInputCtrl.dispose();
+    if (_ownsService) _service.dispose();
+    super.dispose();
+  }
+
+  void _updatePrefs(TranslationPreferences next) {
+    setState(() => _prefs = next);
+    widget.onChanged(next);
+  }
+
+  Future<void> _refreshModels() async {
+    final supported = await _service.offline.isSupported();
+    final installed = supported
+        ? await _service.offline.listInstalled()
+        : const <String>[];
+    if (!mounted) return;
+    setState(() {
+      _mlKitSupported = supported;
+      _installedModels = installed.toSet();
+      _checkingModels = false;
+    });
+  }
+
+  Future<void> _toggleModelPack(String lang, bool installed) async {
+    setState(() => _busyLang = lang);
+    try {
+      final ok = installed
+          ? await _service.offline.deleteModel(lang)
+          : await _service.offline.downloadModel(lang);
+      await _refreshModels();
+      if (!mounted) return;
+      widget.onNotify?.call(
+        ok
+            ? (installed ? '已删除 $lang 语言包' : '已下载 $lang 离线语言包')
+            : '操作未成功，请检查网络或存储空间',
+      );
+    } on Object catch (e) {
+      if (!mounted) return;
+      widget.onNotify?.call('语言包操作失败：$e');
+    } finally {
+      if (mounted) setState(() => _busyLang = null);
+    }
+  }
+
+  Future<void> _runTestTranslation() async {
+    final input = _testInputCtrl.text.trim();
+    if (input.isEmpty) return;
+    setState(() {
+      _testing = true;
+      _testResult = null;
+    });
+    final res = await _service.translate(input, prefs: _prefs);
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      if (res != null) {
+        _testResult =
+            '${res.translated}  (${res.engineLabel} · ${res.latencyMs} ms)';
+      } else {
+        _testResult =
+            _service.telemetry.value.lastError ?? '无需翻译或当前引擎不可用，请检查语言包/API Key';
+      }
+    });
+  }
+
+  Widget _pill({
+    required PrismPalette p,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return ExpressivePressable(
+      pressedScale: 0.94,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? p.pillActiveBg : p.pillIdleBg,
+          borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+          border: Border.all(
+            color: selected ? p.pillActiveBg : p.specularBorder,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? p.pillActiveFg : p.textPrimary,
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          0,
+          10,
+          MediaQuery.viewInsetsOf(context).bottom + 10,
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.88,
+          ),
+          child: PrismOpticalSurface(
+            color: p.sheet,
+            radius: PrismTheme.sheetRadius,
+            elevatedShadow: true,
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _SheetHandle(color: p.textMuted),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '实时字幕与弹幕翻译',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      Switch(
+                        value: _prefs.enabled,
+                        onChanged: (v) =>
+                            _updatePrefs(_prefs.copyWith(enabled: v)),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '优先走 0ms 俚语快路径与 LRU 缓存，再调用本机离线 ML Kit 或云端 BYOK。导出备份时自动剥离 API Key。',
+                    style: TextStyle(color: p.textMuted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '翻译引擎',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final e in const [
+                        ('auto', '自动'),
+                        ('offline_mlkit', '本机离线 ML Kit'),
+                        ('cloud_byok', '云端 BYOK'),
+                      ])
+                        _pill(
+                          p: p,
+                          label: e.$2,
+                          selected: _prefs.engine == e.$1,
+                          onTap: () =>
+                              _updatePrefs(_prefs.copyWith(engine: e.$1)),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '显示方式与双语顺序',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      _pill(
+                        p: p,
+                        label: '双语对照',
+                        selected: _prefs.displayMode == 'bilingual',
+                        onTap: () => _updatePrefs(
+                          _prefs.copyWith(displayMode: 'bilingual'),
+                        ),
+                      ),
+                      _pill(
+                        p: p,
+                        label: '仅译文',
+                        selected: _prefs.displayMode == 'target_only',
+                        onTap: () => _updatePrefs(
+                          _prefs.copyWith(displayMode: 'target_only'),
+                        ),
+                      ),
+                      _pill(
+                        p: p,
+                        label: _prefs.targetOnTop ? '译文在上' : '原文在上',
+                        selected: _prefs.targetOnTop,
+                        onTap: () => _updatePrefs(
+                          _prefs.copyWith(targetOnTop: !_prefs.targetOnTop),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '目标语言',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final lang in const [
+                        ('zh', '中文'),
+                        ('en', 'English'),
+                        ('ja', '日本語'),
+                      ])
+                        _pill(
+                          p: p,
+                          label: lang.$2,
+                          selected: _prefs.targetLang == lang.$1,
+                          onTap: () => _updatePrefs(
+                            _prefs.copyWith(targetLang: lang.$1),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Divider(color: p.specularBorder, height: 1),
+                  const SizedBox(height: 12),
+                  Text(
+                    '离线 ML Kit 语言包（按需下载）',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  if (_checkingModels)
+                    Text(
+                      '正在检测离线语言包状态…',
+                      style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    )
+                  else if (!_mlKitSupported)
+                    Text(
+                      '当前设备暂不支持 Android ML Kit 离线翻译，桌面端可直接使用云端 BYOK 或本机 llama-server。',
+                      style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    )
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final entry in _modelLangs)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.pillIdleBg,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: p.specularBorder),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  entry.$2,
+                                  style: TextStyle(
+                                    color: p.textPrimary,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  _installedModels.contains(entry.$1)
+                                      ? '已下载'
+                                      : '未安装',
+                                  style: TextStyle(
+                                    color: _installedModels.contains(entry.$1)
+                                        ? const Color(0xFF34C759)
+                                        : p.textMuted,
+                                    fontSize: 10.5,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                ExpressivePressable(
+                                  pressedScale: 0.92,
+                                  onTap: _busyLang != null
+                                      ? null
+                                      : () => _toggleModelPack(
+                                          entry.$1,
+                                          _installedModels.contains(entry.$1),
+                                        ),
+                                  child: Text(
+                                    _busyLang == entry.$1
+                                        ? '处理中'
+                                        : (_installedModels.contains(entry.$1)
+                                              ? '删除'
+                                              : '下载'),
+                                    style: TextStyle(
+                                      color: p.pillActiveBg,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  const SizedBox(height: 14),
+                  Divider(color: p.specularBorder, height: 1),
+                  const SizedBox(height: 12),
+                  Text(
+                    '云端 BYOK 配置（可选）',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final preset in const [
+                        (
+                          'deepseek',
+                          'DeepSeek',
+                          'https://api.deepseek.com/v1/chat/completions',
+                          'deepseek-chat',
+                        ),
+                        (
+                          'openai',
+                          'OpenAI',
+                          'https://api.openai.com/v1/chat/completions',
+                          'gpt-4o-mini',
+                        ),
+                        (
+                          'deepl',
+                          'DeepL',
+                          'https://api-free.deepl.com/v2/translate',
+                          '',
+                        ),
+                        (
+                          'local_llama',
+                          '本机 llama-server',
+                          'http://127.0.0.1:8080/v1/chat/completions',
+                          'local-model',
+                        ),
+                      ])
+                        _pill(
+                          p: p,
+                          label: preset.$2,
+                          selected: _prefs.cloudPreset == preset.$1,
+                          onTap: () {
+                            _endpointCtrl.text = preset.$3;
+                            _modelCtrl.text = preset.$4;
+                            _updatePrefs(
+                              _prefs.copyWith(
+                                cloudPreset: preset.$1,
+                                cloudEndpoint: preset.$3,
+                                cloudModel: preset.$4,
+                              ),
+                            );
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _endpointCtrl,
+                    style: TextStyle(color: p.textPrimary, fontSize: 12),
+                    decoration: InputDecoration(
+                      labelText: 'Endpoint URL',
+                      filled: true,
+                      fillColor: p.pillIdleBg,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                    onChanged: (v) =>
+                        _updatePrefs(_prefs.copyWith(cloudEndpoint: v.trim())),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _modelCtrl,
+                          style: TextStyle(color: p.textPrimary, fontSize: 12),
+                          decoration: InputDecoration(
+                            labelText: 'Model',
+                            filled: true,
+                            fillColor: p.pillIdleBg,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                          onChanged: (v) => _updatePrefs(
+                            _prefs.copyWith(cloudModel: v.trim()),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: _apiKeyCtrl,
+                          obscureText: true,
+                          style: TextStyle(color: p.textPrimary, fontSize: 12),
+                          decoration: InputDecoration(
+                            labelText: 'API Key',
+                            filled: true,
+                            fillColor: p.pillIdleBg,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                          onChanged: (v) => _updatePrefs(
+                            _prefs.copyWith(cloudApiKey: v.trim()),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Divider(color: p.specularBorder, height: 1),
+                  const SizedBox(height: 12),
+                  Text(
+                    '真机试译台',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _testInputCtrl,
+                          style: TextStyle(color: p.textPrimary, fontSize: 12),
+                          decoration: InputDecoration(
+                            hintText: '输入英文/日文/韩文弹幕测试',
+                            filled: true,
+                            fillColor: p.pillIdleBg,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ExpressivePressable(
+                        pressedScale: 0.94,
+                        onTap: _testing ? null : _runTestTranslation,
+                        child: Container(
+                          height: 44,
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: p.pillActiveBg,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            _testing ? '翻译中…' : '立即试译',
+                            style: TextStyle(
+                              color: p.pillActiveFg,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_testResult != null) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: p.cardElevated,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: p.specularBorder),
+                      ),
+                      child: Text(
+                        _testResult!,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 12.5,
+                          fontFeatures: PrismTheme.tabularFeatures,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -2935,7 +4133,8 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
                         final jsonStr = await c.exportBackupBundleJson(
                           policy: widget.policy,
                           isTvMode: widget.isTvMode,
-                          clientPreferences: widget.uiPreferences.toJson(),
+                          clientPreferences: widget.uiPreferences
+                              .toPortableBackupJson(),
                         );
                         await Clipboard.setData(ClipboardData(text: jsonStr));
                         String savedHint = '';

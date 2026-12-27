@@ -1676,27 +1676,43 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                                   unawaited(_refreshRecordings());
                                 },
                                 onNotify: _showNotice,
-                                onProxyPresetChanged: (preset, proxyUrl) {
-                                  unawaited(
-                                    _client
-                                        .setNetworkProxy(proxyUrl)
-                                        .then((_) {
-                                          _showNotice(
-                                            proxyUrl == null
-                                                ? '已切换为直连网络模式'
-                                                : '代理已生效：$proxyUrl',
-                                          );
-                                        })
-                                        .catchError((Object err) {
-                                          final detail = err is AppErrorDto
-                                              ? err.detail
-                                              : '$err';
-                                          _showNotice(
-                                            '代理地址无效（已拒绝静默直连）：$detail',
-                                          );
-                                        }),
-                                  );
-                                },
+                                onProxyPresetChanged:
+                                    (preset, proxyUrl, {routingMode}) {
+                                      final mode =
+                                          preset == NetworkProxyPreset.direct
+                                          ? 'direct'
+                                          : (routingMode ??
+                                                widget
+                                                    .uiPreferences
+                                                    .proxyRoutingMode);
+                                      unawaited(
+                                        _client
+                                            .setNetworkProxy(
+                                              proxyUrl,
+                                              routingMode: mode,
+                                            )
+                                            .then((_) {
+                                              final modeLabel = switch (mode) {
+                                                'global_proxy' => '全局代理',
+                                                'direct' => '全部直连',
+                                                _ => '国内直连·海外代理',
+                                              };
+                                              _showNotice(
+                                                proxyUrl == null
+                                                    ? '网络路由：$modeLabel（直连）'
+                                                    : '网络路由：$modeLabel · $proxyUrl',
+                                              );
+                                            })
+                                            .catchError((Object err) {
+                                              final detail = err is AppErrorDto
+                                                  ? err.detail
+                                                  : '$err';
+                                              _showNotice(
+                                                '代理地址无效（已拒绝静默直连）：$detail',
+                                              );
+                                            }),
+                                      );
+                                    },
                               ),
                             ],
                           ),

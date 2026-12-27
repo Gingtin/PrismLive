@@ -27,8 +27,16 @@ extensions.configure<com.android.build.api.dsl.ApplicationExtension> {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
+}
+
+dependencies {
+    implementation("com.google.mlkit:translate:17.0.3")
 }
 
 kotlin {

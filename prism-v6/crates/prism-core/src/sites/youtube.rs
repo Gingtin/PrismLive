@@ -144,6 +144,46 @@ fn media_headers() -> BTreeMap<String, String> {
     headers
 }
 
+fn validate_player_identity(player: &Value, expected_video_id: &str) -> Result<bool, String> {
+    if let Some(status) = player
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(Value::as_str)
+    {
+        if !status.eq_ignore_ascii_case("OK") {
+            let reason = player
+                .get("playabilityStatus")
+                .and_then(|p| p.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return Err(if reason.is_empty() {
+                status.to_string()
+            } else {
+                format!("{status}: {reason}")
+            });
+        }
+    }
+    let returned_id = player
+        .get("videoDetails")
+        .and_then(|d| d.get("videoId"))
+        .and_then(Value::as_str);
+    if let Some(rid) = returned_id {
+        if rid != expected_video_id {
+            return Err(format!(
+                "videoId mismatch (expected {expected_video_id}, got {rid})"
+            ));
+        }
+    } else {
+        return Err("missing videoDetails.videoId".to_string());
+    }
+    let has_hls = player
+        .get("streamingData")
+        .and_then(|s| s.get("hlsManifestUrl"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    Ok(has_hls)
+}
+
 /// Async live adapter for YouTube (watch/live page HTML -> `ytInitialPlayerResponse` -> HLS master).
 pub struct YouTubeAdapter {
     client: Arc<StealthTlsClient>,
@@ -216,26 +256,43 @@ impl YouTubeAdapter {
             .map(ToString::to_string)
     }
 
-    async fn fetch_android_player(
+    async fn fetch_innertube_player(
         &self,
         video_id: &str,
         api_key: &str,
         cookie: &str,
+        client_profile: &str,
     ) -> PrismResult<Value> {
         let url = format!("{}/youtubei/v1/player?key={api_key}", self.origin_base);
+        let client_obj = match client_profile {
+            "IOS" => json!({
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "deviceModel": "iPhone16,2",
+                "hl": "en",
+                "gl": "US"
+            }),
+            "TVHTML5" => json!({
+                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "clientVersion": "2.0",
+                "hl": "en",
+                "gl": "US"
+            }),
+            _ => json!({
+                "clientName": "ANDROID",
+                "clientVersion": "21.08.266",
+                "platform": "DESKTOP",
+                "clientScreen": "EMBED",
+                "clientFormFactor": "UNKNOWN_FORM_FACTOR",
+                "browserName": "Chrome"
+            }),
+        };
         let body = json!({
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true,
             "context": {
-                "client": {
-                    "clientName": "ANDROID",
-                    "clientVersion": "21.08.266",
-                    "platform": "DESKTOP",
-                    "clientScreen": "EMBED",
-                    "clientFormFactor": "UNKNOWN_FORM_FACTOR",
-                    "browserName": "Chrome"
-                },
+                "client": client_obj,
                 "user": { "lockedSafetyMode": false },
                 "request": { "useSsl": true }
             }
@@ -254,7 +311,7 @@ impl YouTubeAdapter {
             .await?;
         serde_json::from_slice(&resp.body).map_err(|e| PrismError::Parse {
             platform: "youtube".to_string(),
-            message: format!("ANDROID player invalid json: {e}"),
+            message: format!("{client_profile} player invalid json: {e}"),
         })
     }
 
@@ -295,17 +352,31 @@ impl YouTubeAdapter {
 
         if let Some(vid) = resolved_video_id {
             if !has_hls {
-                if let Ok(android_player) = self.fetch_android_player(&vid, &api_key, cookie).await
-                {
-                    let has_details = android_player
-                        .get("videoDetails")
-                        .and_then(|d| d.get("videoId"))
-                        .and_then(Value::as_str)
-                        .is_some();
-                    if has_details || page_player.is_none() {
-                        return Ok((id, android_player));
+                let mut fallback_ok: Option<Value> = None;
+                let mut last_err: Option<String> = None;
+                for profile in ["ANDROID", "IOS", "TVHTML5"] {
+                    if let Ok(candidate) = self
+                        .fetch_innertube_player(&vid, &api_key, cookie, profile)
+                        .await
+                    {
+                        match validate_player_identity(&candidate, &vid) {
+                            Ok(true) => return Ok((id, candidate)),
+                            Ok(false) => {
+                                if fallback_ok.is_none() {
+                                    fallback_ok = Some(candidate);
+                                }
+                            }
+                            Err(err) => {
+                                last_err = Some(err);
+                            }
+                        }
                     }
-                    if let Some(err) = playability_error(&android_player) {
+                }
+                if let Some(ok_player) = fallback_ok {
+                    return Ok((id, ok_player));
+                }
+                if page_player.is_none() {
+                    if let Some(err) = last_err {
                         return Err(PrismError::Parse {
                             platform: "youtube".to_string(),
                             message: format!("player unavailable ({err})"),
@@ -848,5 +919,28 @@ mod tests {
             extract_initial_player_response("var ytInitialPlayerResponse = {\"a\": {").is_err()
         );
         assert!(extract_initial_player_response("<html>no player</html>").is_err());
+    }
+
+    #[test]
+    fn validates_innertube_player_identity_and_playability() {
+        let valid = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "vid123" },
+            "streamingData": { "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/1.m3u8" }
+        });
+        assert_eq!(validate_player_identity(&valid, "vid123"), Ok(true));
+
+        let mismatch = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "other_vid" }
+        });
+        assert!(validate_player_identity(&mismatch, "vid123").is_err());
+
+        let login_req = json!({
+            "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm" },
+            "videoDetails": { "videoId": "vid123" }
+        });
+        let err = validate_player_identity(&login_req, "vid123").unwrap_err();
+        assert!(err.contains("LOGIN_REQUIRED"));
     }
 }

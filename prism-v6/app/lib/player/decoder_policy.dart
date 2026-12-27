@@ -279,3 +279,32 @@ class DecoderBudgetScheduler {
     }
   }
 }
+
+/// Returns `true` when an error/log line from `libmpv` indicates a transport, HTTP,
+/// TLS, or expired-URL open failure rather than a hardware decoder/EGL crash.
+bool isTransportOrHttpErrorLog(String msg) {
+  final low = msg.toLowerCase();
+  const patterns = [
+    'http error',
+    'server returned',
+    '403 forbidden',
+    '404 not found',
+    '410 gone',
+    '451 unavailable',
+    '500 internal',
+    '502 bad gateway',
+    '503 service',
+    'failed to open',
+    'connection reset',
+    'connection refused',
+    'timed out',
+    'timeout',
+    'broken pipe',
+    'end of file',
+    'network is unreachable',
+    'tls',
+    'ssl',
+    'error reading',
+  ];
+  return patterns.any(low.contains);
+}

@@ -263,7 +263,52 @@ void main() {
           () => client.setNetworkProxy('ftp://bad-proxy-scheme:8888'),
           throwsA(isA<AppErrorDto>()),
         );
-        expect((await client.setNetworkProxy(null)).ok, isTrue);
+        expect(
+          (await client.setNetworkProxy(
+            'http://127.0.0.1:7890',
+            routingMode: 'smart_split',
+          )).ok,
+          isTrue,
+        );
+        expect(
+          (await client.setNetworkProxy(null, routingMode: 'direct')).ok,
+          isTrue,
+        );
+        // Subscription parsing across Base64 URI, Clash YAML, and sing-box JSON
+        final b64Nodes = await client.parseProxySubscription(
+          base64Encode(
+            utf8.encode(
+              'trojan://pw@node1.example.com:443#JP-Edge\n'
+              'socks5://node2.example.com:1080#US-Edge\n',
+            ),
+          ),
+        );
+        expect(b64Nodes.length, 2);
+        expect(b64Nodes.first.protocol, 'trojan');
+        expect(b64Nodes.first.host, 'node1.example.com');
+        final yamlNodes = await client.parseProxySubscription(
+          'proxies:\n'
+          '  - name: "SG-Clash"\n'
+          '    type: vless\n'
+          '    server: sg.example.com\n'
+          '    port: 443\n',
+        );
+        expect(yamlNodes.length, 1);
+        expect(yamlNodes.first.name, 'SG-Clash');
+        final jsonNodes = await client.parseProxySubscription(
+          jsonEncode({
+            'outbounds': [
+              {
+                'type': 'hysteria2',
+                'tag': 'HK-SingBox',
+                'server': 'hk.example.com',
+                'server_port': 8443,
+              },
+            ],
+          }),
+        );
+        expect(jsonNodes.length, 1);
+        expect(jsonNodes.first.port, 8443);
         expect(await client.relayUnregisterSession('dart_ffi_test'), isTrue);
 
         final dm = await client.decodeDanmakuPacket(

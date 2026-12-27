@@ -128,4 +128,36 @@ void main() {
       );
     },
   );
+
+  test(
+    'isTransportOrHttpErrorLog separates HTTP/network errors from decoder crashes',
+    () {
+      expect(isTransportOrHttpErrorLog('HTTP error 403 Forbidden'), isTrue);
+      expect(
+        isTransportOrHttpErrorLog('Server returned 404 Not Found'),
+        isTrue,
+      );
+      expect(
+        isTransportOrHttpErrorLog(
+          'Failed to open https://cdn.example.com/a.flv',
+        ),
+        isTrue,
+      );
+      expect(
+        isTransportOrHttpErrorLog(
+          'Connection reset by peer during TLS handshake',
+        ),
+        isTrue,
+      );
+      expect(isHardwareDecoderFailureLog('HTTP error 403 Forbidden'), isFalse);
+      expect(
+        isTransportOrHttpErrorLog('MediaCodec decoder initialization failed'),
+        isFalse,
+      );
+      expect(
+        isHardwareDecoderFailureLog('MediaCodec decoder initialization failed'),
+        isTrue,
+      );
+    },
+  );
 }

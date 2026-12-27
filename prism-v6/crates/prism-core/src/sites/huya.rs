@@ -15,6 +15,7 @@ use crate::{DomainClassifier, LiveSite};
 
 pub const HUYA_HYSDK_USER_AGENT: &str =
     "HYSDK(Windows,30000002)_APP(pc_exe&7060000&official)_SDK(trans&2.32.3.5646)";
+pub const HUYA_DANMAKU_CDN_ENDPOINT: &str = "wss://cdnws.api.huya.com";
 pub const HUYA_DANMAKU_ENDPOINT: &str = "wss://wsapi.huya.com";
 const HUYA_SEARCH_UA: &str = "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.91 Mobile Safari/537.36 Edg/117.0.0.0";
 
@@ -253,7 +254,7 @@ pub fn parse_profile_room_json(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_uppercase();
-    let is_live = live_status == "ON";
+    let is_live_raw = live_status == "ON";
     let live_data = data.get("liveData").unwrap_or(&Value::Null);
     let profile_info = data.get("profileInfo").unwrap_or(&Value::Null);
 
@@ -278,25 +279,6 @@ pub fn parse_profile_room_json(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let snapshot = RoomSnapshot {
-        platform_id: "huya".to_string(),
-        room_id: requested_id.to_string(),
-        title: title.clone(),
-        creator_name,
-        cover_url,
-        is_live,
-        domain: DomainClassifier::classify(category, std::slice::from_ref(&title)),
-        aspect: AspectProfile::Auto,
-        language: Some("zh".to_string()),
-        content_rating: ContentRating::General,
-        tags: if category.is_empty() {
-            vec![]
-        } else {
-            vec![category.to_string()]
-        },
-        metadata: BTreeMap::new(),
-    };
-
     // Qualities from liveData.bitRateInfo or stream.flv.rateArray
     let mut qualities = Vec::new();
     let mut seen_rates = HashSet::new();
@@ -314,7 +296,7 @@ pub fn parse_profile_room_json(
                 .unwrap_or_default()
         };
 
-    for item in raw_rates {
+    for item in &raw_rates {
         let Some(rate) = item.get("iBitRate").and_then(json_i64).filter(|&r| r >= 0) else {
             continue;
         };
@@ -339,7 +321,7 @@ pub fn parse_profile_room_json(
             codec: None,
         });
     }
-    if qualities.is_empty() && is_live {
+    if qualities.is_empty() && is_live_raw {
         qualities.push(PlayQuality {
             id: "0".to_string(),
             label: "原画".to_string(),
@@ -356,89 +338,121 @@ pub fn parse_profile_room_json(
 
     let mut lines = Vec::new();
     let profile_uid = profile_info.get("uid").and_then(json_u64).unwrap_or(0);
-    if let Some(stream) = data.get("stream") {
-        let bases = stream
-            .get("baseSteamInfoList")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let headers = media_headers(requested_id, cookie);
-
-        for (fmt, key, url_key, code_key, ext) in [
-            (StreamFormat::Flv, "flv", "sFlvUrl", "sFlvAntiCode", "flv"),
-            (StreamFormat::Hls, "hls", "sHlsUrl", "sHlsAntiCode", "m3u8"),
-        ] {
-            let Some(multi) = stream
-                .get(key)
-                .and_then(|g| g.get("multiLine"))
+    if is_live_raw {
+        if let Some(stream) = data.get("stream") {
+            let bases = stream
+                .get("baseSteamInfoList")
                 .and_then(Value::as_array)
-            else {
-                continue;
-            };
-            for item in multi {
-                let Some(cdn) = item.get("cdnType").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(base) = bases
-                    .iter()
-                    .find(|b| b.get("sCdnType").and_then(Value::as_str) == Some(cdn))
+                .cloned()
+                .unwrap_or_default();
+            let headers = media_headers(requested_id, cookie);
+
+            for (fmt, key, url_key, code_key, ext) in [
+                (StreamFormat::Flv, "flv", "sFlvUrl", "sFlvAntiCode", "flv"),
+                (StreamFormat::Hls, "hls", "sHlsUrl", "sHlsAntiCode", "m3u8"),
+            ] {
+                let Some(multi) = stream
+                    .get(key)
+                    .and_then(|g| g.get("multiLine"))
+                    .and_then(Value::as_array)
                 else {
                     continue;
                 };
-                let Some(raw_url) = base.get(url_key).and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(stream_name) = base.get("sStreamName").and_then(Value::as_str) else {
-                    continue;
-                };
-                let anti_code = base.get(code_key).and_then(Value::as_str).unwrap_or("");
-                let presenter_uid = base
-                    .get("lPresenterUid")
-                    .and_then(json_u64)
-                    .filter(|&u| u > 0)
-                    .or(if profile_uid > 0 {
-                        Some(profile_uid)
+                for item in multi {
+                    let Some(cdn) = item.get("cdnType").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(base) = bases
+                        .iter()
+                        .find(|b| b.get("sCdnType").and_then(Value::as_str) == Some(cdn))
+                    else {
+                        continue;
+                    };
+                    let Some(raw_url) = base.get(url_key).and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(stream_name) = base.get("sStreamName").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let anti_code = base.get(code_key).and_then(Value::as_str).unwrap_or("");
+                    let presenter_uid = base
+                        .get("lPresenterUid")
+                        .and_then(json_u64)
+                        .filter(|&u| u > 0)
+                        .or(if profile_uid > 0 {
+                            Some(profile_uid)
+                        } else {
+                            None
+                        })
+                        .unwrap_or(14_639_541_627);
+                    let signed = sign_anti_code(anti_code, stream_name, presenter_uid, now_ms_val)
+                        .unwrap_or_else(|_| anti_code.to_string());
+                    let ratio_val = if chosen_rate > 0 {
+                        Some(chosen_rate.to_string())
                     } else {
                         None
-                    })
-                    .unwrap_or(14_639_541_627);
-                let signed = sign_anti_code(anti_code, stream_name, presenter_uid, now_ms_val)
-                    .unwrap_or_else(|_| anti_code.to_string());
-                let ratio_val = if chosen_rate > 0 {
-                    Some(chosen_rate.to_string())
-                } else {
-                    None
-                };
-                let with_ratio = replace_query_param(&signed, "ratio", ratio_val.as_deref());
-                let secure = secure_huya_base(raw_url);
-                let base_trimmed = secure.trim_end_matches('/');
+                    };
+                    let with_ratio = replace_query_param(&signed, "ratio", ratio_val.as_deref());
+                    let secure = secure_huya_base(raw_url);
+                    let base_trimmed = secure.trim_end_matches('/');
 
-                if fmt == StreamFormat::Flv {
-                    for (codec_code, codec_name) in [("264", "avc"), ("265", "hevc")] {
-                        let q = replace_query_param(&with_ratio, "codec", Some(codec_code));
+                    if fmt == StreamFormat::Flv {
+                        for (codec_code, codec_name) in [("264", "avc"), ("265", "hevc")] {
+                            let q = replace_query_param(&with_ratio, "codec", Some(codec_code));
+                            lines.push(PlayLine {
+                                line_id: format!("{cdn}|flv|{codec_name}"),
+                                url: format!("{base_trimmed}/{stream_name}.{ext}?{q}"),
+                                format: StreamFormat::Flv,
+                                codec: Some(codec_name.to_string()),
+                                headers: headers.clone(),
+                                expires_at_ms: None,
+                            });
+                        }
+                    } else {
+                        let q = replace_query_param(&with_ratio, "codec", Some("264"));
                         lines.push(PlayLine {
-                            line_id: format!("{cdn}|flv|{codec_name}"),
+                            line_id: format!("{cdn}|hls|avc"),
                             url: format!("{base_trimmed}/{stream_name}.{ext}?{q}"),
-                            format: StreamFormat::Flv,
-                            codec: Some(codec_name.to_string()),
+                            format: StreamFormat::Hls,
+                            codec: Some("avc".to_string()),
                             headers: headers.clone(),
                             expires_at_ms: None,
                         });
                     }
-                } else {
-                    let q = replace_query_param(&with_ratio, "codec", Some("264"));
-                    lines.push(PlayLine {
-                        line_id: format!("{cdn}|hls|avc"),
-                        url: format!("{base_trimmed}/{stream_name}.{ext}?{q}"),
-                        format: StreamFormat::Hls,
-                        codec: Some("avc".to_string()),
-                        headers: headers.clone(),
-                        expires_at_ms: None,
-                    });
                 }
             }
         }
     }
+
+    // Retire stale live state for frozen rooms reporting liveStatus="ON" with zero stream descriptors.
+    let is_live = if is_live_raw
+        && data.get("stream").is_some()
+        && lines.is_empty()
+        && raw_rates.is_empty()
+    {
+        false
+    } else {
+        is_live_raw
+    };
+
+    let snapshot = RoomSnapshot {
+        platform_id: "huya".to_string(),
+        room_id: requested_id.to_string(),
+        title: title.clone(),
+        creator_name,
+        cover_url,
+        is_live,
+        domain: DomainClassifier::classify(category, std::slice::from_ref(&title)),
+        aspect: AspectProfile::Auto,
+        language: Some("zh".to_string()),
+        content_rating: ContentRating::General,
+        tags: if category.is_empty() {
+            vec![]
+        } else {
+            vec![category.to_string()]
+        },
+        metadata: BTreeMap::new(),
+    };
 
     let resolution = PlayResolution {
         platform_id: "huya".to_string(),
@@ -652,7 +666,10 @@ impl HuyaAdapter {
         Ok(DanmakuEndpoint {
             platform_id: "huya".to_string(),
             room_id: rid,
-            urls: vec![HUYA_DANMAKU_ENDPOINT.to_string()],
+            urls: vec![
+                HUYA_DANMAKU_CDN_ENDPOINT.to_string(),
+                HUYA_DANMAKU_ENDPOINT.to_string(),
+            ],
             token: String::new(),
             uid,
             buvid: String::new(),
@@ -984,5 +1001,28 @@ mod tests {
         // Expired wsTime (+301s) must fail cleanly
         let expired_err = sign_anti_code(anti, "stream123", 123456, (0x6750_0000 + 301) * 1000);
         assert!(matches!(expired_err, Err(PrismError::SecurityPolicy(_))));
+    }
+
+    #[test]
+    fn retires_frozen_room_and_exposes_dual_danmaku_endpoints() {
+        assert_eq!(HUYA_DANMAKU_CDN_ENDPOINT, "wss://cdnws.api.huya.com");
+        assert_eq!(HUYA_DANMAKU_ENDPOINT, "wss://wsapi.huya.com");
+
+        let frozen = r#"{
+            "status": 200,
+            "data": {
+                "liveStatus": "ON",
+                "profileInfo": { "nick": "FrozenHost", "uid": 1001 },
+                "liveData": { "introduction": "Old Title" },
+                "stream": { "baseSteamInfoList": [], "flv": { "multiLine": [] }, "hls": { "multiLine": [] } }
+            }
+        }"#;
+        let (snap, res) =
+            parse_profile_room_json(frozen, "12345", 1_700_000_000_000, None, "").unwrap();
+        assert!(
+            !snap.is_live,
+            "frozen room with empty stream must be retired to offline"
+        );
+        assert!(res.lines.is_empty());
     }
 }

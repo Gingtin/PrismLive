@@ -13,6 +13,7 @@ import '../models/prism_preferences.dart';
 import '../player/decoder_policy.dart';
 import '../player/media_kit_video_engine.dart';
 import '../player/prism_video_engine.dart';
+import '../services/live_translation_service.dart';
 import '../state/multiview_controller.dart';
 import '../state/player_interaction_controller.dart';
 import '../theme/prism_spring.dart';
@@ -83,6 +84,7 @@ class PlayerScreen extends StatefulWidget {
     this.onRecordingChanged,
     this.onNotify,
     this.animateArtwork = true,
+    this.translationService,
   });
 
   final LiveCardItem item;
@@ -109,6 +111,7 @@ class PlayerScreen extends StatefulWidget {
   final VoidCallback? onRecordingChanged;
   final ValueChanged<String>? onNotify;
   final bool animateArtwork;
+  final LiveTranslationService? translationService;
 
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
@@ -130,15 +133,37 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _demoDanmakuTimer;
   Timer? _statsTimer;
   Timer? _frameWatchdog;
+  late final LiveTranslationService _translator;
+  late final bool _ownsTranslator;
+  int _chatSeq = 1;
+  final Set<int> _translatingSeqs = <int>{};
+  int _transportRecoveryAttempts = 0;
+
   final List<DanmakuItem> _pendingDanmaku = <DanmakuItem>[];
-  final ValueNotifier<List<({String user, String text, bool isPriority})>>
+  final ValueNotifier<
+    List<
+      ({int seq, String user, String text, String? translated, bool isPriority})
+    >
+  >
   _liveChatFeedNotifier =
-      ValueNotifier<List<({String user, String text, bool isPriority})>>(
-        const [],
-      );
-  final ValueNotifier<List<({DanmakuItem item, int expiresAtMs})>>
+      ValueNotifier<
+        List<
+          ({
+            int seq,
+            String user,
+            String text,
+            String? translated,
+            bool isPriority,
+          })
+        >
+      >(const []);
+  final ValueNotifier<
+    List<({int seq, DanmakuItem item, String? translated, int expiresAtMs})>
+  >
   _pinnedSuperChatsNotifier =
-      ValueNotifier<List<({DanmakuItem item, int expiresAtMs})>>(const []);
+      ValueNotifier<
+        List<({int seq, DanmakuItem item, String? translated, int expiresAtMs})>
+      >(const []);
   bool _holdingCleanPeek = false;
   int _dmSeq = 1;
   int _selectedLine = 0;
@@ -244,6 +269,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     PrismPlatformBridge.inPipMode.addListener(_onPipChanged);
     _inPip = PrismPlatformBridge.inPipMode.value;
     _currentItem = widget.item;
+    _ownsTranslator = widget.translationService == null;
+    _translator = widget.translationService ?? LiveTranslationService();
     _bufferProfile = DecoderPolicyConfig.forDomain(
       _currentItem.domain,
       platform: decoderPlatformOf(defaultTargetPlatform),
@@ -277,6 +304,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     _startHistoryVisit(_currentItem);
     unawaited(_hydrateRoomMetadata(_currentItem, _connectEpoch));
+    if (widget.uiPreferences.translation.enabled) {
+      unawaited(
+        _translator.warmUpForPlatform(
+          _currentItem.platformId,
+          widget.uiPreferences.translation,
+        ),
+      );
+    }
 
     if (_useLiveBackend) {
       if (!_effectiveAudioOnly) {
@@ -427,6 +462,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (!mounted || epoch != _connectEpoch) return;
       if (engine.videoSize.value != null && !_firstFrameReady) {
         _frameWatchdog?.cancel();
+        _transportRecoveryAttempts = 0;
         setState(() {
           _firstFrameReady = true;
           _connecting = false;
@@ -440,6 +476,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (!mounted || epoch != _connectEpoch) return;
       if (_effectiveAudioOnly && engine.hasAudio.value && !_firstFrameReady) {
         _frameWatchdog?.cancel();
+        _transportRecoveryAttempts = 0;
         setState(() {
           _firstFrameReady = true;
           _connecting = false;
@@ -460,6 +497,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (!mounted || epoch != _connectEpoch) return;
       final err = engine.lastError.value;
       if (err == null || _firstFrameReady) return;
+      if (isTransportOrHttpErrorLog(err) &&
+          !isHardwareDecoderFailureLog(err) &&
+          _transportRecoveryAttempts < 2 &&
+          _currentItem.platformId != 'local_recording' &&
+          _useLiveBackend) {
+        _transportRecoveryAttempts++;
+        _frameWatchdog?.cancel();
+        setState(() {
+          _connecting = true;
+          _playbackError = null;
+          _statusLabel = '流链接失效或网络波动，正在刷新签名线路…';
+        });
+        unawaited(
+          _connectLiveSession(
+            isRetry: true,
+            qualityIdOverride: _appliedQualityId.isNotEmpty
+                ? _appliedQualityId
+                : null,
+          ),
+        );
+        return;
+      }
       if (!engine.isUsingSoftwareDecoder && !_softFallbackAttempted) {
         unawaited(_triggerSoftwareFallback(engine, epoch));
       } else {
@@ -626,6 +685,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _teardownActiveBackendHandles(preserveActiveRecording: !isRetry);
     if (isRetry || qualityIdOverride != null) {
       _selectedLine = 0;
+    }
+    if (!isRetry) {
+      _transportRecoveryAttempts = 0;
     }
 
     setState(() {
@@ -961,6 +1023,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _appliedQualityId = '';
       _liveChatFeedNotifier.value = const [];
       _pinnedSuperChatsNotifier.value = const [];
+      _translatingSeqs.clear();
+      _transportRecoveryAttempts = 0;
       _danmakuState = _DanmakuConnState.idle;
       _danmakuError = null;
       _playbackError = null;
@@ -981,6 +1045,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
 
     _startHistoryVisit(nextRoom);
+    if (widget.uiPreferences.translation.enabled) {
+      unawaited(
+        _translator.warmUpForPlatform(
+          nextRoom.platformId,
+          widget.uiPreferences.translation,
+        ),
+      );
+    }
     if (fromVerticalSwipe) {
       HapticFeedback.selectionClick();
       widget.onActiveRoomChanged?.call(nextRoom);
@@ -1300,8 +1372,155 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  String _proxyRouteLabel() {
+    final routing = widget.uiPreferences.proxyRoutingMode;
+    final hasProxy =
+        widget.uiPreferences.effectiveProxyUrl()?.isNotEmpty ?? false;
+    if (routing == 'direct' || !hasProxy) return '直连';
+    if (routing == 'global_proxy') return '全局代理';
+    return LiveTranslationService.isDomesticSite(_currentItem.platformId)
+        ? '国内直连'
+        : '海外代理';
+  }
+
+  Widget _buildProxyRoutePill({bool darkGlass = true}) {
+    final label = _proxyRouteLabel();
+    final isProxied = label == '海外代理' || label == '全局代理';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: isProxied
+            ? const Color(0x3334C759)
+            : (darkGlass
+                  ? Colors.black.withValues(alpha: 0.56)
+                  : Colors.white.withValues(alpha: 0.12)),
+        borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+        border: Border.all(
+          color: isProxied
+              ? const Color(0x8034C759)
+              : Colors.white.withValues(alpha: 0.16),
+        ),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: isProxied ? const Color(0xFF7CEB9E) : Colors.white70,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTranslateTogglePill({bool compact = false}) {
+    final tr = widget.uiPreferences.translation;
+    return ValueListenableBuilder<TranslationTelemetry>(
+      valueListenable: _translator.telemetry,
+      builder: (_, tel, __) {
+        final label = tr.enabled && tel.lastLatencyMs > 0 && !compact
+            ? '译 · ${tel.lastLatencyMs}ms'
+            : '译';
+        return ExpressivePressable(
+          pressedScale: 0.92,
+          onTap: () {
+            final next = tr.copyWith(enabled: !tr.enabled);
+            widget.onUiPreferencesChanged?.call(
+              widget.uiPreferences.copyWith(translation: next),
+            );
+            _controller.showFeedbackToast(next.enabled ? '已开启实时翻译' : '已关闭实时翻译');
+          },
+          onLongPress: () {
+            final next = tr.copyWith(targetOnTop: !tr.targetOnTop);
+            widget.onUiPreferencesChanged?.call(
+              widget.uiPreferences.copyWith(translation: next),
+            );
+            _controller.showFeedbackToast(
+              next.targetOnTop ? '双语顺序：译文在上' : '双语顺序：原文在上',
+            );
+          },
+          child: Container(
+            height: compact ? 32 : 30,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: tr.enabled
+                  ? Colors.white
+                  : Colors.black.withValues(alpha: compact ? 0.60 : 0.0),
+              borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+              border: Border.all(
+                color: tr.enabled
+                    ? Colors.white
+                    : Colors.white.withValues(alpha: 0.14),
+              ),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                color: tr.enabled ? Colors.black : const Color(0xD0FFFFFF),
+                fontSize: compact ? 11.5 : 12,
+                fontWeight: FontWeight.w700,
+                fontFeatures: PrismTheme.tabularFeatures,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _translateEntryAsync({
+    required int seq,
+    required String text,
+    required bool isPriority,
+    required TranslationPreferences trPrefs,
+    required String platformId,
+    required int epoch,
+  }) async {
+    if (_translatingSeqs.length > 64 || !_translatingSeqs.add(seq)) return;
+    try {
+      final res = await _translator.translate(
+        text,
+        prefs: trPrefs,
+        platformId: platformId,
+      );
+      if (!mounted || epoch != _connectEpoch || res == null) return;
+      final curFeed = _liveChatFeedNotifier.value;
+      final feedIdx = curFeed.indexWhere((e) => e.seq == seq);
+      if (feedIdx >= 0) {
+        final nextFeed = [...curFeed];
+        final prev = nextFeed[feedIdx];
+        nextFeed[feedIdx] = (
+          seq: prev.seq,
+          user: prev.user,
+          text: prev.text,
+          translated: res.translated,
+          isPriority: prev.isPriority,
+        );
+        _liveChatFeedNotifier.value = nextFeed;
+      }
+      if (isPriority) {
+        final curPinned = _pinnedSuperChatsNotifier.value;
+        final pinIdx = curPinned.indexWhere((e) => e.seq == seq);
+        if (pinIdx >= 0) {
+          final nextPinned = [...curPinned];
+          final prev = nextPinned[pinIdx];
+          nextPinned[pinIdx] = (
+            seq: prev.seq,
+            item: prev.item,
+            translated: res.translated,
+            expiresAtMs: prev.expiresAtMs,
+          );
+          _pinnedSuperChatsNotifier.value = nextPinned;
+        }
+      }
+    } finally {
+      _translatingSeqs.remove(seq);
+    }
+  }
+
   List<DanmakuItem> _drainDanmaku(int maxBatch) {
     final dmPrefs = widget.uiPreferences.danmaku;
+    final trPrefs = widget.uiPreferences.translation;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final curPinned = _pinnedSuperChatsNotifier.value;
     if (curPinned.isNotEmpty &&
@@ -1325,35 +1544,97 @@ class _PlayerScreenState extends State<PlayerScreen> {
         return true;
       }).toList();
       if (batch.isNotEmpty) {
-        final nextFeed = <({String user, String text, bool isPriority})>[
-          for (final b in batch.reversed)
-            (
-              user: b.sender.trim().isNotEmpty ? b.sender.trim() : '观众',
-              text: b.displayText,
-              isPriority: b.isPriority,
-            ),
-          ..._liveChatFeedNotifier.value,
-        ];
+        final newFeed =
+            <
+              ({
+                int seq,
+                String user,
+                String text,
+                String? translated,
+                bool isPriority,
+              })
+            >[];
+        final newPinned =
+            <
+              ({int seq, DanmakuItem item, String? translated, int expiresAtMs})
+            >[];
+        final floatingOut = <DanmakuItem>[];
+
+        for (final b in batch) {
+          final seq = _chatSeq++;
+          final rawText = b.displayText;
+          String? syncHit;
+          if (trPrefs.enabled) {
+            syncHit = _translator.translateSyncIfCached(rawText, trPrefs);
+            if (syncHit == null &&
+                !LiveTranslationService.shouldSkipTranslation(
+                  rawText,
+                  trPrefs.targetLang,
+                )) {
+              unawaited(
+                _translateEntryAsync(
+                  seq: seq,
+                  text: rawText,
+                  isPriority: b.isPriority,
+                  trPrefs: trPrefs,
+                  platformId: _currentItem.platformId,
+                  epoch: _connectEpoch,
+                ),
+              );
+            }
+          }
+          newFeed.add((
+            seq: seq,
+            user: b.sender.trim().isNotEmpty ? b.sender.trim() : '观众',
+            text: rawText,
+            translated: syncHit,
+            isPriority: b.isPriority,
+          ));
+          if (dmPrefs.showSuperChatBar && b.isPriority) {
+            newPinned.add((
+              seq: seq,
+              item: b,
+              translated: syncHit,
+              expiresAtMs: nowMs + 10000,
+            ));
+          }
+          if (syncHit != null && trPrefs.displayMode == 'target_only') {
+            floatingOut.add(
+              DanmakuItem(
+                id: b.id,
+                text: syncHit,
+                sender: b.sender,
+                kind: b.kind,
+                repeatCount: b.repeatCount,
+                timestampMs: b.timestampMs,
+                color: b.color,
+                isPriority: b.isPriority,
+              ),
+            );
+          } else {
+            floatingOut.add(b);
+          }
+        }
+
+        final nextFeed = [...newFeed.reversed, ..._liveChatFeedNotifier.value];
         if (nextFeed.length > 50) {
           nextFeed.removeRange(50, nextFeed.length);
         }
         _liveChatFeedNotifier.value = nextFeed;
 
-        if (dmPrefs.showSuperChatBar) {
-          final prios = batch.where((b) => b.isPriority).toList();
-          if (prios.isNotEmpty) {
-            final updatedPinned = <({DanmakuItem item, int expiresAtMs})>[
-              for (final p in prios) (item: p, expiresAtMs: nowMs + 10000),
-              ..._pinnedSuperChatsNotifier.value.where(
-                (e) => e.expiresAtMs > nowMs,
-              ),
-            ];
-            if (updatedPinned.length > 3) {
-              updatedPinned.removeRange(3, updatedPinned.length);
-            }
-            _pinnedSuperChatsNotifier.value = updatedPinned;
+        if (newPinned.isNotEmpty) {
+          final updatedPinned = [
+            ...newPinned,
+            ..._pinnedSuperChatsNotifier.value.where(
+              (e) => e.expiresAtMs > nowMs,
+            ),
+          ];
+          if (updatedPinned.length > 3) {
+            updatedPinned.removeRange(3, updatedPinned.length);
           }
+          _pinnedSuperChatsNotifier.value = updatedPinned;
         }
+        return floatingOut;
       }
       return batch;
     }
@@ -1425,6 +1706,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
         enabled: _controller.danmakuEnabled,
       );
     }
+    if (!oldWidget.uiPreferences.translation.enabled &&
+        widget.uiPreferences.translation.enabled) {
+      unawaited(
+        _translator.warmUpForPlatform(
+          _currentItem.platformId,
+          widget.uiPreferences.translation,
+        ),
+      );
+    }
     if (oldWidget.isBackgroundPaused != widget.isBackgroundPaused) {
       final shouldPlay = !widget.isBackgroundPaused;
       if (_controller.isPlaying != shouldPlay) {
@@ -1468,6 +1758,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (_ownsMultiView) _multiView.dispose();
     _liveChatFeedNotifier.dispose();
     _pinnedSuperChatsNotifier.dispose();
+    if (_ownsTranslator) _translator.dispose();
     _controller.dispose();
     _danmakuConfig.dispose();
     super.dispose();
@@ -1888,7 +2179,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Widget _buildPinnedSuperChatBar() {
-    return ValueListenableBuilder<List<({DanmakuItem item, int expiresAtMs})>>(
+    final tr = widget.uiPreferences.translation;
+    return ValueListenableBuilder<
+      List<({int seq, DanmakuItem item, String? translated, int expiresAtMs})>
+    >(
       valueListenable: _pinnedSuperChatsNotifier,
       builder: (_, pinned, __) {
         if (pinned.isEmpty || _holdingCleanPeek) {
@@ -1916,15 +2210,67 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         color: const Color(0xFFFFB74D).withValues(alpha: 0.65),
                       ),
                     ),
-                    child: Text(
-                      '★ ${entry.item.sender.isEmpty ? "醒目留言" : entry.item.sender}: ${entry.item.displayText}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
+                    child: Builder(
+                      builder: (_) {
+                        final sender = entry.item.sender.isEmpty
+                            ? '醒目留言'
+                            : entry.item.sender;
+                        final orig = entry.item.displayText;
+                        final tx = entry.translated;
+                        if (tx == null || tx.isEmpty) {
+                          return Text(
+                            '★ $sender: $orig',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          );
+                        }
+                        if (tr.displayMode == 'target_only') {
+                          return Text(
+                            '★ $sender: $tx',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          );
+                        }
+                        final topLine = tr.targetOnTop
+                            ? '★ $sender: $tx'
+                            : '★ $sender: $orig';
+                        final bottomLine = tr.targetOnTop ? orig : tx;
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              topLine,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              bottomLine,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.78),
+                                fontSize: 10,
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     ),
                   ),
               ],
@@ -2215,6 +2561,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                     ),
                                   ),
                                   const SizedBox(width: 8),
+                                  _buildProxyRoutePill(),
+                                  const SizedBox(width: 6),
+                                  _buildTranslateTogglePill(compact: true),
+                                  const SizedBox(width: 6),
                                   ExpressivePressable(
                                     pressedScale: 0.93,
                                     onTap: () =>
@@ -3185,17 +3535,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           ),
                         ),
                         const SizedBox(height: 3),
-                        Text(
-                          [
-                            item.creatorName,
-                            item.displayPlatform,
-                            if (item.viewerLabel.isNotEmpty) item.viewerLabel,
-                          ].join(' · '),
-                          style: const TextStyle(
-                            color: Color(0xA6FFFFFF),
-                            fontSize: 12,
-                            fontFeatures: PrismTheme.tabularFeatures,
-                          ),
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                [
+                                  item.creatorName,
+                                  item.displayPlatform,
+                                  if (item.viewerLabel.isNotEmpty)
+                                    item.viewerLabel,
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xA6FFFFFF),
+                                  fontSize: 12,
+                                  fontFeatures: PrismTheme.tabularFeatures,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            _buildProxyRoutePill(darkGlass: false),
+                          ],
                         ),
                       ],
                     ),
@@ -3343,6 +3704,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       ),
                     ),
                     const SizedBox(width: 8),
+                    _buildTranslateTogglePill(),
+                    const SizedBox(width: 8),
                     ExpressivePressable(
                       pressedScale: 0.94,
                       onTap: () => unawaited(_openDanmakuSettingsSheet()),
@@ -3422,10 +3785,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ),
               const SizedBox(height: 14),
               ValueListenableBuilder<
-                List<({String user, String text, bool isPriority})>
+                List<
+                  ({
+                    int seq,
+                    String user,
+                    String text,
+                    String? translated,
+                    bool isPriority,
+                  })
+                >
               >(
                 valueListenable: _liveChatFeedNotifier,
                 builder: (_, chatFeed, __) {
+                  final tr = widget.uiPreferences.translation;
                   if (chatFeed.isNotEmpty) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -3436,6 +3808,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                 ? '★ ${line.user}'
                                 : line.user,
                             message: line.text,
+                            translated: line.translated,
+                            displayMode: tr.displayMode,
+                            targetOnTop: tr.targetOnTop,
                           ),
                       ],
                     );
@@ -3719,32 +4094,107 @@ class _PlayerScreenState extends State<PlayerScreen> {
 }
 
 class _EditorialChatLine extends StatelessWidget {
-  const _EditorialChatLine({required this.user, required this.message});
+  const _EditorialChatLine({
+    required this.user,
+    required this.message,
+    this.translated,
+    this.displayMode = 'bilingual',
+    this.targetOnTop = true,
+  });
 
   final String user;
   final String message;
+  final String? translated;
+  final String displayMode;
+  final bool targetOnTop;
 
   @override
   Widget build(BuildContext context) {
+    final tx = translated?.trim();
+    if (tx == null || tx.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: RichText(
+          text: TextSpan(
+            style: const TextStyle(fontSize: 13.5, height: 1.42),
+            children: [
+              TextSpan(
+                text: '$user  ',
+                style: const TextStyle(
+                  color: Color(0x88FFFFFF),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              TextSpan(
+                text: message,
+                style: const TextStyle(color: Color(0xE8FFFFFF)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (displayMode == 'target_only') {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: RichText(
+          text: TextSpan(
+            style: const TextStyle(fontSize: 13.5, height: 1.42),
+            children: [
+              TextSpan(
+                text: '$user  ',
+                style: const TextStyle(
+                  color: Color(0x88FFFFFF),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              TextSpan(
+                text: tx,
+                style: const TextStyle(color: Color(0xE8FFFFFF)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final primary = targetOnTop ? tx : message;
+    final secondary = targetOnTop ? message : tx;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
-      child: RichText(
-        text: TextSpan(
-          style: const TextStyle(fontSize: 13.5, height: 1.42),
-          children: [
-            TextSpan(
-              text: '$user  ',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          RichText(
+            text: TextSpan(
+              style: const TextStyle(fontSize: 13.5, height: 1.38),
+              children: [
+                TextSpan(
+                  text: '$user  ',
+                  style: const TextStyle(
+                    color: Color(0x88FFFFFF),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                TextSpan(
+                  text: primary,
+                  style: const TextStyle(color: Color(0xF0FFFFFF)),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 2),
+          Padding(
+            padding: const EdgeInsets.only(left: 2),
+            child: Text(
+              secondary,
               style: const TextStyle(
-                color: Color(0x88FFFFFF),
-                fontWeight: FontWeight.w600,
+                color: Color(0x8AFFFFFF),
+                fontSize: 11.5,
+                height: 1.3,
               ),
             ),
-            TextSpan(
-              text: message,
-              style: const TextStyle(color: Color(0xE8FFFFFF)),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

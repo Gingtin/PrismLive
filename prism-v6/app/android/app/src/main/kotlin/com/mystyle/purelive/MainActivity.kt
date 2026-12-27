@@ -43,9 +43,14 @@ class MainActivity : FlutterActivity() {
     }
 
     private var platformChannel: MethodChannel? = null
+    private val offlineTranslateChannel = OfflineTranslateChannel()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.mystyle.prism/translate")
+            .setMethodCallHandler { call, result ->
+                offlineTranslateChannel.handle(call, result)
+            }
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         platformChannel = channel
         channel
@@ -152,6 +157,11 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun onDestroy() {
+        offlineTranslateChannel.dispose()
+        super.onDestroy()
     }
 
     override fun onPictureInPictureModeChanged(

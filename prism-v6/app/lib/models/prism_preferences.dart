@@ -169,27 +169,146 @@ class MultiViewPreset {
   }
 }
 
-/// Persisted UI, playback, danmaku, IPTV favorites, and MultiView presets stored locally.
+/// Persisted live danmaku/chat/SuperChat translation preferences.
+///
+/// NOTE: `cloudApiKey` is stored locally in `prism_ui_prefs.json` and is
+/// strictly stripped by [toPortableJson] when exporting backup bundles.
+class TranslationPreferences {
+  const TranslationPreferences({
+    this.enabled = false,
+    this.engine = 'auto',
+    this.displayMode = 'bilingual',
+    this.sourceLang = 'auto',
+    this.targetLang = 'zh',
+    this.targetOnTop = true,
+    this.cloudPreset = 'deepseek',
+    this.cloudEndpoint = 'https://api.deepseek.com/v1/chat/completions',
+    this.cloudModel = 'deepseek-chat',
+    this.cloudApiKey = '',
+  });
+
+  final bool enabled;
+  final String engine;
+  final String displayMode;
+  final String sourceLang;
+  final String targetLang;
+  final bool targetOnTop;
+  final String cloudPreset;
+  final String cloudEndpoint;
+  final String cloudModel;
+  final String cloudApiKey;
+
+  TranslationPreferences copyWith({
+    bool? enabled,
+    String? engine,
+    String? displayMode,
+    String? sourceLang,
+    String? targetLang,
+    bool? targetOnTop,
+    String? cloudPreset,
+    String? cloudEndpoint,
+    String? cloudModel,
+    String? cloudApiKey,
+  }) {
+    return TranslationPreferences(
+      enabled: enabled ?? this.enabled,
+      engine: engine ?? this.engine,
+      displayMode: displayMode ?? this.displayMode,
+      sourceLang: sourceLang ?? this.sourceLang,
+      targetLang: targetLang ?? this.targetLang,
+      targetOnTop: targetOnTop ?? this.targetOnTop,
+      cloudPreset: cloudPreset ?? this.cloudPreset,
+      cloudEndpoint: cloudEndpoint ?? this.cloudEndpoint,
+      cloudModel: cloudModel ?? this.cloudModel,
+      cloudApiKey: cloudApiKey ?? this.cloudApiKey,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'enabled': enabled,
+    'engine': engine,
+    'displayMode': displayMode,
+    'sourceLang': sourceLang,
+    'targetLang': targetLang,
+    'targetOnTop': targetOnTop,
+    'cloudPreset': cloudPreset,
+    'cloudEndpoint': cloudEndpoint,
+    'cloudModel': cloudModel,
+    'cloudApiKey': cloudApiKey,
+  };
+
+  /// Portable export map omitting sensitive credentials (`cloudApiKey`).
+  Map<String, Object?> toPortableJson() => {
+    'enabled': enabled,
+    'engine': engine,
+    'displayMode': displayMode,
+    'sourceLang': sourceLang,
+    'targetLang': targetLang,
+    'targetOnTop': targetOnTop,
+    'cloudPreset': cloudPreset,
+    'cloudEndpoint': cloudEndpoint,
+    'cloudModel': cloudModel,
+  };
+
+  factory TranslationPreferences.fromJson(Map<String, Object?> json) {
+    final rawEngine = json['engine']?.toString() ?? 'auto';
+    final engine =
+        const {'auto', 'offline_mlkit', 'cloud_byok'}.contains(rawEngine)
+        ? rawEngine
+        : 'auto';
+    final rawDisplay = json['displayMode']?.toString() ?? 'bilingual';
+    final displayMode = const {'bilingual', 'target_only'}.contains(rawDisplay)
+        ? rawDisplay
+        : 'bilingual';
+    final rawPreset = json['cloudPreset']?.toString() ?? 'deepseek';
+    final cloudPreset =
+        const {'deepseek', 'openai', 'deepl', 'local_llama'}.contains(rawPreset)
+        ? rawPreset
+        : 'deepseek';
+    return TranslationPreferences(
+      enabled: json['enabled'] == true,
+      engine: engine,
+      displayMode: displayMode,
+      sourceLang: json['sourceLang']?.toString() ?? 'auto',
+      targetLang: json['targetLang']?.toString() ?? 'zh',
+      targetOnTop: json['targetOnTop'] != false,
+      cloudPreset: cloudPreset,
+      cloudEndpoint:
+          json['cloudEndpoint']?.toString() ??
+          'https://api.deepseek.com/v1/chat/completions',
+      cloudModel: json['cloudModel']?.toString() ?? 'deepseek-chat',
+      cloudApiKey: json['cloudApiKey']?.toString() ?? '',
+    );
+  }
+}
+
+/// Persisted UI, playback, danmaku, translation, proxy routing, IPTV favorites, and MultiView presets.
 class PrismUiPreferences {
   const PrismUiPreferences({
     this.aesthetic = PrismAesthetic.obsidianCinema,
     this.proxyPreset = 'transparent',
+    this.proxyRoutingMode = 'smart_split',
     this.customProxyUrl = '',
+    this.lastSubscriptionUrl = '',
     this.isTvMode = false,
     this.preferHardwareDecode = true,
     this.defaultBufferProfile = 'balanced',
     this.danmaku = const DanmakuPreferences(),
+    this.translation = const TranslationPreferences(),
     this.favoriteIptvUrls = const [],
     this.multiViewPresets = const [],
   });
 
   final PrismAesthetic aesthetic;
   final String proxyPreset;
+  final String proxyRoutingMode;
   final String customProxyUrl;
+  final String lastSubscriptionUrl;
   final bool isTvMode;
   final bool preferHardwareDecode;
   final String defaultBufferProfile;
   final DanmakuPreferences danmaku;
+  final TranslationPreferences translation;
   final List<String> favoriteIptvUrls;
   final List<MultiViewPreset> multiViewPresets;
 
@@ -198,22 +317,28 @@ class PrismUiPreferences {
   PrismUiPreferences copyWith({
     PrismAesthetic? aesthetic,
     String? proxyPreset,
+    String? proxyRoutingMode,
     String? customProxyUrl,
+    String? lastSubscriptionUrl,
     bool? isTvMode,
     bool? preferHardwareDecode,
     String? defaultBufferProfile,
     DanmakuPreferences? danmaku,
+    TranslationPreferences? translation,
     List<String>? favoriteIptvUrls,
     List<MultiViewPreset>? multiViewPresets,
   }) {
     return PrismUiPreferences(
       aesthetic: aesthetic ?? this.aesthetic,
       proxyPreset: proxyPreset ?? this.proxyPreset,
+      proxyRoutingMode: proxyRoutingMode ?? this.proxyRoutingMode,
       customProxyUrl: customProxyUrl ?? this.customProxyUrl,
+      lastSubscriptionUrl: lastSubscriptionUrl ?? this.lastSubscriptionUrl,
       isTvMode: isTvMode ?? this.isTvMode,
       preferHardwareDecode: preferHardwareDecode ?? this.preferHardwareDecode,
       defaultBufferProfile: defaultBufferProfile ?? this.defaultBufferProfile,
       danmaku: danmaku ?? this.danmaku,
+      translation: translation ?? this.translation,
       favoriteIptvUrls: favoriteIptvUrls ?? this.favoriteIptvUrls,
       multiViewPresets: multiViewPresets ?? this.multiViewPresets,
     );
@@ -249,11 +374,29 @@ class PrismUiPreferences {
   Map<String, Object?> toJson() => {
     'aesthetic': aesthetic.name,
     'proxyPreset': proxyPreset,
+    'proxyRoutingMode': proxyRoutingMode,
+    'customProxyUrl': customProxyUrl,
+    'lastSubscriptionUrl': lastSubscriptionUrl,
+    'isTvMode': isTvMode,
+    'preferHardwareDecode': preferHardwareDecode,
+    'defaultBufferProfile': defaultBufferProfile,
+    'danmaku': danmaku.toJson(),
+    'translation': translation.toJson(),
+    'favoriteIptvUrls': favoriteIptvUrls,
+    'multiViewPresets': multiViewPresets.map((p) => p.toJson()).toList(),
+  };
+
+  /// Export-safe JSON representation omitting secrets such as `cloudApiKey`.
+  Map<String, Object?> toPortableBackupJson() => {
+    'aesthetic': aesthetic.name,
+    'proxyPreset': proxyPreset,
+    'proxyRoutingMode': proxyRoutingMode,
     'customProxyUrl': customProxyUrl,
     'isTvMode': isTvMode,
     'preferHardwareDecode': preferHardwareDecode,
     'defaultBufferProfile': defaultBufferProfile,
     'danmaku': danmaku.toJson(),
+    'translation': translation.toPortableJson(),
     'favoriteIptvUrls': favoriteIptvUrls,
     'multiViewPresets': multiViewPresets.map((p) => p.toJson()).toList(),
   };
@@ -269,7 +412,13 @@ class PrismUiPreferences {
         const {'transparent', 'system', 'direct'}.contains(rawPreset)
         ? rawPreset
         : 'transparent';
+    final rawRouting = json['proxyRoutingMode']?.toString() ?? 'smart_split';
+    final proxyRoutingMode =
+        const {'smart_split', 'global_proxy', 'direct'}.contains(rawRouting)
+        ? rawRouting
+        : 'smart_split';
     final customProxyUrl = json['customProxyUrl']?.toString() ?? '';
+    final lastSubscriptionUrl = json['lastSubscriptionUrl']?.toString() ?? '';
     final isTvMode = json['isTvMode'] == true;
     final preferHw = json['preferHardwareDecode'] != false;
     final rawBuf = json['defaultBufferProfile']?.toString() ?? 'balanced';
@@ -288,6 +437,12 @@ class PrismUiPreferences {
             rawDanmaku.map((k, v) => MapEntry(k.toString(), v)),
           )
         : const DanmakuPreferences();
+    final rawTrans = json['translation'];
+    final translation = rawTrans is Map
+        ? TranslationPreferences.fromJson(
+            rawTrans.map((k, v) => MapEntry(k.toString(), v)),
+          )
+        : const TranslationPreferences();
     final rawFavs = json['favoriteIptvUrls'];
     final favs = rawFavs is List
         ? rawFavs
@@ -310,11 +465,14 @@ class PrismUiPreferences {
     return PrismUiPreferences(
       aesthetic: aesthetic,
       proxyPreset: proxyPreset,
+      proxyRoutingMode: proxyRoutingMode,
       customProxyUrl: customProxyUrl,
+      lastSubscriptionUrl: lastSubscriptionUrl,
       isTvMode: isTvMode,
       preferHardwareDecode: preferHw,
       defaultBufferProfile: bufProfile,
       danmaku: danmaku,
+      translation: translation,
       favoriteIptvUrls: favs,
       multiViewPresets: presets,
     );

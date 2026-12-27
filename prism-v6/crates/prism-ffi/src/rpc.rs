@@ -11,6 +11,7 @@ use base64::Engine;
 use prism_core_types::{
     AppError, AspectProfile, ContentFilterPolicy, FollowRef, PageCursor, SpaceCollection,
 };
+use prism_net::tls_client::ProxyRoutingMode;
 use prism_record::failover::CdnLine;
 use prism_store::{FollowRecord, IptvSubscriptionRecord, PluginRecord, WatchHistoryEntry};
 use serde::de::DeserializeOwned;
@@ -29,8 +30,9 @@ use crate::{
     fetch_room_detail_async, import_v5_follows_channel_async, import_v5_follows_json, init_core,
     install_plugin_bundle_async, lifecycle, list_default_spaces, list_tier1_platforms,
     load_plugins_from_store_async, on_app_pause, on_app_resume, on_app_shutdown,
-    parse_m3u_filtered, parse_m3u_playlist_filtered, parse_xmltv_now_next, plugin_probe_async,
-    poll_events, relay_active_recordings, relay_is_recording, relay_register_for_lease,
+    parse_m3u_filtered, parse_m3u_playlist_filtered, parse_proxy_subscription,
+    parse_xmltv_now_next, plugin_probe_async, poll_events, probe_local_proxies_async,
+    probe_proxy_nodes_async, relay_active_recordings, relay_is_recording, relay_register_for_lease,
     relay_register_session, relay_register_session_with_failover, relay_register_with_config_async,
     relay_session_stats, relay_shutdown, relay_start_record, relay_stop_record, relay_switch_route,
     relay_unregister_session, resolve_live_input, resolve_scene_preset_json,
@@ -189,9 +191,20 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
         "on_app_shutdown" => pack(on_app_shutdown()?),
         "cancel_request" => pack(cancel_request(&req_str(params, "request_id")?)?),
         "cancel_all_requests" => pack(cancel_all_requests()?),
-        "set_network_proxy" => pack(block_on(set_network_proxy_async(
-            opt_str(params, "default_proxy").or_else(|| opt_str(params, "proxy_url")),
-        ))?),
+        "set_network_proxy" => {
+            let routing_mode: Option<ProxyRoutingMode> = opt_typed(params, "routing_mode")?;
+            pack(block_on(set_network_proxy_async(
+                opt_str(params, "default_proxy").or_else(|| opt_str(params, "proxy_url")),
+                routing_mode,
+            ))?)
+        }
+        "probe_local_proxies" => pack(block_on(probe_local_proxies_async())?),
+        "parse_proxy_subscription" => pack(parse_proxy_subscription(&req_str(params, "raw")?)),
+        "probe_proxy_nodes" => {
+            let nodes = opt_typed(params, "nodes")?.unwrap_or_default();
+            let timeout_ms = opt_u64(params, "timeout_ms", 1800);
+            pack(block_on(probe_proxy_nodes_async(nodes, timeout_ms))?)
+        }
         "poll_events" => pack(
             poll_events(
                 opt_u64(params, "since_seq", 0),
