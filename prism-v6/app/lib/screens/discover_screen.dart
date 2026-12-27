@@ -425,15 +425,32 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   String _domainKeyword(ContentDomainKind domain) => switch (domain) {
-    ContentDomainKind.danceStage => '舞蹈',
-    ContentDomainKind.slowLive => '慢直播 风景',
-    ContentDomainKind.musicPerformance => '音乐 弹唱',
+    ContentDomainKind.danceStage => '舞蹈 热舞',
+    ContentDomainKind.slowLive => '户外 风景 航拍',
+    ContentDomainKind.musicPerformance => '唱歌 弹唱 音乐',
     ContentDomainKind.gamingEsports => '赛事 游戏',
     ContentDomainKind.travelOutdoor => '户外 旅行',
     ContentDomainKind.talkPodcast => '电台 聊天',
     ContentDomainKind.liveTv => '卫视 直播',
     ContentDomainKind.custom => '热门',
   };
+
+  static const _curatedSpamMarkers = [
+    '官方直播间',
+    '旗舰店',
+    '福利秒杀',
+    '查底价',
+    '买一送一',
+    '女团',
+    '护肤',
+    '美妆',
+    '带货',
+  ];
+
+  bool _isCuratedSpam(LiveCardItem item) {
+    final text = '${item.title} ${item.creatorName}';
+    return _curatedSpamMarkers.any(text.contains);
+  }
 
   List<String> _domainTargetPlatforms() {
     if (_selectedPlatform != 'ALL') return [_selectedPlatform];
@@ -475,12 +492,30 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       if (!mounted || epoch != _domainEpoch || _selectedDomain != domain) {
         return;
       }
-      final mapped = res.rooms.map((r) {
-        final card = _summaryToCard(r);
-        return card.domain == ContentDomainKind.custom
-            ? card.copyWith(domain: domain)
-            : card;
-      }).toList();
+      final mapped = res.rooms
+          .map((r) {
+            final card = _summaryToCard(r);
+            return card.domain == ContentDomainKind.custom
+                ? card.copyWith(domain: domain)
+                : card;
+          })
+          .where((card) => !_isCuratedSpam(card))
+          .toList();
+      if (domain == ContentDomainKind.danceStage) {
+        mapped.sort((a, b) {
+          final ap =
+              (a.aspect == AspectProfile.portrait9x16 ||
+                  a.title.contains('舞'))
+              ? 0
+              : 1;
+          final bp =
+              (b.aspect == AspectProfile.portrait9x16 ||
+                  b.title.contains('舞'))
+              ? 0
+              : 1;
+          return ap.compareTo(bp);
+        });
+      }
       final existing = resetPage
           ? <String>{}
           : _domainSearchRooms.map((e) => e.roomKey).toSet();
@@ -652,17 +687,20 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   ),
                   const SizedBox(height: 12),
                   Flexible(
-                    child: GridView.builder(
-                      shrinkWrap: true,
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 3,
-                            crossAxisSpacing: 8,
-                            mainAxisSpacing: 8,
-                            childAspectRatio: 2.35,
-                          ),
-                      itemCount: items.length,
-                      itemBuilder: (_, idx) {
+                    child: Stack(
+                      children: [
+                        GridView.builder(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.only(bottom: 24),
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 3,
+                                crossAxisSpacing: 8,
+                                mainAxisSpacing: 8,
+                                childAspectRatio: 2.35,
+                              ),
+                          itemCount: items.length,
+                          itemBuilder: (_, idx) {
                         final entry = items[idx];
                         final ready = _isPlatformReady(entry.id);
                         return ExpressivePressable(
@@ -714,6 +752,28 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                           ),
                         );
                       },
+                    ),
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          height: 28,
+                          child: IgnorePointer(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    p.sheet.withValues(alpha: 0.0),
+                                    p.sheet.withValues(alpha: 0.94),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -772,7 +832,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final topPad = MediaQuery.paddingOf(context).top;
     final count = _matrixItems.length;
 
-    return RefreshIndicator(
+    return Stack(
+      children: [
+        RefreshIndicator(
       color: p.pillActiveFg,
       backgroundColor: p.pillActiveBg,
       onRefresh: _handleRefresh,
@@ -1329,6 +1391,28 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           ],
         ],
       ),
+    ),
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          height: topPad + 18,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    p.canvas.withValues(alpha: 0.96),
+                    p.canvas.withValues(alpha: 0.0),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -1504,6 +1588,8 @@ class _PosterTile extends StatelessWidget {
             if (!veiled && cover != null)
               Image.network(
                 cover,
+                headers: coverHeadersFor(item.platformId, cover),
+                gaplessPlayback: true,
                 fit: BoxFit.cover,
                 frameBuilder: (_, child, frame, wasSync) =>
                     wasSync || frame != null

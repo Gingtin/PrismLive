@@ -305,6 +305,20 @@ pub fn parse_h5_play_json(
     Ok((qualities, lines, applied_rate))
 }
 
+fn is_douyu_replay_title(title: &str) -> bool {
+    const REPLAY_MARKERS: &[&str] = &[
+        "【重播】",
+        "[重播]",
+        "【录像】",
+        "[录像]",
+        "【轮播】",
+        "[轮播]",
+        "重播中",
+        "这是录像",
+    ];
+    REPLAY_MARKERS.iter().any(|m| title.contains(m))
+}
+
 /// Parses Douyu `allpage/6/{page}` popular list JSON.
 pub fn parse_room_list_json(body: &str, page: u32) -> PrismResult<LiveRoomPage> {
     let root: Value = serde_json::from_str(body).map_err(|e| PrismError::Parse {
@@ -327,6 +341,11 @@ pub fn parse_room_list_json(body: &str, page: u32) -> PrismResult<LiveRoomPage> 
         if item.get("type").and_then(json_i64) != Some(1) {
             continue;
         }
+        if item.get("vl").and_then(json_i64) == Some(1)
+            || item.get("videoLoop").and_then(json_i64) == Some(1)
+        {
+            continue;
+        }
         let Some(room_id) = item.get("rid").and_then(json_str_or_num) else {
             continue;
         };
@@ -335,6 +354,9 @@ pub fn parse_room_list_json(body: &str, page: u32) -> PrismResult<LiveRoomPage> 
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if is_douyu_replay_title(&title) {
+            continue;
+        }
         let creator_name = item
             .get("nn")
             .and_then(Value::as_str)
@@ -401,7 +423,9 @@ pub fn parse_search_json(body: &str) -> PrismResult<LiveRoomPage> {
             .to_string();
         let area = item.get("cateName").and_then(Value::as_str).unwrap_or("");
         let is_live = item.get("isLive").and_then(json_i64) == Some(1)
-            && item.get("roomType").and_then(json_i64).unwrap_or(0) == 0;
+            && item.get("roomType").and_then(json_i64).unwrap_or(0) == 0
+            && item.get("videoLoop").and_then(json_i64).unwrap_or(0) == 0
+            && !is_douyu_replay_title(&title);
         let cover_url = item
             .get("roomSrc")
             .and_then(Value::as_str)
@@ -938,5 +962,34 @@ mod tests {
             parse_cdn_codes(json),
             vec!["tct-h5", "hw-h5", "scdnctanhhf", "scdnct"]
         );
+    }
+
+    #[test]
+    fn filters_replay_and_video_loop_rooms_from_popular_and_search() {
+        let list_json = r#"{
+            "data": {
+                "pgcnt": 2,
+                "rl": [
+                    {"type": 1, "rid": 100, "rn": "【重播】PUBG黄金大奖赛D1", "nn": "赛事台", "c2name": "热门游戏"},
+                    {"type": 1, "rid": 101, "rn": "正常直播间", "nn": "主播B", "vl": 1, "c2name": "户外"},
+                    {"type": 1, "rid": 102, "rn": "真直播间", "nn": "主播C", "vl": 0, "c2name": "户外"}
+                ]
+            }
+        }"#;
+        let page = parse_room_list_json(list_json, 1).unwrap();
+        assert_eq!(page.rooms.len(), 1);
+        assert_eq!(page.rooms[0].room_id, "102");
+
+        let search_json = r#"{
+            "data": {
+                "relateShow": [
+                    {"rid": 200, "roomName": "这是录像 晚点见", "nickName": "A", "isLive": 1, "roomType": 0},
+                    {"rid": 201, "roomName": "正常对局", "nickName": "B", "isLive": 1, "roomType": 0}
+                ]
+            }
+        }"#;
+        let sp = parse_search_json(search_json).unwrap();
+        assert!(!sp.rooms[0].is_live);
+        assert!(sp.rooms[1].is_live);
     }
 }

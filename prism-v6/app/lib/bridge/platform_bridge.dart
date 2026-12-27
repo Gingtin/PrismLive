@@ -16,8 +16,14 @@ class PrismPlatformBridge {
 
   /// Emits `true` while the Android Activity is displayed inside a native PiP window.
   static final ValueNotifier<bool> inPipMode = ValueNotifier<bool>(false);
+  static void Function(String action)? _mediaActionListener;
   static bool _handlerRegistered = false;
   static final RegExp _hex64Pattern = RegExp(r'^[0-9a-fA-F]{64}$');
+
+  static void setMediaActionListener(void Function(String action)? listener) {
+    _mediaActionListener = listener;
+    _ensureHandler();
+  }
 
   static void _ensureHandler() {
     if (_handlerRegistered || !Platform.isAndroid) return;
@@ -25,8 +31,54 @@ class PrismPlatformBridge {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onPipModeChanged') {
         inPipMode.value = call.arguments == true;
+      } else if (call.method == 'onMediaAction') {
+        final action = call.arguments?.toString();
+        if (action != null && action.isNotEmpty) {
+          _mediaActionListener?.call(action);
+        }
       }
     });
+  }
+
+  /// Triggers Android biometric / device-credential prompt for Private Space unlock.
+  /// Returns `'authenticated'`, `'cancelled'`, `'no_device_credential'`, or `'error'`.
+  static Future<String> authenticatePrivateSpace() async {
+    if (!Platform.isAndroid) return 'no_device_credential';
+    try {
+      return await _channel.invokeMethod<String>('authenticatePrivateSpace') ??
+          'error';
+    } on Object {
+      return 'error';
+    }
+  }
+
+  /// Updates the Android foreground MediaSession notification for background listening.
+  static Future<void> updateMediaNotification({
+    required String title,
+    required String subtitle,
+    required bool isPlaying,
+  }) async {
+    if (!Platform.isAndroid) return;
+    _ensureHandler();
+    try {
+      await _channel.invokeMethod<void>('updateMediaNotification', {
+        'title': title,
+        'subtitle': subtitle,
+        'isPlaying': isPlaying,
+      });
+    } on Object {
+      // Best-effort notification update.
+    }
+  }
+
+  /// Stops and removes the Android foreground MediaSession notification.
+  static Future<void> stopMediaNotification() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('stopMediaNotification');
+    } on Object {
+      // Best-effort notification cleanup.
+    }
   }
 
   /// Requests native Android Picture-in-Picture mode (API 26+).

@@ -71,8 +71,9 @@ fn parse_program_card(row: &Value, is_search: bool) -> Option<RoomSnapshot> {
         .unwrap_or("")
         .to_string();
     let cover_url = row
-        .get("flippedListingThumbnail")
-        .or_else(|| row.get("listingThumbnail"))
+        .get("listingThumbnail")
+        .or_else(|| row.get("flippedListingThumbnail"))
+        .or_else(|| provider.and_then(|p| p.get("icon")))
         .and_then(Value::as_str)
         .filter(|s| s.starts_with("https://"))
         .map(ToString::to_string);
@@ -263,7 +264,7 @@ pub fn parse_seat_frame(text: &str) -> SeatFrameAction {
                             if name.is_empty()
                                 || name.starts_with("__Host-")
                                 || !path.starts_with("/hls/")
-                                || (domain != "nicovideo.jp" && domain != ".nicovideo.jp")
+                                || (domain != "nicovideo.jp" && !domain.ends_with(".nicovideo.jp"))
                                 || value.contains([';', '"', '\\', '\r', '\n'])
                             {
                                 return None;

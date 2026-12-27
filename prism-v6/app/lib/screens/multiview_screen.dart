@@ -173,7 +173,8 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
         if (eng != null) {
           unawaited(eng.setPlaying(true));
           unawaited(eng.setMuted(!audible));
-          if (eng.isUsingSoftwareDecoder == grant.useHardware) {
+          if (!eng.isEmulatorForcedSoftware &&
+              eng.isUsingSoftwareDecoder == grant.useHardware) {
             unawaited(eng.setHardwareDecoding(grant.useHardware));
           }
         }
@@ -295,9 +296,9 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
         await engine.dispose();
         return;
       }
-      void onSize() {
+      void onFirstFrame() {
         if (rt.disposed || !mounted) return;
-        if (engine.videoSize.value != null && !rt.firstFrameReady) {
+        if (engine.firstFrameRendered.value && !rt.firstFrameReady) {
           setState(() {
             rt.firstFrameReady = true;
             rt.connecting = false;
@@ -318,9 +319,9 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
       }
 
       rt.engine = engine;
-      rt.videoSizeListener = onSize;
+      rt.videoSizeListener = onFirstFrame;
       rt.errorListener = onErr;
-      engine.videoSize.addListener(onSize);
+      engine.firstFrameRendered.addListener(onFirstFrame);
       engine.lastError.addListener(onErr);
       setState(() {});
       await WidgetsBinding.instance.endOfFrame;
@@ -344,7 +345,7 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
     final eng = rt.engine;
     if (eng != null) {
       if (rt.videoSizeListener != null) {
-        eng.videoSize.removeListener(rt.videoSizeListener!);
+        eng.firstFrameRendered.removeListener(rt.videoSizeListener!);
       }
       if (rt.errorListener != null) {
         eng.lastError.removeListener(rt.errorListener!);
@@ -741,17 +742,13 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
                 const SizedBox(height: 12),
                 SizedBox(
                   height: 238,
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 240),
-                    switchInCurve: Curves.easeOutCubic,
-                    child: _DirectorTile(
-                      key: ValueKey('main_${main.platformId}_${main.roomId}'),
-                      item: main,
-                      runtime: _runtimes[main.roomKey],
-                      isMain: widget.controller.isSlotAudioActive(0),
-                      animate: widget.animateArtwork,
-                      onTap: () => widget.controller.selectAudioFocus(0),
-                    ),
+                  child: _DirectorTile(
+                    key: ValueKey('director_tile_${main.roomKey}'),
+                    item: main,
+                    runtime: _runtimes[main.roomKey],
+                    isMain: widget.controller.isSlotAudioActive(0),
+                    animate: widget.animateArtwork,
+                    onTap: () => widget.controller.selectAudioFocus(0),
                   ),
                 ),
                 if (subs.isNotEmpty) ...[
@@ -770,7 +767,7 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
                     itemBuilder: (_, idx) {
                       final sub = subs[idx];
                       return _DirectorTile(
-                        key: ValueKey('sub_${sub.platformId}_${sub.roomId}'),
+                        key: ValueKey('director_tile_${sub.roomKey}'),
                         item: sub,
                         runtime: _runtimes[sub.roomKey],
                         isMain: false,
@@ -914,9 +911,9 @@ class _DirectorTile extends StatelessWidget {
     final cover = item.resolvedCoverUrl;
     final rt = runtime;
     final showLiveVideo = rt?.engine != null && (rt?.firstFrameReady ?? false);
-    final decodeBadge = rt?.engine != null
-        ? (rt!.engine!.isUsingSoftwareDecoder ? '软解同播' : '60fps 硬解')
-        : '60fps 硬解';
+    final decodeBadge = rt?.engine == null
+        ? '连接中…'
+        : (rt!.engine!.isUsingSoftwareDecoder ? '软解同播' : '硬解同播');
 
     return ExpressivePressable(
       onTap: onTap,
@@ -936,6 +933,8 @@ class _DirectorTile extends StatelessWidget {
               if (cover != null && item.contentRating != ContentRating.nsfw)
                 Image.network(
                   cover,
+                  headers: coverHeadersFor(item.platformId, cover),
+                  gaplessPlayback: true,
                   fit: BoxFit.cover,
                   frameBuilder: (_, child, frame, wasSync) =>
                       wasSync || frame != null

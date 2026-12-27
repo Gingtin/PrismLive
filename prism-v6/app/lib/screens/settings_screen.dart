@@ -15,9 +15,9 @@ import '../theme/prism_theme.dart';
 import 'channels_screen.dart';
 
 enum NetworkProxyPreset {
-  transparent('透明网关兼容', '自动放行 198.18.0.0/15 Fake-IP，同时拦截内网 SSRF'),
-  system('跟随系统代理', '使用自定义 HTTP/SOCKS5 或系统环境变量代理'),
-  direct('直连模式', '绕过本地代理，直连上游直播 CDN');
+  transparent('兼容本地分流代理', '支持常见局域网代理工具，同时拦截异常内网地址'),
+  system('跟随系统代理', '使用手动填写或系统环境变量里的代理'),
+  direct('直连模式', '绕过本地代理，直接连接直播源服务器');
 
   const NetworkProxyPreset(this.label, this.description);
   final String label;
@@ -123,6 +123,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _hasMoreHistory = false;
   int _iptvSubCount = 0;
   final Map<String, RelayStatsDto> _recordingStats = {};
+
+  static const _requiredAuthPlatforms = {
+    'xiaohongshu',
+    'chzzk',
+    'fc2live',
+    'niconico',
+  };
 
   /// Complete 15 built-in auth platforms matching `crates/prism-core/src/auth.rs`.
   static const _passportPlatforms = [
@@ -343,8 +350,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   static String _translationEngineLabel(String engine) => switch (engine) {
-    'offline_mlkit' => '离线 ML Kit',
-    'cloud_byok' => '云端 BYOK',
+    'offline_mlkit' => '本机离线',
+    'cloud_byok' => '云端接口',
     _ => '自动混合',
   };
 
@@ -424,33 +431,63 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: Padding(
           padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
           child: SizedBox(
-            height: MediaQuery.sizeOf(ctx).height * 0.76,
+            height:
+                MediaQuery.sizeOf(ctx).height *
+                (_iptvSubCount == 0 ? 0.50 : 0.84),
             child: PrismOpticalSurface(
               color: p.canvas,
               radius: PrismTheme.sheetRadius,
               elevatedShadow: true,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(PrismTheme.sheetRadius),
-                child: ChannelsScreen(
-                  client: widget.client,
-                  policy: widget.policy,
-                  isTvMode: widget.isTvMode,
-                  onNotify: widget.onNotify,
-                  favoriteUrls: widget.uiPreferences.favoriteIptvUrls,
-                  onToggleFavoriteUrl: (streamUrl) {
-                    final cur = [...widget.uiPreferences.favoriteIptvUrls];
-                    final removed = cur.remove(streamUrl);
-                    if (!removed) cur.insert(0, streamUrl);
-                    widget.onUiPreferencesChanged?.call(
-                      widget.uiPreferences.copyWith(favoriteIptvUrls: cur),
-                    );
-                  },
-                  onOpenChannel: (item) {
-                    Navigator.of(ctx).pop();
-                    widget.onOpenChannel?.call(item);
-                  },
-                  onOpenSettings: () => Navigator.of(ctx).pop(),
-                ),
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 8, 2),
+                    child: Row(
+                      children: [
+                        const Spacer(),
+                        _SheetHandle(color: p.textMuted),
+                        const Spacer(),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: '关闭',
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: 19,
+                            color: p.textMuted,
+                          ),
+                          onPressed: () => Navigator.of(ctx).pop(),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: const BorderRadius.vertical(
+                        bottom: Radius.circular(PrismTheme.sheetRadius),
+                      ),
+                      child: ChannelsScreen(
+                        client: widget.client,
+                        policy: widget.policy,
+                        isTvMode: widget.isTvMode,
+                        onNotify: widget.onNotify,
+                        favoriteUrls: widget.uiPreferences.favoriteIptvUrls,
+                        onToggleFavoriteUrl: (streamUrl) {
+                          final cur = [...widget.uiPreferences.favoriteIptvUrls];
+                          final removed = cur.remove(streamUrl);
+                          if (!removed) cur.insert(0, streamUrl);
+                          widget.onUiPreferencesChanged?.call(
+                            widget.uiPreferences.copyWith(favoriteIptvUrls: cur),
+                          );
+                        },
+                        onOpenChannel: (item) {
+                          Navigator.of(ctx).pop();
+                          widget.onOpenChannel?.call(item);
+                        },
+                        onOpenSettings: () => Navigator.of(ctx).pop(),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -727,11 +764,57 @@ globalThis.getPlayResolution = (roomId) => {
     );
   }
 
-  void _togglePrivateSpace() {
+  static String _shortCoreVersion(String? raw) {
+    final v = (raw ?? 'v6').trim();
+    if (v.isEmpty) return 'v6';
+    final noPre = v.split('-').first;
+    return noPre.startsWith('v') ? noPre : 'v$noPre';
+  }
+
+  Future<bool> _promptInAppPinDialog({required bool isSetup}) async {
+    final storedHash = isSetup
+        ? null
+        : await widget.client?.getAppSecret('private_space_pin_hash');
+    if (!mounted) return false;
+
+    final verified = await showDialog<bool>(
+      context: context,
+      builder: (_) => _PrivateSpacePinDialog(
+        isSetup: isSetup,
+        storedHash: storedHash,
+        client: widget.client,
+      ),
+    );
+    return verified == true;
+  }
+
+  Future<void> _togglePrivateSpace() async {
     HapticFeedback.mediumImpact();
-    final next = !widget.policy.allowNsfw;
-    widget.onPolicyChanged(widget.policy.copyWith(allowNsfw: next));
-    widget.onNotify?.call(next ? '私密空间已解锁 · 顶栏可一键隐身' : '私密空间已清屏锁定');
+    if (widget.policy.allowNsfw) {
+      widget.onPolicyChanged(widget.policy.copyWith(allowNsfw: false));
+      widget.onNotify?.call('私密空间已清屏锁定');
+      return;
+    }
+
+    final authStatus = await PrismPlatformBridge.authenticatePrivateSpace();
+    if (!mounted) return;
+    if (authStatus == 'cancelled') {
+      widget.onNotify?.call('已取消身份验证');
+      return;
+    }
+    var unlocked = authStatus == 'authenticated';
+    if (!unlocked) {
+      final existingHash = await widget.client?.getAppSecret(
+        'private_space_pin_hash',
+      );
+      if (!mounted) return;
+      unlocked = await _promptInAppPinDialog(
+        isSetup: existingHash == null || existingHash.isEmpty,
+      );
+    }
+    if (!mounted || !unlocked) return;
+    widget.onPolicyChanged(widget.policy.copyWith(allowNsfw: true));
+    widget.onNotify?.call('私密空间已解锁 · 顶栏可一键隐身');
   }
 
   String _formatBytes(int bytes) {
@@ -749,15 +832,18 @@ globalThis.getPlayResolution = (roomId) => {
     final p = PrismPalette.of(context);
     final topPad = MediaQuery.paddingOf(context).top;
     final recList = widget.activeRecordings;
+    final shortVer = _shortCoreVersion(widget.coreVersion);
     final statusBadge = widget.nativeConnected
-        ? 'Rust 核心已连接 · ${widget.coreVersion ?? 'v6'}'
-        : '离线预览模式 · ${widget.coreVersion ?? 'stub'}';
+        ? '核心已就绪 · $shortVer'
+        : '离线预览 · $shortVer';
     final allPassports = _mergedPassportPlatforms;
     final displayedPassports = _showAllPassports
         ? allPassports
         : allPassports.take(6).toList();
 
-    return ListView(
+    return Stack(
+      children: [
+        ListView(
       key: const PageStorageKey<String>('vault_v3_scroll'),
       padding: EdgeInsets.fromLTRB(16, topPad + 16, 16, 168),
       children: [
@@ -1201,6 +1287,9 @@ globalThis.getPlayResolution = (roomId) => {
                     final status = match.isNotEmpty
                         ? match.first.status
                         : AuthSessionStatus.missing;
+                    final authRequired = _requiredAuthPlatforms.contains(
+                      plat.$1.toLowerCase(),
+                    );
                     final (dotColor, trailing, highlight) = switch (status) {
                       AuthSessionStatus.valid => (p.okGreen, '会话有效', null),
                       AuthSessionStatus.expiringSoon => (
@@ -1213,11 +1302,10 @@ globalThis.getPlayResolution = (roomId) => {
                         '已过期 · 重新验证',
                         p.liveRed,
                       ),
-                      AuthSessionStatus.missing => (
-                        p.warnAmber,
-                        '打开验证 →',
-                        p.warnAmber,
-                      ),
+                      AuthSessionStatus.missing =>
+                        authRequired
+                            ? (p.warnAmber, '建议验证 →', p.warnAmber)
+                            : (p.textMuted, '免登可用 · 登录 →', null),
                     };
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 8),
@@ -1310,7 +1398,7 @@ globalThis.getPlayResolution = (roomId) => {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '事务写入 · 进度流',
+                        '导入与导出本机记录',
                         style: TextStyle(color: p.textMuted, fontSize: 12),
                       ),
                     ],
@@ -1332,7 +1420,7 @@ globalThis.getPlayResolution = (roomId) => {
                 children: [
                   Expanded(
                     child: Text(
-                      '扩展插件（QuickJS-NG）',
+                      '扩展站点插件',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -1372,7 +1460,7 @@ globalThis.getPlayResolution = (roomId) => {
               const SizedBox(height: 8),
               if (_plugins.isEmpty)
                 Text(
-                  '暂未安装扩展插件。可将本地站点封装为 manifest.json + script.js 导入（私密分级插件仅在解锁「私密空间」后可见并自动卸载）。',
+                  '暂未安装扩展插件，可导入本地扩展脚本以支持更多站点（私密插件仅在解锁「私密空间」后显示）。',
                   style: TextStyle(
                     color: p.textMuted,
                     fontSize: 12,
@@ -1546,7 +1634,7 @@ globalThis.getPlayResolution = (roomId) => {
                       Text(
                         widget.uiPreferences.translation.enabled
                             ? '已启用 · ${_translationEngineLabel(widget.uiPreferences.translation.engine)} · ${widget.uiPreferences.translation.displayMode == 'target_only' ? '仅译文' : (widget.uiPreferences.translation.targetOnTop ? '双语（译文在上）' : '双语（原文在上）')}'
-                            : '未开启 · 支持本机离线 ML Kit 与云端 BYOK',
+                            : '未开启 · 支持本机离线与云端翻译',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(color: p.textMuted, fontSize: 12),
@@ -1584,7 +1672,7 @@ globalThis.getPlayResolution = (roomId) => {
                         Text(
                           widget.policy.allowNsfw
                               ? '已解锁 · 顶栏支持一键隐身，切后台自动锁定'
-                              : '默认零痕迹隐藏 · 客厅电视模式永久硬锁',
+                              : '默认隐藏 · 支持系统生物识别 / 应用内 PIN 锁',
                           style: TextStyle(color: p.textMuted, fontSize: 12),
                         ),
                       ],
@@ -1634,7 +1722,7 @@ globalThis.getPlayResolution = (roomId) => {
                     ),
                   ),
                   subtitle: Text(
-                    '零模糊开销保护封面，轻点后才揭开',
+                    '仅遮罩私密频道封面，轻点后才揭开',
                     style: TextStyle(color: p.textMuted, fontSize: 12),
                   ),
                   value: widget.policy.blurNsfwThumbnails,
@@ -1660,6 +1748,28 @@ globalThis.getPlayResolution = (roomId) => {
                 onChanged: widget.onTvModePreviewChanged,
               ),
             ],
+          ),
+        ),
+      ],
+    ),
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          height: topPad + 18,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    p.canvas.withValues(alpha: 0.96),
+                    p.canvas.withValues(alpha: 0.0),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ],
@@ -2019,9 +2129,9 @@ class _PassportSheetState extends State<_PassportSheet> {
                           '适用域名：${spec.cookieDomains.join(", ")}',
                         if (spec.requiredCookieNames.isNotEmpty)
                           '核心必备字段：${spec.requiredCookieNames.join(" / ")}',
-                        '凭据经 XChaCha20-Poly1305 加密落盘，绝不上传云端。',
+                        '登录状态仅加密保存在本机，绝不上传云端。',
                       ].join('\n')
-                    : '该站点支持手动粘贴 Cookie 或导入 Netscape cookies.txt 并加密保存在本机。',
+                    : '该站点支持手动粘贴登录信息或导入 Cookie 文件，仅加密保存在本机。',
                 style: TextStyle(
                   color: p.textMuted,
                   fontSize: 12.5,
@@ -2034,7 +2144,7 @@ class _PassportSheetState extends State<_PassportSheet> {
                 maxLines: 2,
                 style: TextStyle(color: p.textPrimary, fontSize: 12),
                 decoration: InputDecoration(
-                  hintText: '可选：粘贴 Cookie 头或 Netscape cookies.txt',
+                  hintText: '可选：粘贴 Cookie 文本或导入文件内容',
                   hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
                   filled: true,
                   fillColor: p.pillIdleBg,
@@ -2389,8 +2499,9 @@ class _NetworkProxySheetState extends State<_NetworkProxySheet> {
             color: p.sheet,
             radius: PrismTheme.sheetRadius,
             elevatedShadow: true,
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 26),
             child: SingleChildScrollView(
+              padding: const EdgeInsets.only(bottom: 10),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2407,7 +2518,7 @@ class _NetworkProxySheetState extends State<_NetworkProxySheet> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Rust SafeDnsResolver 保持解析绑定，拦截内网、回环及异常跳转，并实时热更新至本地中继引擎。',
+                    '自动拦截异常内网跳转并支持国内外分流，保存后立即生效。',
                     style: TextStyle(color: p.textMuted, fontSize: 12.5),
                   ),
                   const SizedBox(height: 12),
@@ -2501,7 +2612,7 @@ class _NetworkProxySheetState extends State<_NetworkProxySheet> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
-                                Icons.radar_rounded,
+                                Icons.wifi_find_rounded,
                                 size: 15,
                                 color: p.textPrimary,
                               ),
@@ -2515,6 +2626,46 @@ class _NetworkProxySheetState extends State<_NetworkProxySheet> {
                                 ),
                               ),
                             ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ExpressivePressable(
+                        pressedScale: 0.95,
+                        onTap: () {
+                          final entered = _proxyCtrl.text.trim();
+                          final effectivePreset = _routingMode == 'direct'
+                              ? NetworkProxyPreset.direct
+                              : (widget.initialPreset ==
+                                        NetworkProxyPreset.direct
+                                    ? NetworkProxyPreset.system
+                                    : widget.initialPreset);
+                          Navigator.of(context).pop();
+                          widget.onApply(
+                            effectivePreset,
+                            entered,
+                            _routingMode,
+                            _subCtrl.text.trim(),
+                          );
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.pillActiveBg,
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
+                          ),
+                          child: Text(
+                            '应用网络策略',
+                            style: TextStyle(
+                              color: p.pillActiveFg,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
                         ),
                       ),
@@ -3054,8 +3205,9 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
             color: p.sheet,
             radius: PrismTheme.sheetRadius,
             elevatedShadow: true,
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 26),
             child: SingleChildScrollView(
+              padding: const EdgeInsets.only(bottom: 10),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -3082,7 +3234,7 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                     ],
                   ),
                   Text(
-                    '优先走 0ms 俚语快路径与 LRU 缓存，再调用本机离线 ML Kit 或云端 BYOK。导出备份时自动剥离 API Key。',
+                    '优先识别常用弹幕词并缓存结果，再调用本机离线或云端翻译服务，导出备份时自动移除密钥。',
                     style: TextStyle(color: p.textMuted, fontSize: 12),
                   ),
                   const SizedBox(height: 12),
@@ -3101,8 +3253,8 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                     children: [
                       for (final e in const [
                         ('auto', '自动'),
-                        ('offline_mlkit', '本机离线 ML Kit'),
-                        ('cloud_byok', '云端 BYOK'),
+                        ('offline_mlkit', '本机离线'),
+                        ('cloud_byok', '自定义云端接口'),
                       ])
                         _pill(
                           p: p,
@@ -3186,7 +3338,7 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                   Divider(color: p.specularBorder, height: 1),
                   const SizedBox(height: 12),
                   Text(
-                    '离线 ML Kit 语言包（按需下载）',
+                    '离线语言包（按需下载）',
                     style: TextStyle(
                       color: p.textPrimary,
                       fontSize: 13,
@@ -3201,7 +3353,7 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                     )
                   else if (!_mlKitSupported)
                     Text(
-                      '当前设备暂不支持 Android ML Kit 离线翻译，桌面端可直接使用云端 BYOK 或本机 llama-server。',
+                      '当前设备暂不支持离线翻译，桌面端可直接使用自定义云端接口或本地服务。',
                       style: TextStyle(color: p.textMuted, fontSize: 11.5),
                     )
                   else
@@ -3281,7 +3433,7 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                   Divider(color: p.specularBorder, height: 1),
                   const SizedBox(height: 12),
                   Text(
-                    '云端 BYOK 配置（可选）',
+                    '自定义云端翻译接口（可选）',
                     style: TextStyle(
                       color: p.textPrimary,
                       fontSize: 13,
@@ -3337,14 +3489,28 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                         ),
                     ],
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 10),
+                  Text(
+                    '接口地址 (Endpoint)',
+                    style: TextStyle(
+                      color: p.textMuted,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
                   TextField(
                     controller: _endpointCtrl,
                     style: TextStyle(color: p.textPrimary, fontSize: 12),
                     decoration: InputDecoration(
-                      labelText: 'Endpoint URL',
+                      hintText: 'https://api.deepseek.com/v1/chat/completions',
+                      hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
                       filled: true,
                       fillColor: p.pillIdleBg,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 11,
+                      ),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(12),
                         borderSide: BorderSide.none,
@@ -3353,57 +3519,110 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                     onChanged: (v) =>
                         _updatePrefs(_prefs.copyWith(cloudEndpoint: v.trim())),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 10),
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Expanded(
-                        child: TextField(
-                          controller: _modelCtrl,
-                          style: TextStyle(color: p.textPrimary, fontSize: 12),
-                          decoration: InputDecoration(
-                            labelText: 'Model',
-                            filled: true,
-                            fillColor: p.pillIdleBg,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: BorderSide.none,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '模型名称 (Model)',
+                              style: TextStyle(
+                                color: p.textMuted,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                          onChanged: (v) => _updatePrefs(
-                            _prefs.copyWith(cloudModel: v.trim()),
-                          ),
+                            const SizedBox(height: 4),
+                            TextField(
+                              controller: _modelCtrl,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 12,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'deepseek-chat',
+                                hintStyle: TextStyle(
+                                  color: p.textMuted,
+                                  fontSize: 12,
+                                ),
+                                filled: true,
+                                fillColor: p.pillIdleBg,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 11,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none,
+                                ),
+                              ),
+                              onChanged: (v) => _updatePrefs(
+                                _prefs.copyWith(cloudModel: v.trim()),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: TextField(
-                          controller: _apiKeyCtrl,
-                          obscureText: true,
-                          style: TextStyle(color: p.textPrimary, fontSize: 12),
-                          decoration: InputDecoration(
-                            labelText: 'API Key',
-                            filled: true,
-                            fillColor: p.pillIdleBg,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: BorderSide.none,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '访问密钥 (API Key)',
+                              style: TextStyle(
+                                color: p.textMuted,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                          onChanged: (v) {
-                            final trimmed = v.trim();
-                            _updatePrefs(_prefs.copyWith(cloudApiKey: trimmed));
-                            final c = widget.client;
-                            if (c != null) {
-                              unawaited(
-                                c
-                                    .setAppSecret(
-                                      'translate_cloud_api_key',
-                                      trimmed,
-                                    )
-                                    .then<void>((_) {}, onError: (_) {}),
-                              );
-                            }
-                          },
+                            const SizedBox(height: 4),
+                            TextField(
+                              controller: _apiKeyCtrl,
+                              obscureText: true,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 12,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: '留空仅使用离线词包',
+                                hintStyle: TextStyle(
+                                  color: p.textMuted,
+                                  fontSize: 12,
+                                ),
+                                filled: true,
+                                fillColor: p.pillIdleBg,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 11,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none,
+                                ),
+                              ),
+                              onChanged: (v) {
+                                final trimmed = v.trim();
+                                _updatePrefs(
+                                  _prefs.copyWith(cloudApiKey: trimmed),
+                                );
+                                final c = widget.client;
+                                if (c != null) {
+                                  unawaited(
+                                    c
+                                        .setAppSecret(
+                                          'translate_cloud_api_key',
+                                          trimmed,
+                                        )
+                                        .then<void>((_) {}, onError: (_) {}),
+                                  );
+                                }
+                              },
+                            ),
+                          ],
                         ),
                       ),
                     ],
@@ -3412,7 +3631,7 @@ class _TranslationSettingsSheetState extends State<_TranslationSettingsSheet> {
                       _prefs.cloudApiKey.trim().isNotEmpty) ...[
                     const SizedBox(height: 6),
                     const Text(
-                      '已通过 AndroidKeyStore 加密保存（备份导出自动剥离）',
+                      '已使用系统安全密钥加密保存（导出备份时自动移除）',
                       style: TextStyle(
                         color: Color(0xFF34C759),
                         fontSize: 11,
@@ -3710,7 +3929,7 @@ class _ImportPluginSheetState extends State<_ImportPluginSheet> {
                   children: [
                     Expanded(
                       child: Text(
-                        '导入 QuickJS-NG 插件包',
+                        '导入扩展站点插件包',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -4078,7 +4297,7 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
                 maxLines: 3,
                 style: TextStyle(color: p.textPrimary, fontSize: 12.5),
                 decoration: InputDecoration(
-                  hintText: '粘贴 JSON 备份内容，留空可对现有关注执行批量探活',
+                  hintText: '粘贴 v5 或 v6 导出的 JSON 备份内容',
                   hintStyle: TextStyle(color: p.textMuted),
                   filled: true,
                   fillColor: p.pillIdleBg,
@@ -4096,8 +4315,7 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
                       onTap: () async {
                         final raw = _ctrl.text.trim();
                         if (raw.isEmpty) {
-                          Navigator.of(context).pop();
-                          widget.onTriggerBackupImport?.call();
+                          widget.onNotify?.call('请先粘贴 JSON 备份内容');
                           return;
                         }
                         final Object? parsed;
@@ -4429,6 +4647,159 @@ class _PluginProbeDialogState extends State<_PluginProbeDialog> {
                   }
                 },
           child: Text('运行探针', style: TextStyle(color: p.textPrimary)),
+        ),
+      ],
+    );
+  }
+}
+
+class _PrivateSpacePinDialog extends StatefulWidget {
+  const _PrivateSpacePinDialog({
+    required this.isSetup,
+    required this.storedHash,
+    required this.client,
+  });
+
+  final bool isSetup;
+  final String? storedHash;
+  final PrismCoreClient? client;
+
+  @override
+  State<_PrivateSpacePinDialog> createState() => _PrivateSpacePinDialogState();
+}
+
+class _PrivateSpacePinDialogState extends State<_PrivateSpacePinDialog> {
+  final TextEditingController _pinCtrl = TextEditingController();
+  final TextEditingController _confirmCtrl = TextEditingController();
+  String? _errorText;
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _pinCtrl.dispose();
+    _confirmCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final pin = _pinCtrl.text.trim();
+    if (!RegExp(r'^\d{4,6}$').hasMatch(pin)) {
+      setState(() => _errorText = '请输入 4–6 位纯数字');
+      return;
+    }
+    final hash = _SettingsScreenState._sha256Hex(
+      utf8.encode('prism_pin_v1:$pin'),
+    );
+    if (widget.isSetup) {
+      if (_confirmCtrl.text.trim() != pin) {
+        setState(() => _errorText = '两次输入的 PIN 码不一致');
+        return;
+      }
+      setState(() {
+        _submitting = true;
+        _errorText = null;
+      });
+      try {
+        await widget.client?.setAppSecret('private_space_pin_hash', hash);
+      } on Object {
+        if (!mounted) return;
+        setState(() {
+          _submitting = false;
+          _errorText = '安全保存失败，请重试';
+        });
+        return;
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } else {
+      if (hash != widget.storedHash) {
+        setState(() => _errorText = 'PIN 码错误');
+        return;
+      }
+      Navigator.of(context).pop(true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return AlertDialog(
+      backgroundColor: p.sheet,
+      title: Text(
+        widget.isSetup ? '设置私密空间 PIN 码' : '输入 PIN 码解锁私密空间',
+        style: TextStyle(color: p.textPrimary, fontSize: 16),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.isSetup
+                  ? '当前设备未设置系统锁屏密码/指纹，请先设置 4–6 位数字 PIN 码作为保护。'
+                  : '请输入 4–6 位数字 PIN 码以解锁。',
+              style: TextStyle(color: p.textMuted, fontSize: 12.5),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _pinCtrl,
+              autofocus: true,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              maxLength: 6,
+              style: TextStyle(color: p.textPrimary, fontSize: 15),
+              decoration: InputDecoration(
+                hintText: '4–6 位数字 PIN 码',
+                hintStyle: TextStyle(color: p.textMuted),
+                errorText: _errorText,
+                counterText: '',
+                filled: true,
+                fillColor: p.pillIdleBg,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+            if (widget.isSetup) ...[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _confirmCtrl,
+                obscureText: true,
+                keyboardType: TextInputType.number,
+                maxLength: 6,
+                style: TextStyle(color: p.textPrimary, fontSize: 15),
+                decoration: InputDecoration(
+                  hintText: '再次输入确认 PIN 码',
+                  hintStyle: TextStyle(color: p.textMuted),
+                  counterText: '',
+                  filled: true,
+                  fillColor: p.pillIdleBg,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(false),
+          child: Text('取消', style: TextStyle(color: p.textMuted)),
+        ),
+        TextButton(
+          onPressed: _submitting ? null : _submit,
+          child: Text(
+            widget.isSetup ? '保存并解锁' : '解锁',
+            style: TextStyle(
+              color: p.textPrimary,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
         ),
       ],
     );

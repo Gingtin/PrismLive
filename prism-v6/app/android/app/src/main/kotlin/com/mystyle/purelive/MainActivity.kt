@@ -1,12 +1,20 @@
 package com.mystyle.purelive
 
+import android.Manifest
+import android.app.Activity
 import android.app.Dialog
+import android.app.KeyguardManager
 import android.app.PictureInPictureParams
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
@@ -40,10 +48,14 @@ class MainActivity : FlutterActivity() {
         private const val PREFS_NAME = "prism_v6_keystore_prefs"
         private const val PREF_KEY_CT = "vault_master_ct"
         private const val PREF_KEY_IV = "vault_master_iv"
+        private const val REQ_CONFIRM_CREDENTIAL = 6101
+        private const val REQ_POST_NOTIFICATIONS = 6102
     }
 
     private var platformChannel: MethodChannel? = null
     private val offlineTranslateChannel = OfflineTranslateChannel()
+    private var pendingAuthResult: MethodChannel.Result? = null
+    private var notifPermissionRequested = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -53,6 +65,11 @@ class MainActivity : FlutterActivity() {
             }
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         platformChannel = channel
+        MediaPlaybackService.actionListener = { action ->
+            runOnUiThread {
+                platformChannel?.invokeMethod("onMediaAction", action)
+            }
+        }
         channel
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -154,12 +171,128 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
+                    "authenticatePrivateSpace" -> {
+                        authenticatePrivateSpace(result)
+                    }
+
+                    "updateMediaNotification" -> {
+                        val title = call.argument<String>("title")?.trim() ?: "棱镜直播"
+                        val subtitle = call.argument<String>("subtitle")?.trim() ?: "后台播放中"
+                        val isPlaying = call.argument<Boolean>("isPlaying") ?: true
+                        ensureNotificationPermissionOnce()
+                        MediaPlaybackService.update(this, title, subtitle, isPlaying)
+                        result.success(null)
+                    }
+
+                    "stopMediaNotification" -> {
+                        MediaPlaybackService.stop(this)
+                        result.success(null)
+                    }
+
                     else -> result.notImplemented()
                 }
             }
     }
 
+    private fun ensureNotificationPermissionOnce() {
+        if (notifPermissionRequested) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermissionRequested = true
+                requestPermissions(
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_POST_NOTIFICATIONS,
+                )
+            }
+        }
+    }
+
+    private fun authenticatePrivateSpace(result: MethodChannel.Result) {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km == null || !km.isDeviceSecure) {
+            result.success("no_device_credential")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                var finished = false
+                val done = { status: String ->
+                    if (!finished) {
+                        finished = true
+                        result.success(status)
+                    }
+                }
+                val prompt = BiometricPrompt.Builder(this)
+                    .setTitle("解锁私密空间")
+                    .setSubtitle("请验证系统生物识别或锁屏凭据")
+                    .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+                    )
+                    .build()
+                prompt.authenticate(
+                    CancellationSignal(),
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(
+                            authResult: BiometricPrompt.AuthenticationResult?,
+                        ) {
+                            done("authenticated")
+                        }
+
+                        override fun onAuthenticationError(
+                            errorCode: Int,
+                            errString: CharSequence?,
+                        ) {
+                            if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                            ) {
+                                done("cancelled")
+                            } else if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL) {
+                                done("no_device_credential")
+                            } else {
+                                done("error")
+                            }
+                        }
+                    },
+                )
+            } catch (_: Throwable) {
+                result.success("error")
+            }
+            return
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val intent = km.createConfirmDeviceCredentialIntent("解锁私密空间", "验证身份以访问受保护内容")
+            if (intent == null) {
+                result.success("no_device_credential")
+                return
+            }
+            pendingAuthResult?.success("cancelled")
+            pendingAuthResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_CONFIRM_CREDENTIAL)
+        } catch (_: Throwable) {
+            pendingAuthResult = null
+            result.success("error")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_CONFIRM_CREDENTIAL) {
+            val cb = pendingAuthResult
+            pendingAuthResult = null
+            cb?.success(if (resultCode == Activity.RESULT_OK) "authenticated" else "cancelled")
+        }
+    }
+
     override fun onDestroy() {
+        MediaPlaybackService.actionListener = null
         offlineTranslateChannel.dispose()
         super.onDestroy()
     }

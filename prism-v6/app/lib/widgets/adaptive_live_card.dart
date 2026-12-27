@@ -163,6 +163,11 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                             if (!veiled && coverUrl != null)
                               Image.network(
                                 coverUrl,
+                                headers: coverHeadersFor(
+                                  widget.item.platformId,
+                                  coverUrl,
+                                ),
+                                gaplessPlayback: true,
                                 fit: BoxFit.cover,
                                 frameBuilder: (_, child, frame, wasSync) =>
                                     wasSync || frame != null
@@ -389,6 +394,11 @@ class _AdaptiveLiveCardState extends State<AdaptiveLiveCard>
                                       accent: Color(
                                         widget.item.accentColorValue,
                                       ),
+                                      imageUrl: veiled ? null : coverUrl,
+                                      headers: coverHeadersFor(
+                                        widget.item.platformId,
+                                        coverUrl,
+                                      ),
                                     ),
                                     const SizedBox(width: 8),
                                     Expanded(
@@ -539,15 +549,33 @@ class _OverlayPill extends StatelessWidget {
 }
 
 class _MonogramAvatar extends StatelessWidget {
-  const _MonogramAvatar({required this.label, required this.accent});
+  const _MonogramAvatar({
+    required this.label,
+    required this.accent,
+    this.imageUrl,
+    this.headers,
+  });
 
   final String label;
   final Color accent;
+  final String? imageUrl;
+  final Map<String, String>? headers;
+
+  String _glyph(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return 'P';
+    final first = trimmed.characters.first;
+    final isAsciiAlnum = RegExp(r'^[A-Za-z0-9]$').hasMatch(first);
+    if (isAsciiAlnum && trimmed.characters.length >= 2) {
+      return trimmed.characters.take(2).string.toUpperCase();
+    }
+    return first.toUpperCase();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final glyph = label.trim().isEmpty ? 'P' : label.trim().characters.first;
-    return Container(
+    final glyph = _glyph(label);
+    final fallback = Container(
       width: 24,
       height: 24,
       alignment: Alignment.center,
@@ -564,10 +592,24 @@ class _MonogramAvatar extends StatelessWidget {
       ),
       child: Text(
         glyph,
-        style: const TextStyle(
+        style: TextStyle(
           color: Colors.white,
-          fontSize: 11,
+          fontSize: glyph.length > 1 ? 9.5 : 11,
           fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+    if (imageUrl == null) return fallback;
+    return ClipOval(
+      child: SizedBox(
+        width: 24,
+        height: 24,
+        child: Image.network(
+          imageUrl!,
+          headers: headers,
+          gaplessPlayback: true,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => fallback,
         ),
       ),
     );

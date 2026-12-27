@@ -832,6 +832,15 @@ pub fn relay_register_session(
 }
 
 /// Registers an upstream live stream session with backup CDN failover lines and optional
+fn default_network_mode_for_site(site: &str) -> NetworkMode {
+    match site.trim().to_ascii_lowercase().as_str() {
+        "niconico" | "twitch" | "youtube" | "kick" | "fc2live" | "tiktok" | "chzzk" | "soop"
+        | "pandalive" | "twitcasting" | "showroom" | "seventeenlive" | "picarto" | "bigo"
+        | "liveme" | "steambroadcast" => NetworkMode::ProxyRecommended,
+        _ => NetworkMode::Direct,
+    }
+}
+
 /// stall watchdog timeout override, returning the local loopback URL.
 #[allow(clippy::too_many_arguments)]
 pub fn relay_register_session_with_failover(
@@ -851,11 +860,12 @@ pub fn relay_register_session_with_failover(
         .as_ref()
         .ok_or_else(|| PrismError::Network("loopback relay not initialized".to_string()))?;
 
+    let network_mode = default_network_mode_for_site(&site);
     let url = engine.register_session(StreamSessionConfig {
         session_id,
         upstream_url,
         site,
-        network_mode: NetworkMode::Direct,
+        network_mode,
         headers,
         is_flv,
         auth_token,
@@ -913,12 +923,13 @@ pub fn relay_register_for_lease(
         let engine = guard
             .as_ref()
             .ok_or_else(|| PrismError::Network("loopback relay not initialized".to_string()))?;
+        let network_mode = default_network_mode_for_site(&site);
         engine.register_session_with_provider(
             StreamSessionConfig {
                 session_id,
                 upstream_url,
                 site,
-                network_mode: NetworkMode::Direct,
+                network_mode,
                 headers,
                 is_flv,
                 auth_token,

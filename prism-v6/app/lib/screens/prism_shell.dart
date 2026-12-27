@@ -72,6 +72,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
   StreamSubscription<AppEventDto>? _eventSub;
 
   int _selectedTab = 0;
+  final Set<int> _mountedTabs = <int>{0};
+  DateTime? _lastBackPressedAt;
+  bool _refreshingHome = false;
   int _heroIndex = 0;
   int _vaultRevision = 0;
   String _selectedSpaceId = 'all';
@@ -280,6 +283,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    PrismPlatformBridge.setMediaActionListener(_handleMediaAction);
     _homeScrollController.addListener(_onHomeScroll);
     _client = widget.client ?? StubPrismCoreClient();
     _spaces = List<SpaceItem>.from(_defaultSpaces);
@@ -375,10 +379,50 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
     }
   }
 
+  void _syncMediaNotification() {
+    if (_hasActiveStage && _activeRoom != null) {
+      final r = _activeRoom!;
+      unawaited(
+        PrismPlatformBridge.updateMediaNotification(
+          title: r.title,
+          subtitle: _miniPaused
+              ? '${r.creatorName} · 已暂停'
+              : (_miniAudioOnly
+                    ? '${r.creatorName} · 后台听播中'
+                    : '${r.creatorName} · ${r.displayPlatform}'),
+          isPlaying: !_miniPaused,
+        ),
+      );
+    } else {
+      unawaited(PrismPlatformBridge.stopMediaNotification());
+    }
+  }
+
+  void _handleMediaAction(String action) {
+    if (!mounted) return;
+    if (action == 'toggle_play_pause') {
+      if (_hasActiveStage) {
+        setState(() => _miniPaused = !_miniPaused);
+        _syncMediaNotification();
+      }
+    } else if (action == 'stop') {
+      setState(() {
+        _miniVisible = false;
+        _hasActiveStage = false;
+        _stageOpen = false;
+        _miniAudioOnly = false;
+        _miniPaused = false;
+        _pendingAutoRecord = false;
+      });
+      _syncMediaNotification();
+    }
+  }
+
   void _selectTab(int idx) {
     if (_selectedTab == idx) return;
     setState(() {
       _selectedTab = idx;
+      _mountedTabs.add(idx);
       if (idx == 1 || idx == 2) {
         _vaultRevision++;
       }
@@ -596,7 +640,6 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
           _hydrationError = null;
           if (!_hasActiveStage && cards.isNotEmpty) {
             _activeRoom = cards.first;
-            _miniVisible = true;
           }
         });
         _syncMultiViewDefaults(cards);
@@ -638,7 +681,6 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
         _hydrationError = null;
         if (!_hasActiveStage && pop.items.isNotEmpty) {
           _activeRoom = pop.items.first;
-          _miniVisible = true;
         }
       });
       _syncMultiViewDefaults(pop.items);
@@ -781,6 +823,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
           _activeRoom = pop.items.first;
         }
       });
+      _syncMultiViewDefaults(pop.items);
       _showNotice('已切换第 $effectivePage 批热门推荐');
     } on Object catch (e) {
       if (!mounted) return;
@@ -829,21 +872,29 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
   }
 
   Future<void> _probeFollowedRooms() async {
-    final followed = _feed
-        .where((e) => e.isFollowed && e.platformId != 'vault')
-        .map((e) => FollowRefDto(platformId: e.platformId, roomId: e.roomId))
-        .toList();
-    if (followed.isEmpty) {
-      await _hydrateFromBackend(isRefresh: true);
-      return;
-    }
-    _showNotice('正在并发探活 ${followed.length} 个关注频道…');
-    await _probeRoomsBatch(
-      followed,
-      requestId: 'manual_probe_${DateTime.now().millisecondsSinceEpoch}',
-    );
-    if (mounted) {
-      _showNotice('关注频道状态已全部刷新');
+    if (_refreshingHome) return;
+    setState(() => _refreshingHome = true);
+    try {
+      final followed = _feed
+          .where((e) => e.isFollowed && e.platformId != 'vault')
+          .map((e) => FollowRefDto(platformId: e.platformId, roomId: e.roomId))
+          .toList();
+      if (followed.isEmpty) {
+        _showNotice('正在刷新直播列表…');
+        await _hydrateFromBackend(isRefresh: true);
+        if (mounted) _showNotice('直播列表已刷新');
+        return;
+      }
+      _showNotice('正在刷新 ${followed.length} 个关注频道…');
+      await _probeRoomsBatch(
+        followed,
+        requestId: 'manual_probe_${DateTime.now().millisecondsSinceEpoch}',
+      );
+      if (mounted) {
+        _showNotice('关注频道状态已全部刷新');
+      }
+    } finally {
+      if (mounted) setState(() => _refreshingHome = false);
     }
   }
 
@@ -942,6 +993,8 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    PrismPlatformBridge.setMediaActionListener(null);
+    unawaited(PrismPlatformBridge.stopMediaNotification());
     WidgetsBinding.instance.removeObserver(this);
     _homeScrollController.removeListener(_onHomeScroll);
     _homeScrollController.dispose();
@@ -955,7 +1008,13 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       .where((item) => _policy.allows(item.contentRating, isTvMode: _isTvMode))
       .toList();
 
-  List<LiveCardItem> get _heroPool => _policyAllowedFeed.take(4).toList();
+  List<LiveCardItem> get _heroPool {
+    final source = _selectedSpaceId == 'all'
+        ? _policyAllowedFeed
+        : _filteredFeed;
+    final poolSource = source.isNotEmpty ? source : _policyAllowedFeed;
+    return poolSource.take(4).toList();
+  }
 
   List<LiveCardItem> get _filteredFeed {
     final space = _spaces.firstWhere(
@@ -1008,7 +1067,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       _miniAudioOnly = false;
       _miniPaused = false;
       _pendingAutoRecord = autoStartRecording;
+      _expandedCardKey = null;
     });
+    _syncMediaNotification();
     widget.onDynamicSeedChanged?.call(Color(item.accentColorValue));
   }
 
@@ -1024,6 +1085,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       _pendingAutoRecord = false;
       _expandedCardKey = null;
     });
+    _syncMediaNotification();
     widget.onDynamicSeedChanged?.call(Color(item.accentColorValue));
     _showNotice('已进入纯音频后台听播：${item.creatorName}');
   }
@@ -1034,6 +1096,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       _activeRoom = nextRoom;
       _pendingAutoRecord = false;
     });
+    _syncMediaNotification();
     widget.onDynamicSeedChanged?.call(Color(nextRoom.accentColorValue));
   }
 
@@ -1512,7 +1575,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final p = PrismPalette.of(context);
-    final statusOverlay = (p.isLight && (_selectedTab != 0 || _stageOpen))
+    final statusOverlay = (p.isLight && !_stageOpen && _selectedTab != 0)
         ? SystemUiOverlayStyle.dark
         : SystemUiOverlayStyle.light;
 
@@ -1521,7 +1584,32 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
         statusBarColor: Colors.transparent,
         systemNavigationBarColor: Colors.transparent,
       ),
-      child: LayoutBuilder(
+      child: PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) return;
+          if (_stageOpen) {
+            return;
+          }
+          if (_expandedCardKey != null) {
+            setState(() => _expandedCardKey = null);
+            return;
+          }
+          if (_selectedTab != 0) {
+            _selectTab(0);
+            return;
+          }
+          final now = DateTime.now();
+          if (_lastBackPressedAt != null &&
+              now.difference(_lastBackPressedAt!) <
+                  const Duration(seconds: 2)) {
+            SystemNavigator.pop();
+          } else {
+            _lastBackPressedAt = now;
+            _showNotice('再按一次返回键退出应用');
+          }
+        },
+        child: LayoutBuilder(
         builder: (context, rootConstraints) {
           final useSideRail = rootConstraints.maxWidth >= 600;
           bool textInputFocused() {
@@ -1562,37 +1650,57 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                           child: IndexedStack(
                             index: _selectedTab,
                             children: [
-                              _buildHomeView(context, p, isWide: useSideRail),
-                              DiscoverScreen(
-                                client: _client,
-                                includePrivate: _policy.allowNsfw && !_isTvMode,
-                                isTvMode: _isTvMode,
-                                vaultRevision: _vaultRevision,
-                                rooms: _policyAllowedFeed,
-                                followedKeys: _feed
-                                    .where((e) => e.isFollowed)
-                                    .map(_cardKey)
-                                    .toSet(),
-                                animateArtwork: widget.animateArtwork,
-                                onOpenRoom: _openRoom,
-                                onToggleFollow: _toggleFollow,
-                                onSelectDomain: (dom) {
-                                  final matches = _policyAllowedFeed
-                                      .where((r) => r.domain == dom)
-                                      .toList();
-                                  if (matches.isNotEmpty) {
-                                    _openRoom(matches.first);
-                                  } else {
-                                    _showNotice('当前列表暂无该品类在播房间，可在漫游列表切换站点探索');
-                                  }
-                                },
-                                onNotify: _showNotice,
-                                onOpenPassport: (plat) {
-                                  _selectTab(2);
-                                  _showNotice('请在「片库 → 站点通行证」完成 $plat 登录');
-                                },
+                              TickerMode(
+                                enabled: _selectedTab == 0 && !_stageOpen,
+                                child: _buildHomeView(
+                                  context,
+                                  p,
+                                  isWide: useSideRail,
+                                ),
                               ),
-                              SettingsScreen(
+                              _mountedTabs.contains(1)
+                                  ? TickerMode(
+                                      enabled: _selectedTab == 1 && !_stageOpen,
+                                      child: DiscoverScreen(
+                                        client: _client,
+                                        includePrivate:
+                                            _policy.allowNsfw && !_isTvMode,
+                                        isTvMode: _isTvMode,
+                                        vaultRevision: _vaultRevision,
+                                        rooms: _policyAllowedFeed,
+                                        followedKeys: _feed
+                                            .where((e) => e.isFollowed)
+                                            .map(_cardKey)
+                                            .toSet(),
+                                        animateArtwork: widget.animateArtwork,
+                                        onOpenRoom: _openRoom,
+                                        onToggleFollow: _toggleFollow,
+                                        onSelectDomain: (dom) {
+                                          final matches = _policyAllowedFeed
+                                              .where((r) => r.domain == dom)
+                                              .toList();
+                                          if (matches.isNotEmpty) {
+                                            _openRoom(matches.first);
+                                          } else {
+                                            _showNotice(
+                                              '当前列表暂无该品类在播房间，可在漫游列表切换站点探索',
+                                            );
+                                          }
+                                        },
+                                        onNotify: _showNotice,
+                                        onOpenPassport: (plat) {
+                                          _selectTab(2);
+                                          _showNotice(
+                                            '请在「片库 → 站点通行证」完成 $plat 登录',
+                                          );
+                                        },
+                                      ),
+                                    )
+                                  : const SizedBox.shrink(),
+                              _mountedTabs.contains(2)
+                                  ? TickerMode(
+                                      enabled: _selectedTab == 2 && !_stageOpen,
+                                      child: SettingsScreen(
                                 client: _client,
                                 coreVersion: widget.coreVersion,
                                 appFilesDir: widget.appFilesDir,
@@ -1713,7 +1821,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                                             }),
                                       );
                                     },
-                              ),
+                                  ),
+                                )
+                                  : const SizedBox.shrink(),
                             ],
                           ),
                         ),
@@ -1837,6 +1947,52 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                         ),
                       ),
 
+                    // Floating global quick-stealth pill on Discover/Vault when Private Space is unlocked
+                    if (!_stageOpen &&
+                        _selectedTab != 0 &&
+                        _policy.allowNsfw &&
+                        !_isTvMode)
+                      Positioned(
+                        top: MediaQuery.paddingOf(context).top + 8,
+                        right: 16,
+                        child: ExpressivePressable(
+                          pressedScale: 0.92,
+                          onTap: _lockPrivateSpaceNow,
+                          child: Container(
+                            height: 30,
+                            padding: const EdgeInsets.symmetric(horizontal: 11),
+                            decoration: BoxDecoration(
+                              color: const Color(0xDC18140E),
+                              borderRadius: BorderRadius.circular(
+                                PrismTheme.pillRadius,
+                              ),
+                              border: Border.all(
+                                color: p.warnAmber.withValues(alpha: 0.50),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.lock_rounded,
+                                  size: 13,
+                                  color: p.warnAmber,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '一键隐身',
+                                  style: TextStyle(
+                                    color: p.warnAmber,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+
                     // Minimal Dynamic Top Notification Pill
                     if (_notice != null)
                       Positioned(
@@ -1879,7 +2035,8 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
           );
         },
       ),
-    );
+    ),
+  );
   }
 
   Widget _buildMiniPlayerWidget(LiveCardItem activeItem) {
@@ -1894,19 +2051,23 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
         HapticFeedback.selectionClick();
         if (_hasActiveStage) {
           setState(() => _miniPaused = !_miniPaused);
+          _syncMediaNotification();
           _showNotice(_miniPaused ? '已暂停后台听播' : '已恢复后台听播');
         } else {
           _startAudioOnlySession(activeItem);
         }
       },
-      onClose: () => setState(() {
-        _miniVisible = false;
-        _hasActiveStage = false;
-        _stageOpen = false;
-        _miniAudioOnly = false;
-        _miniPaused = false;
-        _pendingAutoRecord = false;
-      }),
+      onClose: () {
+        setState(() {
+          _miniVisible = false;
+          _hasActiveStage = false;
+          _stageOpen = false;
+          _miniAudioOnly = false;
+          _miniPaused = false;
+          _pendingAutoRecord = false;
+        });
+        _syncMediaNotification();
+      },
     );
   }
 
@@ -1952,19 +2113,38 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
             privateUnlocked: privateUnlocked,
           ),
 
-          // 2. Live Pulse Avatar Rings
-          if (_policyAllowedFeed.isNotEmpty) ...[
+          // 2. Live Pulse Avatar Rings (linked to selected space + real thumbnails)
+          if (rawCards.isNotEmpty) ...[
             const SizedBox(height: 6),
             SizedBox(
               height: 82,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                itemCount: _policyAllowedFeed.length,
+                itemCount: rawCards.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 14),
                 itemBuilder: (_, idx) {
-                  final item = _policyAllowedFeed[idx];
+                  final item = rawCards[idx];
                   final accent = Color(item.accentColorValue);
+                  final avatarCover = item.resolvedCoverUrl;
+                  final veiledAvatar =
+                      item.contentRating == ContentRating.nsfw &&
+                      _policy.blurNsfwThumbnails;
+                  final mono = item.creatorName.trim().isEmpty
+                      ? 'P'
+                      : item.creatorName.characters.take(2).string.toUpperCase();
+                  final monoFallback = Container(
+                    alignment: Alignment.center,
+                    color: accent.withValues(alpha: 0.85),
+                    child: Text(
+                      mono,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  );
                   return ExpressivePressable(
                     pressedScale: 0.92,
                     onTap: () {
@@ -1988,22 +2168,23 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                           child: Container(
                             width: 48,
                             height: 48,
-                            alignment: Alignment.center,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              color: accent.withValues(alpha: 0.85),
                               border: Border.all(color: p.canvas, width: 2.2),
                             ),
-                            child: Text(
-                              item.creatorName.characters
-                                  .take(2)
-                                  .string
-                                  .toUpperCase(),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
+                            child: ClipOval(
+                              child: (!veiledAvatar && avatarCover != null)
+                                  ? Image.network(
+                                      avatarCover,
+                                      headers: coverHeadersFor(
+                                        item.platformId,
+                                        avatarCover,
+                                      ),
+                                      gaplessPlayback: true,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, __, ___) => monoFallback,
+                                    )
+                                  : monoFallback,
                             ),
                           ),
                         ),
@@ -2126,14 +2307,19 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    '全网热门在播 · 轻点爱心即可加入关注',
-                    style: TextStyle(
-                      color: p.textMuted,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                  Expanded(
+                    child: Text(
+                      '尚未关注主播 · 推荐全网热门，轻点爱心加入关注',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: p.textMuted,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
+                  const SizedBox(width: 10),
                   GestureDetector(
                     onTap: () => unawaited(_rotateDiscoveryRecommendations()),
                     child: Text(
@@ -2584,7 +2770,17 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
     final heroCover = hero?.resolvedCoverUrl;
     final onlineCount = _policyAllowedFeed.where((e) => e.isLive).length;
 
-    return SizedBox(
+    return GestureDetector(
+      onHorizontalDragEnd: (details) {
+        if (pool.length <= 1) return;
+        final vx = details.primaryVelocity ?? 0;
+        if (vx < -220) {
+          _updateHero((_heroIndex + 1) % pool.length);
+        } else if (vx > 220) {
+          _updateHero((_heroIndex - 1 + pool.length) % pool.length);
+        }
+      },
+      child: SizedBox(
       height: 368,
       width: double.infinity,
       child: Stack(
@@ -2595,6 +2791,8 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
               hero.contentRating != ContentRating.nsfw)
             Image.network(
               heroCover,
+              headers: coverHeadersFor(hero.platformId, heroCover),
+              gaplessPlayback: true,
               fit: BoxFit.cover,
               frameBuilder: (ctx, child, frame, wasSync) =>
                   wasSync || frame != null
@@ -2613,18 +2811,18 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
               scene: hero?.resolvedScene ?? ArtworkScene.auroraMountain,
               animate: widget.animateArtwork,
             ),
-          // Seamless vertical fade into current canvas
+          // High-contrast dark readability gradient behind Hero text across both dark & light themes
           DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                stops: const [0.0, 0.34, 0.78, 1.0],
+                stops: const [0.0, 0.30, 0.68, 1.0],
                 colors: [
-                  const Color(0xFF070709).withValues(alpha: 0.42),
+                  const Color(0xFF070709).withValues(alpha: 0.45),
                   Colors.transparent,
-                  p.canvas.withValues(alpha: 0.80),
-                  p.canvas,
+                  const Color(0xFF070709).withValues(alpha: 0.78),
+                  p.isLight ? const Color(0xE80A0A10) : p.canvas,
                 ],
               ),
             ),
@@ -2741,11 +2939,20 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                               color: Colors.white.withValues(alpha: 0.16),
                             ),
                           ),
-                          child: const Icon(
-                            Icons.refresh_rounded,
-                            size: 17,
-                            color: Colors.white,
-                          ),
+                          child: _refreshingHome
+                              ? const SizedBox(
+                                  width: 15,
+                                  height: 15,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.refresh_rounded,
+                                  size: 17,
+                                  color: Colors.white,
+                                ),
                         ),
                       ),
                     ),
@@ -2869,8 +3076,8 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                         hero.title,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: p.textPrimary,
+                        style: const TextStyle(
+                          color: Colors.white,
                           fontSize: 24,
                           fontWeight: FontWeight.w800,
                           letterSpacing: -0.6,
@@ -2881,7 +3088,7 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                       Text(
                         '${hero.creatorName} · ${hero.displayPlatform} · 零延迟原画直连',
                         style: TextStyle(
-                          color: p.textMuted,
+                          color: Colors.white.withValues(alpha: 0.86),
                           fontSize: 12.5,
                           fontWeight: FontWeight.w500,
                         ),
@@ -2901,24 +3108,24 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                                     horizontal: 20,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: p.pillActiveBg,
+                                    color: Colors.white,
                                     borderRadius: BorderRadius.circular(
                                       PrismTheme.pillRadius,
                                     ),
                                   ),
-                                  child: Row(
+                                  child: const Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Icon(
                                         Icons.play_arrow_rounded,
                                         size: 19,
-                                        color: p.pillActiveFg,
+                                        color: Colors.black,
                                       ),
-                                      const SizedBox(width: 4),
+                                      SizedBox(width: 4),
                                       Text(
                                         '进入舞台',
                                         style: TextStyle(
-                                          color: p.pillActiveFg,
+                                          color: Colors.black,
                                           fontSize: 13,
                                           fontWeight: FontWeight.w700,
                                         ),
@@ -2937,25 +3144,27 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                                     horizontal: 14,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: p.pillIdleBg,
+                                    color: Colors.white.withValues(alpha: 0.16),
                                     borderRadius: BorderRadius.circular(
                                       PrismTheme.pillRadius,
                                     ),
-                                    border: Border.all(color: p.specularBorder),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(alpha: 0.24),
+                                    ),
                                   ),
-                                  child: Row(
+                                  child: const Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Icon(
                                         Icons.headphones_rounded,
                                         size: 16,
-                                        color: p.textPrimary,
+                                        color: Colors.white,
                                       ),
-                                      const SizedBox(width: 6),
+                                      SizedBox(width: 6),
                                       Text(
                                         '听播',
                                         style: TextStyle(
-                                          color: p.textPrimary,
+                                          color: Colors.white,
                                           fontSize: 12.5,
                                           fontWeight: FontWeight.w600,
                                         ),
@@ -2970,17 +3179,25 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                             children: [
                               for (var i = 0; i < pool.length; i++)
                                 GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
                                   onTap: () => _updateHero(i),
-                                  child: AnimatedContainer(
-                                    duration: const Duration(milliseconds: 220),
-                                    margin: const EdgeInsets.only(left: 6),
-                                    width: i == _heroIndex ? 22 : 7,
-                                    height: 7,
-                                    decoration: BoxDecoration(
-                                      color: i == _heroIndex
-                                          ? p.pillActiveBg
-                                          : p.textMuted.withValues(alpha: 0.35),
-                                      borderRadius: BorderRadius.circular(99),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                      vertical: 12,
+                                    ),
+                                    child: AnimatedContainer(
+                                      duration: const Duration(milliseconds: 220),
+                                      width: i == _heroIndex ? 22 : 7,
+                                      height: 7,
+                                      decoration: BoxDecoration(
+                                        color: i == _heroIndex
+                                            ? Colors.white
+                                            : Colors.white.withValues(
+                                                alpha: 0.38,
+                                              ),
+                                        borderRadius: BorderRadius.circular(99),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -2995,9 +3212,9 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        _initialLoading ? '正在连接无界舞台…' : '暗曜棱镜 · 无界直播舞台',
-                        style: TextStyle(
-                          color: p.textPrimary,
+                        _initialLoading ? '正在连接无界舞台…' : '棱镜直播 · 无界舞台',
+                        style: const TextStyle(
+                          color: Colors.white,
                           fontSize: 23,
                           fontWeight: FontWeight.w800,
                           letterSpacing: -0.5,
@@ -3005,13 +3222,150 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '支持 34 大直播站点原画直连、120Hz 弹幕画布与零拷贝直录',
-                        style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                        '支持 34 大直播站点原画直连、高帧率弹幕与无损录制',
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.80),
+                          fontSize: 12.5,
+                        ),
                       ),
                     ],
                   ),
           ),
         ],
+      ),
+    ),
+    );
+  }
+
+  void _openCardActionsSheet(LiveCardItem item) {
+    final p = PrismPalette.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          child: PrismOpticalSurface(
+            color: p.sheet,
+            radius: PrismTheme.sheetRadius,
+            elevatedShadow: true,
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: p.textMuted.withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  item.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '${item.creatorName} · ${item.displayPlatform}',
+                  style: TextStyle(color: p.textMuted, fontSize: 12),
+                ),
+                const SizedBox(height: 14),
+                for (final act in [
+                  (
+                    Icons.grid_view_rounded,
+                    '加入 1+2 导播同屏',
+                    () {
+                      Navigator.of(ctx).pop();
+                      _multiView.addSlot(item);
+                      final idx = _multiView.slots.indexWhere(
+                        (s) => s.roomKey == item.roomKey,
+                      );
+                      if (idx > 0) _multiView.promoteToPrimary(idx);
+                      _openRoom(item, mode: StageLayoutMode.director);
+                    },
+                  ),
+                  (
+                    Icons.headphones_rounded,
+                    '后台纯音频听播',
+                    () {
+                      Navigator.of(ctx).pop();
+                      _startAudioOnlySession(item);
+                    },
+                  ),
+                  (
+                    Icons.folder_outlined,
+                    '移入自定义空间',
+                    () {
+                      Navigator.of(ctx).pop();
+                      _openMoveToSpaceSheet(item);
+                    },
+                  ),
+                  (
+                    Icons.fiber_manual_record_rounded,
+                    '开始原画直录',
+                    () {
+                      Navigator.of(ctx).pop();
+                      _openRoom(item, autoStartRecording: true);
+                    },
+                  ),
+                  (
+                    item.isFollowed
+                        ? Icons.favorite_rounded
+                        : Icons.favorite_border_rounded,
+                    item.isFollowed ? '取消关注' : '加入关注',
+                    () {
+                      Navigator.of(ctx).pop();
+                      _toggleFollow(item);
+                    },
+                  ),
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: ExpressivePressable(
+                      pressedScale: 0.98,
+                      onTap: act.$3,
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.pillIdleBg,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(act.$1, size: 19, color: p.textPrimary),
+                            const SizedBox(width: 12),
+                            Text(
+                              act.$2,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -3023,31 +3377,26 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
         _activeRecordings.contains(relayKey) || _activeRecordings.contains(key);
 
     return AdaptiveLiveCard(
+      key: ValueKey(key),
       item: item,
       policy: _policy,
       isTvMode: _isTvMode,
       isRecording: isRec,
       animateArtwork: widget.animateArtwork,
-      isExpanded: _expandedCardKey == key,
+      isExpanded: false,
       onTap: () => _openRoom(item),
       onPrefetchStart: () =>
           _client.fetchRoomDetail(item.platformId, item.roomId, requestId: key),
       onPrefetchCancel: () => _client.cancelRequest(key),
       onToggleFollow: () => _toggleFollow(item),
-      onToggleExpand: () => setState(() {
-        _expandedCardKey = _expandedCardKey == key ? null : key;
-      }),
+      onToggleExpand: () => _openCardActionsSheet(item),
       onAddToMultiView: () {
         _multiView.addSlot(item);
-        setState(() => _expandedCardKey = null);
         _openRoom(item, mode: StageLayoutMode.director);
       },
       onPlayAudioOnly: () => _startAudioOnlySession(item),
       onMoveToSpace: () => _openMoveToSpaceSheet(item),
-      onStartRecord: () {
-        setState(() => _expandedCardKey = null);
-        _openRoom(item, autoStartRecording: true);
-      },
+      onStartRecord: () => _openRoom(item, autoStartRecording: true),
     );
   }
 
@@ -3310,6 +3659,7 @@ class _OmniSearchSheetState extends State<_OmniSearchSheet> {
   }
 
   Future<void> _executeSearchOrResolve({required bool resetPage}) async {
+    FocusManager.instance.primaryFocus?.unfocus();
     final raw = _ctrl.text.trim();
     if (raw.isEmpty) {
       setState(() => _error = '请输入主播昵称、房间号或直播间分享链接');
@@ -3826,7 +4176,16 @@ class _DynamicIslandMiniPlayer extends StatelessWidget {
                               item.contentRating != ContentRating.nsfw)
                             Image.network(
                               cover,
+                              headers: coverHeadersFor(item.platformId, cover),
+                              gaplessPlayback: true,
                               fit: BoxFit.cover,
+                              frameBuilder: (_, child, frame, wasSync) =>
+                                  wasSync || frame != null
+                                  ? child
+                                  : CinemaStageArtwork(
+                                      scene: item.resolvedScene,
+                                      animate: animate && !audioOnly,
+                                    ),
                               errorBuilder: (_, __, ___) => CinemaStageArtwork(
                                 scene: item.resolvedScene,
                                 animate: animate && !audioOnly,

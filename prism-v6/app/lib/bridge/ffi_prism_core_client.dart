@@ -256,7 +256,7 @@ class FfiPrismCoreClient implements PrismCoreClient {
     _mainSub.onData(_onWorkerMessage);
   }
 
-  static const int _defaultIoWorkerCount = 4;
+  static const int _defaultIoWorkerCount = 2;
 
   static const Set<String> _fastControlMethods = <String>{
     'init_core',

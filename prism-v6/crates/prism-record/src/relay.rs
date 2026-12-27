@@ -160,6 +160,20 @@ fn is_hls_playlist(content_type: &str, url: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".m3u8")
 }
 
+const SAFE_HLS_EXTENSIONS: &[&str] = &[
+    ".m3u8", ".mp4", ".m4s", ".cmfv", ".cmfa", ".ts", ".aac", ".key",
+];
+
+fn extract_safe_hls_ext(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    for &ext in SAFE_HLS_EXTENSIONS {
+        if lower.ends_with(ext) {
+            return ext;
+        }
+    }
+    ""
+}
+
 fn encode_hls_target(
     session_id: &str,
     base: &Url,
@@ -174,12 +188,13 @@ fn encode_hls_target(
     if s.len() > MAX_HLS_URL_LEN {
         return None;
     }
+    let ext = extract_safe_hls_ext(resolved.path());
     let b64 = URL_SAFE_NO_PAD.encode(s.as_bytes());
     let suffix = auth_token
         .filter(|t| !t.is_empty())
         .map(|t| format!("?token={t}"))
         .unwrap_or_default();
-    Some(format!("/hls/{session_id}/{b64}{suffix}"))
+    Some(format!("/hls/{session_id}/{b64}{ext}{suffix}"))
 }
 
 /// Rewrites every URI line and `URI="..."` tag attribute inside an HLS playlist so all
@@ -921,7 +936,11 @@ impl LoopbackRelayEngine {
         close_after: bool,
         range_header: Option<&str>,
     ) -> Result<bool, std::io::Error> {
-        let Ok(decoded_bytes) = URL_SAFE_NO_PAD.decode(encoded_target.as_bytes()) else {
+        let stripped_target = encoded_target
+            .split_once('.')
+            .map(|(head, _)| head)
+            .unwrap_or(encoded_target);
+        let Ok(decoded_bytes) = URL_SAFE_NO_PAD.decode(stripped_target.as_bytes()) else {
             stream
                 .write_all(
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1040,15 +1059,27 @@ impl LoopbackRelayEngine {
         }
 
         let content_len = resp.content_length();
+        let content_range_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| format!("Content-Range: {}\r\n", v.trim()))
+            .unwrap_or_default();
+        let accept_ranges_hdr = resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| format!("Accept-Ranges: {}\r\n", v.trim()))
+            .unwrap_or_default();
         let status_code = status.as_u16();
         let status_reason = status.canonical_reason().unwrap_or("OK");
         if is_head {
             let hdr = match content_len {
                 Some(len) => format!(
-                    "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: {conn_hdr}\r\n\r\n"
+                    "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\n{content_range_hdr}{accept_ranges_hdr}Content-Length: {len}\r\nConnection: {conn_hdr}\r\n\r\n"
                 ),
                 None => format!(
-                    "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\n{content_range_hdr}{accept_ranges_hdr}Connection: close\r\n\r\n"
                 ),
             };
             stream.write_all(hdr.as_bytes()).await?;
@@ -1058,7 +1089,7 @@ impl LoopbackRelayEngine {
         let use_keep_alive = content_len.is_some() && !close_after;
         let hdr = match content_len {
             Some(len) => format!(
-                "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: {}\r\n\r\n",
+                "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\n{content_range_hdr}{accept_ranges_hdr}Content-Length: {len}\r\nConnection: {}\r\n\r\n",
                 if use_keep_alive {
                     "keep-alive"
                 } else {
@@ -1066,7 +1097,7 @@ impl LoopbackRelayEngine {
                 }
             ),
             None => format!(
-                "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status_code} {status_reason}\r\nContent-Type: {content_type}\r\n{content_range_hdr}{accept_ranges_hdr}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
             ),
         };
         stream.write_all(hdr.as_bytes()).await?;
@@ -2203,6 +2234,7 @@ mod tests {
             .find(|l| l.starts_with("/hls/hls_sess/"))
             .unwrap()
             .to_string();
+        assert!(variant_path.contains(".m3u8?token=tok-hls"));
 
         let (h2, b2) = read_http_response(engine.port(), &variant_path).await;
         assert!(h2.starts_with("HTTP/1.1 200 OK"));
@@ -2213,6 +2245,7 @@ mod tests {
             .find(|l| l.starts_with("/hls/hls_sess/"))
             .unwrap()
             .to_string();
+        assert!(seg_path.contains(".ts?token=tok-hls"));
 
         let (h3, b3) = read_http_response(engine.port(), &seg_path).await;
         assert!(h3.starts_with("HTTP/1.1 200 OK"));

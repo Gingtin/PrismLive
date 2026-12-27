@@ -200,20 +200,20 @@ void main() {
       await tester.tap(expandBtn);
       await _pumpFrames(tester, 320);
 
-      await tester.tap(find.text('分组').first);
+      await tester.tap(find.text('移入自定义空间'));
       await _pumpFrames(tester, 320);
       expect(find.textContaining('移动「'), findsOneWidget);
       await tester.tap(find.text('游戏赛事').last);
       await _pumpFrames(tester);
 
-      // 5. Re-expand card -> '直录' opens stage & invokes startZeroCopyRecord
+      // 5. Re-open card action sheet -> '开始原画直录' opens stage & invokes startZeroCopyRecord
       final expandBtn2 = find.bySemanticsLabel('展开快捷操作').first;
       await tester.ensureVisible(expandBtn2);
       await tester.pump();
       await tester.tap(expandBtn2);
       await _pumpFrames(tester, 320);
 
-      await tester.tap(find.text('直录').first);
+      await tester.tap(find.text('开始原画直录'));
       await _pumpFrames(tester, 300);
       expect(await client.listActiveRecordings(), isNotEmpty);
     },
@@ -516,7 +516,7 @@ void main() {
       });
 
       final client = ProgrammableTestCoreClient();
-      client.searchCatalog['慢直播 风景'] = const [
+      client.searchCatalog['户外 风景 航拍'] = const [
         RoomSummary(
           platformId: 'bilibili',
           roomId: 'slow_99',
@@ -541,7 +541,7 @@ void main() {
       await tester.tap(find.text('24h 极光与铁道'));
       await _pumpFrames(tester, 350);
 
-      expect(client.requestedSearchKeywords, contains('慢直播 风景'));
+      expect(client.requestedSearchKeywords, contains('户外 风景 航拍'));
       expect(find.text('雪域高原24h实景'), findsOneWidget);
 
       await tester.tap(find.bySemanticsLabel('加入关注').first);

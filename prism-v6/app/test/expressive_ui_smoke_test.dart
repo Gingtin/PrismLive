@@ -38,11 +38,11 @@ void main() {
       await tester.tap(expandBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('同屏'), findsOneWidget);
-      expect(find.text('直录'), findsOneWidget);
+      expect(find.text('加入 1+2 导播同屏'), findsOneWidget);
+      expect(find.text('开始原画直录'), findsOneWidget);
 
-      // Interrupt expansion by tapping collapse right away
-      await tester.tap(find.bySemanticsLabel('收起快捷操作').first);
+      // Dismiss card action sheet cleanly
+      await tester.tapAt(const Offset(20, 20));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
@@ -130,6 +130,17 @@ void main() {
       await tester.ensureVisible(find.text('解锁'));
       await tester.pump();
       await tester.tap(find.text('解锁'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      // No device credential in widget test -> in-app 4–6 digit PIN setup dialog must appear
+      expect(find.text('设置私密空间 PIN 码'), findsOneWidget);
+      final pinFields = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(pinFields.at(0), '1234');
+      await tester.enterText(pinFields.at(1), '1234');
+      await tester.tap(find.text('保存并解锁'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('立即隐身'), findsOneWidget);

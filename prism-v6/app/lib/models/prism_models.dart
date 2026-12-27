@@ -55,6 +55,24 @@ String? normalizeCoverUrl(String? raw) {
   return normalized;
 }
 
+/// Optional CDN hotlink/Referer headers for cover thumbnails returned by live sites.
+Map<String, String>? coverHeadersFor(String platformId, String? url) {
+  if (url == null || url.isEmpty) return null;
+  final pid = platformId.toLowerCase();
+  return switch (pid) {
+    'niconico' => const {
+      'Referer': 'https://live.nicovideo.jp/',
+      'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+    },
+    'bilibili' => const {'Referer': 'https://live.bilibili.com/'},
+    'douyu' => const {'Referer': 'https://www.douyu.com/'},
+    'huya' => const {'Referer': 'https://www.huya.com/'},
+    'douyin' => const {'Referer': 'https://live.douyin.com/'},
+    _ => null,
+  };
+}
+
 /// Formats raw viewer / online popularity integers into compact Chinese badges.
 String formatViewerCount(int count) {
   if (count <= 0) return '';

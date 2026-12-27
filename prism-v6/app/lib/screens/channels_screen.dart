@@ -798,7 +798,7 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      '点击右上角「添加源」输入公网 HTTPS M3U 与可选 XMLTV EPG 地址，Rust 引擎将自动校验 SSRF 并同步实时节目单。',
+                      '点击右上角「添加源」输入直播源地址（HTTPS M3U）与可选节目单地址，即可自动校验并同步实时节目单。',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: p.textMuted, fontSize: 12.5),
                     ),
