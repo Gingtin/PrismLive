@@ -129,12 +129,33 @@ class RelayStatsDto {
     required this.activeLineId,
     required this.failoverCount,
     this.lastError,
+    this.recordingActive = false,
+    this.recordingError,
   });
 
   final int bytesTransferred;
   final String activeLineId;
   final int failoverCount;
   final String? lastError;
+  final bool recordingActive;
+  final String? recordingError;
+}
+
+/// Summary returned by `importBackupBundleJson`.
+class BackupImportSummaryDto {
+  const BackupImportSummaryDto({
+    required this.spacesImported,
+    required this.followsImported,
+    required this.iptvImported,
+    required this.settingsImported,
+    this.clientPreferences,
+  });
+
+  final int spacesImported;
+  final int followsImported;
+  final int iptvImported;
+  final int settingsImported;
+  final Map<String, Object?>? clientPreferences;
 }
 
 /// Account session health state mirrored from Rust `CredentialStatus`.
@@ -489,11 +510,13 @@ class IptvFetchResultDto {
     required this.notModified,
     this.etag,
     this.channels = const [],
+    this.epgUrls = const [],
   });
 
   final bool notModified;
   final String? etag;
   final List<IptvChannelDto> channels;
+  final List<String> epgUrls;
 }
 
 /// XMLTV programme descriptor mirrored from Rust `EpgProgramme`.
@@ -640,6 +663,16 @@ abstract class PrismCoreClient {
     ContentFilterPolicy? policy,
     bool isTvMode = false,
   });
+  Future<String> exportBackupBundleJson({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    Map<String, Object?>? clientPreferences,
+  });
+  Future<BackupImportSummaryDto> importBackupBundleJson(
+    String rawJson, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
   Future<({int imported, int skipped})> importV5FollowsChannel(
     String jsonPayload, {
     String taskId = 'import_v5',
@@ -669,6 +702,12 @@ abstract class PrismCoreClient {
     String? requestId,
   });
   Future<List<IptvChannelDto>> parseM3uFiltered(
+    String content, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  });
+  Future<({List<IptvChannelDto> channels, List<String> epgUrls})>
+  parseM3uPlaylistFiltered(
     String content, {
     ContentFilterPolicy? policy,
     bool isTvMode = false,
@@ -771,6 +810,13 @@ abstract class PrismCoreClient {
   });
 
   Future<String> registerRelayWithConfig(RelayRegisterRequestDto request);
+  Future<bool> switchRelayRoute({
+    required String sessionId,
+    required String upstreamUrl,
+    List<String> backupUrls = const [],
+    Map<String, String> headers = const {},
+    int? expiresAtMs,
+  });
   Future<bool> relayUnregisterSession(String sessionId);
   Future<List<String>> listActiveRecordings();
 
@@ -1272,6 +1318,139 @@ class StubPrismCoreClient implements PrismCoreClient {
   }
 
   @override
+  Future<String> exportBackupBundleJson({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    Map<String, Object?>? clientPreferences,
+  }) async {
+    final eff = policy ?? _policy;
+    final spaces = await listSpaces(policy: eff, isTvMode: isTvMode);
+    final follows = _follows.values
+        .where((f) => eff.allows(f.contentRating, isTvMode: isTvMode))
+        .map(
+          (f) => {
+            'platform_id': f.platformId,
+            'room_id': f.roomId,
+            'creator_name': f.creatorName,
+            'title': f.title,
+            'cover_url': f.coverUrl,
+            'custom_space_id': f.customSpaceId,
+            'followed_at_ms': f.followedAtMs,
+          },
+        )
+        .toList();
+    final iptv = _iptvSubs.values
+        .where((s) => eff.allows(s.contentRating, isTvMode: isTvMode))
+        .map(
+          (s) => {
+            'id': s.id,
+            'name': s.name,
+            'm3u_url': s.m3uUrl,
+            'epg_url': s.epgUrl,
+            'updated_at_ms': s.updatedAtMs,
+          },
+        )
+        .toList();
+    return jsonEncode({
+      'bundle_version': 2,
+      'exported_at_ms': DateTime.now().millisecondsSinceEpoch,
+      'spaces': [
+        for (final s in spaces)
+          {
+            'id': s.id,
+            'name': s.name,
+            'icon': s.icon,
+            'pinned_room_keys': s.pinnedRoomKeys,
+            'requires_nsfw_opt_in': s.requiresNsfwOptIn,
+          },
+      ],
+      'follows': follows,
+      'iptv_subscriptions': iptv,
+      if (clientPreferences != null) 'client_preferences': clientPreferences,
+    });
+  }
+
+  @override
+  Future<BackupImportSummaryDto> importBackupBundleJson(
+    String rawJson, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final decoded = jsonDecode(rawJson);
+    if (decoded is List) {
+      final rep = await importV5FollowsJson(rawJson);
+      return BackupImportSummaryDto(
+        spacesImported: 0,
+        followsImported: rep.imported,
+        iptvImported: 0,
+        settingsImported: 0,
+      );
+    }
+    if (decoded is! Map) {
+      throw const AppErrorDto(
+        code: 'validation',
+        detail: 'invalid backup JSON',
+      );
+    }
+    var spacesCount = 0;
+    var followsCount = 0;
+    var iptvCount = 0;
+    final rawSpaces = decoded['spaces'];
+    if (rawSpaces is List) {
+      for (final s in rawSpaces.whereType<Map>()) {
+        final id = s['id']?.toString() ?? '';
+        final name = s['name']?.toString() ?? '';
+        if (id.isNotEmpty && name.isNotEmpty) {
+          await upsertSpace(
+            SpaceCollectionDto(
+              id: id,
+              name: name,
+              icon: s['icon']?.toString() ?? 'folder',
+            ),
+          );
+          spacesCount++;
+        }
+      }
+    }
+    final rawFollows = decoded['follows'] ?? decoded['favorite'];
+    if (rawFollows is List) {
+      final rep = await importV5FollowsJson(jsonEncode(rawFollows));
+      followsCount = rep.imported;
+    }
+    final rawIptv = decoded['iptv_subscriptions'];
+    if (rawIptv is List) {
+      for (final sub in rawIptv.whereType<Map>()) {
+        final id = sub['id']?.toString() ?? '';
+        final url = sub['m3u_url']?.toString() ?? '';
+        if (id.isNotEmpty && url.isNotEmpty) {
+          await upsertIptvSubscription(
+            IptvSubscriptionDto(
+              id: id,
+              name: sub['name']?.toString() ?? id,
+              m3uUrl: url,
+              epgUrl: sub['epg_url']?.toString() ?? '',
+              updatedAtMs:
+                  (sub['updated_at_ms'] as num?)?.toInt() ??
+                  DateTime.now().millisecondsSinceEpoch,
+            ),
+          );
+          iptvCount++;
+        }
+      }
+    }
+    final rawPrefs = decoded['client_preferences'];
+    return BackupImportSummaryDto(
+      spacesImported: spacesCount,
+      followsImported: followsCount,
+      iptvImported: iptvCount,
+      settingsImported: 0,
+      clientPreferences: rawPrefs is Map
+          ? rawPrefs.map((k, v) => MapEntry(k.toString(), v))
+          : null,
+    );
+  }
+
+  @override
   Future<({int imported, int skipped})> importV5FollowsChannel(
     String jsonPayload, {
     String taskId = 'import_v5',
@@ -1342,7 +1521,74 @@ class StubPrismCoreClient implements PrismCoreClient {
     String content, {
     ContentFilterPolicy? policy,
     bool isTvMode = false,
-  }) async => const [];
+  }) async => (await parseM3uPlaylistFiltered(
+    content,
+    policy: policy,
+    isTvMode: isTvMode,
+  )).channels;
+
+  @override
+  Future<({List<IptvChannelDto> channels, List<String> epgUrls})>
+  parseM3uPlaylistFiltered(
+    String content, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final epgUrls = <String>[];
+    final channels = <IptvChannelDto>[];
+    String? pendingName;
+    var pendingGroup = '默认频道';
+    String? pendingTvgId;
+    for (final rawLine in content.split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      if (line.startsWith('#EXTM3U')) {
+        for (final m in RegExp(
+          r'''(?:x-tvg-url|url-tvg|tvg-url)=["']([^"']+)["']''',
+          caseSensitive: false,
+        ).allMatches(line)) {
+          for (final part in m.group(1)!.split(',')) {
+            final u = part.trim();
+            if ((u.startsWith('http://') || u.startsWith('https://')) &&
+                !epgUrls.contains(u)) {
+              epgUrls.add(u);
+            }
+          }
+        }
+        continue;
+      }
+      if (line.startsWith('#EXTINF:')) {
+        final commaIdx = line.lastIndexOf(',');
+        pendingName = commaIdx >= 0 ? line.substring(commaIdx + 1).trim() : '';
+        final gm = RegExp(
+          r'''group-title=["']([^"']+)["']''',
+          caseSensitive: false,
+        ).firstMatch(line);
+        pendingGroup = gm?.group(1)?.trim() ?? '默认频道';
+        final tm = RegExp(
+          r'''tvg-id=["']([^"']+)["']''',
+          caseSensitive: false,
+        ).firstMatch(line);
+        pendingTvgId = tm?.group(1)?.trim();
+        continue;
+      }
+      if (line.startsWith('#')) continue;
+      channels.add(
+        IptvChannelDto(
+          id: pendingTvgId ?? 'ch_${channels.length + 1}',
+          name: (pendingName?.isNotEmpty ?? false)
+              ? pendingName!
+              : 'Channel ${channels.length + 1}',
+          group: pendingGroup,
+          tvgId: pendingTvgId,
+          streamUrl: line,
+        ),
+      );
+      pendingName = null;
+      pendingTvgId = null;
+    }
+    return (channels: channels, epgUrls: epgUrls);
+  }
 
   @override
   Future<({EpgProgrammeDto? now, EpgProgrammeDto? next})> parseXmltvNowNext(
@@ -1558,6 +1804,15 @@ class StubPrismCoreClient implements PrismCoreClient {
         authToken: request.authToken,
         headers: request.headers,
       );
+
+  @override
+  Future<bool> switchRelayRoute({
+    required String sessionId,
+    required String upstreamUrl,
+    List<String> backupUrls = const [],
+    Map<String, String> headers = const {},
+    int? expiresAtMs,
+  }) async => upstreamUrl.trim().isNotEmpty;
 
   @override
   Future<bool> relayUnregisterSession(String sessionId) async => true;

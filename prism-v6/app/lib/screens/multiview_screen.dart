@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../bridge/ffi_prism_core_client.dart';
 import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
+import '../models/prism_preferences.dart';
 import '../player/decoder_policy.dart';
 import '../player/media_kit_video_engine.dart';
 import '../state/multiview_controller.dart';
@@ -44,7 +45,10 @@ class MultiViewDirectorBody extends StatefulWidget {
     this.client,
     this.includePrivate = false,
     this.isTvMode = false,
+    this.isSuspended = false,
     this.availableRooms = const [],
+    this.uiPreferences = const PrismUiPreferences(),
+    this.onUiPreferencesChanged,
     this.onPromoteNotify,
     this.onAddRoom,
     this.animateArtwork = true,
@@ -54,7 +58,10 @@ class MultiViewDirectorBody extends StatefulWidget {
   final PrismCoreClient? client;
   final bool includePrivate;
   final bool isTvMode;
+  final bool isSuspended;
   final List<LiveCardItem> availableRooms;
+  final PrismUiPreferences uiPreferences;
+  final ValueChanged<PrismUiPreferences>? onUiPreferencesChanged;
   final ValueChanged<String>? onPromoteNotify;
   final VoidCallback? onAddRoom;
   final bool animateArtwork;
@@ -110,6 +117,16 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
 
   void _reconcileSlotEngines() {
     if (!_useLiveEngines) return;
+    if (widget.isSuspended) {
+      for (final rt in _runtimes.values) {
+        final eng = rt.engine;
+        if (eng != null) {
+          unawaited(eng.setMuted(true));
+          unawaited(eng.setPlaying(false));
+        }
+      }
+      return;
+    }
     final slots = widget.controller.slots;
     final activeKeys = <String>{};
     for (final s in slots) {
@@ -154,6 +171,7 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
         _applyDemotions(grant.demoted);
         final eng = existing.engine;
         if (eng != null) {
+          unawaited(eng.setPlaying(true));
           unawaited(eng.setMuted(!audible));
           if (eng.isUsingSoftwareDecoder == grant.useHardware) {
             unawaited(eng.setHardwareDecoding(grant.useHardware));
@@ -188,13 +206,20 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
       String loopbackUrl;
       var isFlv = true;
       if (item.platformId == 'iptv' && item.streamUrl != null) {
-        isFlv = item.streamUrl!.toLowerCase().contains('.flv');
-        loopbackUrl = await c.registerRelaySession(
-          sessionId: relayId,
-          upstreamUrl: item.streamUrl!,
-          site: 'iptv',
-          isFlv: isFlv,
-        );
+        final rawStream = item.streamUrl!.trim();
+        final lowStream = rawStream.toLowerCase();
+        isFlv = lowStream.contains('.flv');
+        if (lowStream.startsWith('http://') ||
+            lowStream.startsWith('https://')) {
+          loopbackUrl = await c.registerRelaySession(
+            sessionId: relayId,
+            upstreamUrl: rawStream,
+            site: 'iptv',
+            isFlv: isFlv,
+          );
+        } else {
+          loopbackUrl = rawStream;
+        }
       } else {
         final lease = await c.openStreamSession(
           item.platformId,
@@ -393,6 +418,45 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
     }
   }
 
+  void _applyPreset(MultiViewPreset preset) {
+    for (var i = widget.controller.slots.length - 1; i >= 0; i--) {
+      widget.controller.removeSlot(i);
+    }
+    for (final s in preset.slots) {
+      widget.controller.addSlot(
+        LiveCardItem(
+          platformId: s.platformId,
+          roomId: s.roomId,
+          platformLabel: s.platformId.toUpperCase(),
+          title: s.title,
+          creatorName: s.creatorName,
+          coverUrl: s.coverUrl,
+          streamUrl: s.streamUrl,
+          domain: ContentDomainKind.custom,
+          aspect: AspectProfile.landscape16x9,
+          isFollowed: false,
+        ),
+      );
+      unawaited(_hydrateAddedSlot(s.platformId, s.roomId));
+    }
+    widget.onPromoteNotify?.call('已载入导播预设：${preset.name}');
+  }
+
+  Future<void> _openPresetsSheet(BuildContext context) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _MultiViewPresetsSheet(
+        controller: widget.controller,
+        initialPreferences: widget.uiPreferences,
+        onUiPreferencesChanged: widget.onUiPreferencesChanged,
+        onApplyPreset: _applyPreset,
+        onPromoteNotify: widget.onPromoteNotify,
+      ),
+    );
+  }
+
   Widget _buildDirectorToolbar(BuildContext context) {
     return Row(
       children: [
@@ -408,6 +472,33 @@ class _MultiViewDirectorBodyState extends State<MultiViewDirectorBody> {
             ),
           ),
         ),
+        ExpressivePressable(
+          pressedScale: 0.92,
+          onTap: () => unawaited(_openPresetsSheet(context)),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.bookmarks_outlined, size: 13, color: Colors.white),
+                SizedBox(width: 4),
+                Text(
+                  '预设',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
         ExpressivePressable(
           pressedScale: 0.92,
           onTap: () {
@@ -1046,6 +1137,8 @@ class _AddMultiViewSlotSheet extends StatefulWidget {
 
 class _AddMultiViewSlotSheetState extends State<_AddMultiViewSlotSheet> {
   final _inputCtrl = TextEditingController();
+  bool _searching = false;
+  List<RoomSummary> _searchResults = const [];
 
   @override
   void dispose() {
@@ -1107,7 +1200,7 @@ class _AddMultiViewSlotSheetState extends State<_AddMultiViewSlotSheet> {
                           fontSize: 13,
                         ),
                         decoration: InputDecoration(
-                          hintText: '输入 platform:roomId 或粘贴直播链接',
+                          hintText: '粘贴直播链接、platform:roomId 或输入主播关键词搜台',
                           hintStyle: const TextStyle(
                             color: Colors.white54,
                             fontSize: 12.5,
@@ -1130,7 +1223,29 @@ class _AddMultiViewSlotSheetState extends State<_AddMultiViewSlotSheet> {
                         final resolved = await c?.resolveLiveInput(raw);
                         if (!context.mounted) return;
                         if (resolved == null) {
-                          widget.onPromoteNotify?.call('未能识别该链接或房间标识');
+                          if (c == null) {
+                            widget.onPromoteNotify?.call('未能识别该链接或房间标识');
+                            return;
+                          }
+                          setState(() => _searching = true);
+                          try {
+                            final page = await c.searchAllPlatforms(
+                              raw,
+                              includePrivate: false,
+                            );
+                            if (!mounted) return;
+                            setState(() {
+                              _searching = false;
+                              _searchResults = page.rooms;
+                            });
+                            if (page.rooms.isEmpty) {
+                              widget.onPromoteNotify?.call('全网未搜到匹配「$raw」的房间');
+                            }
+                          } on Object catch (e) {
+                            if (!mounted) return;
+                            setState(() => _searching = false);
+                            widget.onPromoteNotify?.call('搜索失败：$e');
+                          }
                           return;
                         }
                         final added = widget.controller.addSlot(
@@ -1164,9 +1279,9 @@ class _AddMultiViewSlotSheetState extends State<_AddMultiViewSlotSheet> {
                           color: Colors.white,
                           borderRadius: BorderRadius.circular(16),
                         ),
-                        child: const Text(
-                          '添加',
-                          style: TextStyle(
+                        child: Text(
+                          _searching ? '检索…' : '直达/搜台',
+                          style: const TextStyle(
                             color: Colors.black,
                             fontSize: 12.5,
                             fontWeight: FontWeight.w700,
@@ -1176,7 +1291,99 @@ class _AddMultiViewSlotSheetState extends State<_AddMultiViewSlotSheet> {
                     ),
                   ],
                 ),
-                if (candidates.isNotEmpty) ...[
+                if (_searchResults.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    '全网搜索结果（轻点即上墙）',
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Flexible(
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: _searchResults.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (_, idx) {
+                        final r = _searchResults[idx];
+                        return ExpressivePressable(
+                          pressedScale: 0.98,
+                          onTap: () {
+                            final ok = widget.controller.addSlot(
+                              LiveCardItem(
+                                platformId: r.platformId,
+                                roomId: r.roomId,
+                                platformLabel: r.platformId.toUpperCase(),
+                                title: r.title,
+                                creatorName: r.creatorName,
+                                coverUrl: r.coverUrl,
+                                isLive: r.isLive,
+                                domain: r.domain,
+                                aspect: r.aspect,
+                                contentRating: r.contentRating,
+                                isFollowed: false,
+                              ),
+                            );
+                            Navigator.of(context).pop();
+                            widget.onPromoteNotify?.call(
+                              ok
+                                  ? '已从全网搜索上墙：${r.creatorName}'
+                                  : '机位已存在或已满（最多 4 路）',
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.09),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        r.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '${r.creatorName} · ${r.platformId.toUpperCase()}${r.isLive ? " · LIVE" : ""}',
+                                        style: const TextStyle(
+                                          color: Colors.white60,
+                                          fontSize: 11.5,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const Icon(
+                                  Icons.add_circle_outline_rounded,
+                                  color: Colors.white,
+                                  size: 19,
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ] else if (candidates.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   const Text(
                     '从当前在播队列选择',
@@ -1256,6 +1463,253 @@ class _AddMultiViewSlotSheetState extends State<_AddMultiViewSlotSheet> {
                   ),
                 ],
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MultiViewPresetsSheet extends StatefulWidget {
+  const _MultiViewPresetsSheet({
+    required this.controller,
+    required this.initialPreferences,
+    required this.onApplyPreset,
+    this.onUiPreferencesChanged,
+    this.onPromoteNotify,
+  });
+
+  final MultiViewController controller;
+  final PrismUiPreferences initialPreferences;
+  final ValueChanged<PrismUiPreferences>? onUiPreferencesChanged;
+  final ValueChanged<MultiViewPreset> onApplyPreset;
+  final ValueChanged<String>? onPromoteNotify;
+
+  @override
+  State<_MultiViewPresetsSheet> createState() => _MultiViewPresetsSheetState();
+}
+
+class _MultiViewPresetsSheetState extends State<_MultiViewPresetsSheet> {
+  late final TextEditingController _nameCtrl;
+  late List<MultiViewPreset> _presets;
+
+  @override
+  void initState() {
+    super.initState();
+    _presets = [...widget.initialPreferences.multiViewPresets];
+    _nameCtrl = TextEditingController(text: '导播组合 ${_presets.length + 1}');
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final curSlots = widget.controller.slots;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          12,
+          0,
+          12,
+          MediaQuery.viewInsetsOf(context).bottom + 12,
+        ),
+        child: PrismOpticalSurface(
+          color: const Color(0xFF14141A),
+          radius: PrismTheme.sheetRadius,
+          elevatedShadow: true,
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '导播台组合预设',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  if (curSlots.isNotEmpty &&
+                      widget.onUiPreferencesChanged != null) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _nameCtrl,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                            ),
+                            decoration: InputDecoration(
+                              hintText: '输入预设名称（如：LPL 多视角）',
+                              hintStyle: const TextStyle(
+                                color: Colors.white54,
+                                fontSize: 12,
+                              ),
+                              filled: true,
+                              fillColor: Colors.white.withValues(alpha: 0.08),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(14),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ExpressivePressable(
+                          onTap: () {
+                            final name = _nameCtrl.text.trim().isEmpty
+                                ? '导播组合'
+                                : _nameCtrl.text.trim();
+                            final preset = MultiViewPreset(
+                              name: name,
+                              slots: [
+                                for (final s in curSlots)
+                                  MultiViewSlotPreset(
+                                    platformId: s.platformId,
+                                    roomId: s.roomId,
+                                    title: s.title,
+                                    creatorName: s.creatorName,
+                                    coverUrl: s.coverUrl,
+                                    streamUrl: s.streamUrl,
+                                  ),
+                              ],
+                            );
+                            final updated = [
+                              preset,
+                              ..._presets.where((p) => p.name != name),
+                            ];
+                            widget.onUiPreferencesChanged!(
+                              widget.initialPreferences.copyWith(
+                                multiViewPresets: updated,
+                              ),
+                            );
+                            Navigator.of(context).pop();
+                            widget.onPromoteNotify?.call(
+                              '已保存导播预设：$name（${curSlots.length} 机位）',
+                            );
+                          },
+                          child: Container(
+                            height: 42,
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: const Text(
+                              '保存当前',
+                              style: TextStyle(
+                                color: Colors.black,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+                  if (_presets.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        '暂无已保存的导播预设。配好同屏机位后可一键保存以便下次秒开。',
+                        style: TextStyle(color: Colors.white60, fontSize: 12.5),
+                      ),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 240),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: _presets.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        itemBuilder: (_, idx) {
+                          final pItem = _presets[idx];
+                          return Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () {
+                                      Navigator.of(context).pop();
+                                      widget.onApplyPreset(pItem);
+                                    },
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          pItem.name,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '${pItem.slots.length} 路机位 · ${pItem.slots.map((s) => s.creatorName).join(" / ")}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: Colors.white60,
+                                            fontSize: 11.5,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                if (widget.onUiPreferencesChanged != null)
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(
+                                      Icons.delete_outline_rounded,
+                                      color: Colors.white60,
+                                      size: 18,
+                                    ),
+                                    onPressed: () {
+                                      final next = [..._presets]..removeAt(idx);
+                                      setState(() => _presets = next);
+                                      widget.onUiPreferencesChanged!(
+                                        widget.initialPreferences.copyWith(
+                                          multiViewPresets: next,
+                                        ),
+                                      );
+                                    },
+                                  ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),

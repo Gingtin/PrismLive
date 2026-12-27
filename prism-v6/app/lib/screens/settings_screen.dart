@@ -310,110 +310,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _openPluginProbeDialog(PluginRecordDto plugin) async {
-    final p = PrismPalette.of(context);
-    final roomCtrl = TextEditingController(text: 'demo_room_1');
-    String? probeOutput;
-    bool probing = false;
-
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialog) => AlertDialog(
-          backgroundColor: p.sheet,
-          title: Text(
-            '沙盒探针 · ${plugin.name}',
-            style: TextStyle(color: p.textPrimary, fontSize: 16),
-          ),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: roomCtrl,
-                  style: TextStyle(color: p.textPrimary, fontSize: 13),
-                  decoration: InputDecoration(
-                    labelText: '测试房间号 (roomId)',
-                    labelStyle: TextStyle(color: p.textMuted, fontSize: 12),
-                  ),
-                ),
-                if (probing) ...[
-                  const SizedBox(height: 16),
-                  const Center(
-                    child: SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  ),
-                ] else if (probeOutput != null) ...[
-                  const SizedBox(height: 12),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: p.pillIdleBg,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: SelectableText(
-                      probeOutput!,
-                      style: TextStyle(
-                        color: p.textPrimary,
-                        fontSize: 11.5,
-                        fontFamily: 'monospace',
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: Text('关闭', style: TextStyle(color: p.textMuted)),
-            ),
-            TextButton(
-              onPressed: probing
-                  ? null
-                  : () async {
-                      final rid = roomCtrl.text.trim();
-                      if (rid.isEmpty) return;
-                      setDialog(() {
-                        probing = true;
-                        probeOutput = null;
-                      });
-                      try {
-                        final res = await widget.client?.probePlugin(
-                          plugin.manifestJson,
-                          Uint8List.fromList(utf8.encode(plugin.scriptSource)),
-                          rid,
-                          allowUnsignedLocalDev: true,
-                          policy: widget.policy,
-                          isTvMode: widget.isTvMode,
-                          requestId: 'probe_${plugin.id}',
-                        );
-                        if (!ctx.mounted) return;
-                        setDialog(() {
-                          probing = false;
-                          probeOutput = res ?? '{}';
-                        });
-                      } on Object catch (e) {
-                        if (!ctx.mounted) return;
-                        setDialog(() {
-                          probing = false;
-                          probeOutput =
-                              '探针错误：${e is AppErrorDto ? e.detail : e}';
-                        });
-                      }
-                    },
-              child: Text('运行探针', style: TextStyle(color: p.textPrimary)),
-            ),
-          ],
-        ),
+      builder: (_) => _PluginProbeDialog(
+        plugin: plugin,
+        client: widget.client,
+        policy: widget.policy,
+        isTvMode: widget.isTvMode,
       ),
     );
-    roomCtrl.dispose();
   }
 
   void _openNetworkSheet() {
@@ -466,6 +371,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   policy: widget.policy,
                   isTvMode: widget.isTvMode,
                   onNotify: widget.onNotify,
+                  favoriteUrls: widget.uiPreferences.favoriteIptvUrls,
+                  onToggleFavoriteUrl: (streamUrl) {
+                    final cur = [...widget.uiPreferences.favoriteIptvUrls];
+                    final removed = cur.remove(streamUrl);
+                    if (!removed) cur.insert(0, streamUrl);
+                    widget.onUiPreferencesChanged?.call(
+                      widget.uiPreferences.copyWith(favoriteIptvUrls: cur),
+                    );
+                  },
                   onOpenChannel: (item) {
                     Navigator.of(ctx).pop();
                     widget.onOpenChannel?.call(item);
@@ -738,6 +652,9 @@ globalThis.getPlayResolution = (roomId) => {
         client: widget.client,
         policy: widget.policy,
         isTvMode: widget.isTvMode,
+        appFilesDir: widget.appFilesDir,
+        uiPreferences: widget.uiPreferences,
+        onUiPreferencesChanged: widget.onUiPreferencesChanged,
         onTriggerBackupImport: widget.onTriggerBackupImport,
         onFollowsChanged: widget.onFollowsChanged,
         onNotify: widget.onNotify,
@@ -1596,9 +1513,9 @@ globalThis.getPlayResolution = (roomId) => {
                   ),
                 ],
               ),
-              if (widget.policy.allowNsfw) ...[
-                const SizedBox(height: 12),
-                Divider(color: p.divider, height: 1),
+              const SizedBox(height: 12),
+              Divider(color: p.divider, height: 1),
+              if (widget.policy.allowNsfw)
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: Text(
@@ -1618,24 +1535,23 @@ globalThis.getPlayResolution = (roomId) => {
                     widget.policy.copyWith(blurNsfwThumbnails: v),
                   ),
                 ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    '模拟客厅电视安全锁',
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                    ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  '客厅大屏与电视安全锁 (TV 模式)',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
                   ),
-                  subtitle: Text(
-                    '开启后立即强制隐藏所有私密频道与订阅',
-                    style: TextStyle(color: p.textMuted, fontSize: 12),
-                  ),
-                  value: widget.isTvMode,
-                  onChanged: widget.onTvModePreviewChanged,
                 ),
-              ],
+                subtitle: Text(
+                  '放大焦点排版并强制隐藏所有私密频道与扩展源',
+                  style: TextStyle(color: p.textMuted, fontSize: 12),
+                ),
+                value: widget.isTvMode,
+                onChanged: widget.onTvModePreviewChanged,
+              ),
             ],
           ),
         ),
@@ -1990,7 +1906,14 @@ class _PassportSheetState extends State<_PassportSheet> {
               const SizedBox(height: 6),
               Text(
                 spec != null
-                    ? '登录页：${spec.loginUrl}\n会话 Cookie 仅经 AES-256-GCM 加密保存在本机保险箱。'
+                    ? [
+                        '登录页：${spec.loginUrl}',
+                        if (spec.cookieDomains.isNotEmpty)
+                          '适用域名：${spec.cookieDomains.join(", ")}',
+                        if (spec.requiredCookieNames.isNotEmpty)
+                          '核心必备字段：${spec.requiredCookieNames.join(" / ")}',
+                        '凭据经 XChaCha20-Poly1305 加密落盘，绝不上传云端。',
+                      ].join('\n')
                     : '该站点支持手动粘贴 Cookie 或导入 Netscape cookies.txt 并加密保存在本机。',
                 style: TextStyle(
                   color: p.textMuted,
@@ -2114,6 +2037,45 @@ class _PassportSheetState extends State<_PassportSheet> {
                 ),
               ),
               if (widget.hasStoredSession) ...[
+                const SizedBox(height: 8),
+                ExpressivePressable(
+                  onTap: () async {
+                    final c = widget.client;
+                    if (c == null) return;
+                    try {
+                      final st = await c.getAuthStatus(widget.platformId);
+                      final label = switch (st) {
+                        AuthSessionStatus.valid => '有效（凭据格式与加密校验通过）',
+                        AuthSessionStatus.expiringSoon => '即将过期（建议重新登录刷新）',
+                        AuthSessionStatus.expired => '已过期（请更新凭据）',
+                        AuthSessionStatus.missing => '未找到有效会话',
+                      };
+                      widget.onNotify?.call(
+                        '${widget.displayName} 通行证状态：$label',
+                      );
+                    } on Object catch (e) {
+                      widget.onNotify?.call('核验失败：$e');
+                    }
+                  },
+                  child: Container(
+                    height: 40,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.pillIdleBg,
+                      borderRadius: BorderRadius.circular(
+                        PrismTheme.pillRadius,
+                      ),
+                    ),
+                    child: Text(
+                      '核验本机通行证状态',
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 8),
                 ExpressivePressable(
                   onTap: () async {
@@ -2800,6 +2762,9 @@ class _BackupImportSheet extends StatefulWidget {
     required this.client,
     required this.policy,
     required this.isTvMode,
+    this.appFilesDir,
+    this.uiPreferences = const PrismUiPreferences(),
+    this.onUiPreferencesChanged,
     this.onTriggerBackupImport,
     this.onFollowsChanged,
     this.onNotify,
@@ -2808,6 +2773,9 @@ class _BackupImportSheet extends StatefulWidget {
   final PrismCoreClient? client;
   final ContentFilterPolicy policy;
   final bool isTvMode;
+  final String? appFilesDir;
+  final PrismUiPreferences uiPreferences;
+  final ValueChanged<PrismUiPreferences>? onUiPreferencesChanged;
   final VoidCallback? onTriggerBackupImport;
   final VoidCallback? onFollowsChanged;
   final ValueChanged<String>? onNotify;
@@ -2848,7 +2816,7 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
               _SheetHandle(color: p.textMuted),
               const SizedBox(height: 14),
               Text(
-                'v5 备份流式迁移',
+                '全量数据备份与 v5/v6 迁移',
                 style: TextStyle(
                   color: p.textPrimary,
                   fontSize: 17,
@@ -2857,7 +2825,7 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
               ),
               const SizedBox(height: 6),
               Text(
-                '支持粘贴 JSON 数组或 { "follows": [...] }，Rust 事务批量导入并实时推送顶栏进度流，完成后自动同步至首页关注。',
+                '支持一键导出全量 v6 备份包（关注 + 自定义分组 + IPTV 订阅 + 弹幕/导播预设），同时完全向后兼容导入 PureLive v5 备份 JSON。',
                 style: TextStyle(color: p.textMuted, fontSize: 12.5),
               ),
               const SizedBox(height: 12),
@@ -2888,8 +2856,9 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
                           widget.onTriggerBackupImport?.call();
                           return;
                         }
+                        final Object? parsed;
                         try {
-                          jsonDecode(raw);
+                          parsed = jsonDecode(raw);
                         } on FormatException {
                           widget.onNotify?.call('JSON 格式有误，请检查后重试');
                           return;
@@ -2898,15 +2867,41 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
                         final c = widget.client;
                         if (c == null) return;
                         try {
-                          final rep = await c.importV5FollowsChannel(
-                            raw,
-                            taskId:
-                                'import_${DateTime.now().millisecondsSinceEpoch}',
-                          );
-                          widget.onFollowsChanged?.call();
-                          widget.onNotify?.call(
-                            '导入完成：新增 ${rep.imported}，跳过 ${rep.skipped}',
-                          );
+                          final isFullBundle =
+                              parsed is Map &&
+                              (parsed.containsKey('bundle_version') ||
+                                  parsed.containsKey('spaces') ||
+                                  parsed.containsKey('iptv_subscriptions') ||
+                                  parsed.containsKey('client_preferences'));
+                          if (isFullBundle) {
+                            final summary = await c.importBackupBundleJson(
+                              raw,
+                              policy: widget.policy,
+                              isTvMode: widget.isTvMode,
+                            );
+                            if (summary.clientPreferences != null) {
+                              final restoredPrefs = PrismUiPreferences.fromJson(
+                                summary.clientPreferences!,
+                              );
+                              widget.onUiPreferencesChanged?.call(
+                                restoredPrefs,
+                              );
+                            }
+                            widget.onFollowsChanged?.call();
+                            widget.onNotify?.call(
+                              '全量恢复完成：关注 ${summary.followsImported} · 分组 ${summary.spacesImported} · IPTV ${summary.iptvImported}',
+                            );
+                          } else {
+                            final rep = await c.importV5FollowsChannel(
+                              raw,
+                              taskId:
+                                  'import_${DateTime.now().millisecondsSinceEpoch}',
+                            );
+                            widget.onFollowsChanged?.call();
+                            widget.onNotify?.call(
+                              '导入完成：新增 ${rep.imported}，跳过 ${rep.skipped}',
+                            );
+                          }
                         } on Object catch (e) {
                           widget.onNotify?.call('导入失败：$e');
                         }
@@ -2937,14 +2932,30 @@ class _BackupImportSheetState extends State<_BackupImportSheet> {
                       final c = widget.client;
                       if (c == null) return;
                       try {
-                        final jsonStr = await c.exportFollowsJson(
+                        final jsonStr = await c.exportBackupBundleJson(
                           policy: widget.policy,
                           isTvMode: widget.isTvMode,
+                          clientPreferences: widget.uiPreferences.toJson(),
                         );
                         await Clipboard.setData(ClipboardData(text: jsonStr));
+                        String savedHint = '';
+                        final dir = widget.appFilesDir;
+                        if (dir != null && dir.trim().isNotEmpty) {
+                          try {
+                            final outFile = File(
+                              '$dir${Platform.pathSeparator}prism_backup_v6.json',
+                            );
+                            await outFile.writeAsString(jsonStr, flush: true);
+                            savedHint = '（并已写入本机 prism_backup_v6.json）';
+                          } on Object {
+                            // Clipboard copy already succeeded.
+                          }
+                        }
                         if (!context.mounted) return;
                         Navigator.of(context).pop();
-                        widget.onNotify?.call('已导出关注列表 JSON 到剪贴板');
+                        widget.onNotify?.call(
+                          '已导出全量 v6 备份 JSON 到剪贴板$savedHint',
+                        );
                       } on Object catch (e) {
                         widget.onNotify?.call('导出失败：$e');
                       }
@@ -3062,6 +3073,119 @@ class _PassportRow extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _PluginProbeDialog extends StatefulWidget {
+  const _PluginProbeDialog({
+    required this.plugin,
+    required this.client,
+    required this.policy,
+    required this.isTvMode,
+  });
+
+  final PluginRecordDto plugin;
+  final PrismCoreClient? client;
+  final ContentFilterPolicy policy;
+  final bool isTvMode;
+
+  @override
+  State<_PluginProbeDialog> createState() => _PluginProbeDialogState();
+}
+
+class _PluginProbeDialogState extends State<_PluginProbeDialog> {
+  final TextEditingController _roomCtrl = TextEditingController(
+    text: 'demo_room_1',
+  );
+  String? _probeOutput;
+  bool _probing = false;
+
+  @override
+  void dispose() {
+    _roomCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PrismPalette.of(context);
+    return AlertDialog(
+      backgroundColor: p.sheet,
+      title: Text(
+        '沙盒探针 · ${widget.plugin.name}',
+        style: TextStyle(color: p.textPrimary, fontSize: 16),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _roomCtrl,
+              style: TextStyle(color: p.textPrimary, fontSize: 13),
+              decoration: InputDecoration(
+                labelText: '测试房间号',
+                labelStyle: TextStyle(color: p.textMuted, fontSize: 12),
+              ),
+            ),
+            if (_probeOutput != null) ...[
+              const SizedBox(height: 12),
+              SelectableText(
+                _probeOutput!,
+                style: TextStyle(
+                  color: p.textMuted,
+                  fontSize: 11.5,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text('关闭', style: TextStyle(color: p.textMuted)),
+        ),
+        TextButton(
+          onPressed: _probing
+              ? null
+              : () async {
+                  final rid = _roomCtrl.text.trim();
+                  if (rid.isEmpty) return;
+                  setState(() {
+                    _probing = true;
+                    _probeOutput = null;
+                  });
+                  try {
+                    final res = await widget.client?.probePlugin(
+                      widget.plugin.manifestJson,
+                      Uint8List.fromList(
+                        utf8.encode(widget.plugin.scriptSource),
+                      ),
+                      rid,
+                      allowUnsignedLocalDev: true,
+                      policy: widget.policy,
+                      isTvMode: widget.isTvMode,
+                      requestId: 'probe_${widget.plugin.id}',
+                    );
+                    if (!mounted) return;
+                    setState(() {
+                      _probing = false;
+                      _probeOutput = res ?? '{}';
+                    });
+                  } on Object catch (e) {
+                    if (!mounted) return;
+                    setState(() {
+                      _probing = false;
+                      _probeOutput = '探针错误：${e is AppErrorDto ? e.detail : e}';
+                    });
+                  }
+                },
+          child: Text('运行探针', style: TextStyle(color: p.textPrimary)),
+        ),
+      ],
     );
   }
 }

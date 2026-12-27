@@ -87,9 +87,52 @@ impl From<TlsClientError> for PrismError {
     fn from(err: TlsClientError) -> Self {
         match err {
             TlsClientError::SecurityPolicy(msg) => PrismError::SecurityPolicy(msg),
+            TlsClientError::InvalidProxy(msg) => {
+                PrismError::InvalidArgument(format!("invalid proxy URL: {msg}"))
+            }
             other => PrismError::Network(other.to_string()),
         }
     }
+}
+
+/// Validates and normalizes an outbound HTTP/HTTPS/SOCKS5 proxy URL, failing closed on malformed input.
+pub fn normalize_and_validate_proxy_url(raw: &str) -> Result<String, TlsClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TlsClientError::InvalidProxy(
+            "proxy URL cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(TlsClientError::InvalidProxy(
+            "proxy URL contains whitespace or control characters".to_string(),
+        ));
+    }
+    let normalized = if let Some((scheme, _)) = trimmed.split_once("://") {
+        let low = scheme.to_ascii_lowercase();
+        if !matches!(low.as_str(), "http" | "https" | "socks5" | "socks5h") {
+            return Err(TlsClientError::InvalidProxy(format!(
+                "unsupported proxy scheme `{scheme}` (expected http, https, socks5, or socks5h)"
+            )));
+        }
+        trimmed.to_string()
+    } else if trimmed.starts_with(':') || trimmed.contains('/') {
+        return Err(TlsClientError::InvalidProxy(format!(
+            "malformed proxy endpoint `{trimmed}`"
+        )));
+    } else {
+        format!("http://{trimmed}")
+    };
+
+    let parsed = reqwest::Url::parse(&normalized)
+        .map_err(|e| TlsClientError::InvalidProxy(format!("{e}")))?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(TlsClientError::InvalidProxy(
+            "proxy URL missing host".to_string(),
+        ));
+    }
+    let _ = Proxy::all(&normalized).map_err(|e| TlsClientError::InvalidProxy(e.to_string()))?;
+    Ok(normalized)
 }
 
 /// Full HTTP response preserving every `Set-Cookie` header value.
@@ -131,16 +174,54 @@ pub struct StealthTlsClient {
 }
 
 impl StealthTlsClient {
-    pub fn new(config: ProxyConfig) -> Result<Self, TlsClientError> {
+    pub fn new(mut config: ProxyConfig) -> Result<Self, TlsClientError> {
         let policy = config.outbound_policy;
         let api_default_client = Self::build_client(None, true, policy)?;
         let stream_default_client = Self::build_client(None, false, policy)?;
 
+        let mut api_proxies = HashMap::new();
+        let mut stream_proxies = HashMap::new();
+
+        if let Some(raw) = config
+            .default_proxy
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let norm = normalize_and_validate_proxy_url(&raw)?;
+            api_proxies.insert(norm.clone(), Self::build_client(Some(&norm), true, policy)?);
+            stream_proxies.insert(
+                norm.clone(),
+                Self::build_client(Some(&norm), false, policy)?,
+            );
+            config.default_proxy = Some(norm);
+        }
+
+        let mut normalized_sites = HashMap::new();
+        for (site, raw) in &config.site_proxies {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_and_validate_proxy_url(trimmed)?;
+            if !api_proxies.contains_key(&norm) {
+                api_proxies.insert(norm.clone(), Self::build_client(Some(&norm), true, policy)?);
+            }
+            if !stream_proxies.contains_key(&norm) {
+                stream_proxies.insert(
+                    norm.clone(),
+                    Self::build_client(Some(&norm), false, policy)?,
+                );
+            }
+            normalized_sites.insert(site.clone(), norm);
+        }
+        config.site_proxies = normalized_sites;
+
         Ok(Self {
             api_default_client,
             stream_default_client,
-            api_proxy_clients: Arc::new(parking_lot::RwLock::new(HashMap::new())),
-            stream_proxy_clients: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            api_proxy_clients: Arc::new(parking_lot::RwLock::new(api_proxies)),
+            stream_proxy_clients: Arc::new(parking_lot::RwLock::new(stream_proxies)),
             config: Arc::new(parking_lot::RwLock::new(config)),
         })
     }
@@ -191,16 +272,8 @@ impl StealthTlsClient {
         }
 
         if let Some(proxy_str) = proxy_url {
-            if !proxy_str.is_empty() {
-                let normalized = if proxy_str.starts_with("socks5://")
-                    || proxy_str.starts_with("socks5h://")
-                    || proxy_str.starts_with("http://")
-                    || proxy_str.starts_with("https://")
-                {
-                    proxy_str.to_string()
-                } else {
-                    format!("http://{}", proxy_str)
-                };
+            if !proxy_str.trim().is_empty() {
+                let normalized = normalize_and_validate_proxy_url(proxy_str)?;
                 let proxy = Proxy::all(&normalized)
                     .map_err(|e| TlsClientError::InvalidProxy(e.to_string()))?;
                 builder = builder.proxy(proxy);
@@ -259,14 +332,14 @@ impl StealthTlsClient {
         req
     }
 
-    fn resolve_client(
+    fn try_resolve_client(
         &self,
         site: &str,
         mode: NetworkMode,
         default_client: &Client,
         cache: &parking_lot::RwLock<HashMap<String, Client>>,
         total_timeout: bool,
-    ) -> Client {
+    ) -> Result<Client, TlsClientError> {
         let (proxy_target, policy) = {
             let config = self.config.read();
             let target = match mode {
@@ -280,41 +353,40 @@ impl StealthTlsClient {
             (target, config.outbound_policy)
         };
 
-        let Some(proxy_url) = proxy_target.filter(|u| !u.is_empty()) else {
-            return default_client.clone();
+        let Some(proxy_url) = proxy_target.filter(|u| !u.trim().is_empty()) else {
+            return Ok(default_client.clone());
         };
 
-        // Fast-path read lock for cached proxy clients.
-        if let Some(existing) = cache.read().get(&proxy_url) {
-            return existing.clone();
+        let norm = normalize_and_validate_proxy_url(&proxy_url)?;
+        if let Some(existing) = cache.read().get(&norm) {
+            return Ok(existing.clone());
         }
 
-        let Ok(new_client) = Self::build_client(Some(&proxy_url), total_timeout, policy) else {
-            return default_client.clone();
-        };
-
+        let new_client = Self::build_client(Some(&norm), total_timeout, policy)?;
         let mut map = cache.write();
-        map.entry(proxy_url).or_insert(new_client).clone()
+        Ok(map.entry(norm).or_insert(new_client).clone())
     }
 
     pub fn get_client_for_site(&self, site: &str, mode: NetworkMode) -> Client {
-        self.resolve_client(
+        self.try_resolve_client(
             site,
             mode,
             &self.api_default_client,
             &self.api_proxy_clients,
             true,
         )
+        .unwrap_or_else(|_| self.api_default_client.clone())
     }
 
     pub fn get_stream_client_for_site(&self, site: &str, mode: NetworkMode) -> Client {
-        self.resolve_client(
+        self.try_resolve_client(
             site,
             mode,
             &self.stream_default_client,
             &self.stream_proxy_clients,
             false,
         )
+        .unwrap_or_else(|_| self.stream_default_client.clone())
     }
 
     pub async fn fetch_stream(
@@ -328,7 +400,13 @@ impl StealthTlsClient {
         validate_outbound_url_with_policy(url, policy)
             .map_err(|e| TlsClientError::SecurityPolicy(e.to_string()))?;
 
-        let client = self.get_stream_client_for_site(site, mode);
+        let client = self.try_resolve_client(
+            site,
+            mode,
+            &self.stream_default_client,
+            &self.stream_proxy_clients,
+            false,
+        )?;
         let req = Self::apply_headers(client.get(url), headers);
 
         let resp = req.send().await?;
@@ -349,7 +427,13 @@ impl StealthTlsClient {
         validate_outbound_url_with_policy(url, policy)
             .map_err(|e| TlsClientError::SecurityPolicy(e.to_string()))?;
 
-        let client = self.get_client_for_site(site, mode);
+        let client = self.try_resolve_client(
+            site,
+            mode,
+            &self.api_default_client,
+            &self.api_proxy_clients,
+            true,
+        )?;
         let mut req = Self::apply_headers(client.request(method, url), headers);
 
         if let Some(b) = body {
@@ -538,5 +622,34 @@ Connection: close\r\n\r\nok";
             decompress_body_if_needed(zl_bytes, Some("deflate")),
             Bytes::from_static(payload)
         );
+    }
+
+    #[test]
+    fn rejects_invalid_proxy_urls_fail_closed() {
+        for bad in [
+            "ftp://127.0.0.1:8080",
+            "://broken",
+            "http://",
+            "http://127.0.0.1:7890 with spaces",
+            "/unix/socket/path",
+        ] {
+            let res = StealthTlsClient::new(ProxyConfig {
+                default_proxy: Some(bad.to_string()),
+                ..ProxyConfig::default()
+            });
+            assert!(res.is_err(), "expected proxy `{bad}` to fail closed");
+        }
+        for good in [
+            "127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            "socks5://127.0.0.1:1080",
+            "socks5h://proxy.example.com:1080",
+        ] {
+            let res = StealthTlsClient::new(ProxyConfig {
+                default_proxy: Some(good.to_string()),
+                ..ProxyConfig::default()
+            });
+            assert!(res.is_ok(), "expected proxy `{good}` to validate");
+        }
     }
 }

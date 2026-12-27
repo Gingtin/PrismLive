@@ -8,8 +8,9 @@ pub mod session;
 pub mod vault;
 
 pub use db::{
-    FollowRecord, FollowSummary, FollowSummaryCache, IptvSubscriptionRecord, LruFollowSummaryCache,
-    NoopFollowSummaryCache, PluginRecord, PrismStore, WatchHistoryEntry,
+    BackupImportSummary, FollowRecord, FollowSummary, FollowSummaryCache, IptvSubscriptionRecord,
+    LruFollowSummaryCache, NoopFollowSummaryCache, PluginRecord, PrismStore, StoreBackupBundle,
+    WatchHistoryEntry,
 };
 pub use import_v5::{import_v5_follows_json, import_v5_follows_json_with_progress, ImportReport};
 pub use session::{

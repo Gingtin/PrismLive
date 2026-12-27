@@ -14,13 +14,14 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use url::Url;
 
 use crate::failover::{CdnLine, FailoverPool, DEFAULT_STALL_TIMEOUT_MS};
 use crate::remuxer::{FlvParser, TAG_TYPE_SCRIPT, TAG_TYPE_VIDEO};
-use crate::stream_tee::{RecordConfig, StreamTee};
+use crate::stream_tee::{FlvBootstrapHeaders, RecordConfig, StreamTee};
 use prism_net::tls_client::{NetworkMode, ProxyConfig, StealthTlsClient, TlsClientError};
 
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
@@ -66,6 +67,10 @@ pub struct RelaySessionStats {
     pub active_line_id: String,
     pub failover_count: u32,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub recording_active: bool,
+    #[serde(default)]
+    pub recording_error: Option<String>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -108,7 +113,10 @@ pub struct StreamSessionConfig {
 
 /// An active registered stream session
 struct ActiveSession {
-    config: StreamSessionConfig,
+    route_config: Arc<RwLock<StreamSessionConfig>>,
+    route_epoch: Arc<AtomicU64>,
+    route_notify: Arc<Notify>,
+    last_hls_epoch: Arc<AtomicU64>,
     tee: Arc<StreamTee>,
     failover: Arc<Mutex<FailoverPool>>,
     header_provider: Option<HeaderProvider>,
@@ -121,6 +129,7 @@ struct ActiveSession {
     failover_count: Arc<AtomicU32>,
     active_line_id: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
+    recording_error: Arc<Mutex<Option<String>>>,
     record_cancel: Option<CancellationToken>,
 }
 
@@ -298,6 +307,10 @@ fn extract_range_header<'a>(header_lines: &[&'a str]) -> Option<&'a str> {
 
 struct SessionContext {
     config: StreamSessionConfig,
+    route_config: Arc<RwLock<StreamSessionConfig>>,
+    route_epoch: Arc<AtomicU64>,
+    route_notify: Arc<Notify>,
+    last_hls_epoch: Arc<AtomicU64>,
     tee: Arc<StreamTee>,
     failover: Arc<Mutex<FailoverPool>>,
     header_provider: Option<HeaderProvider>,
@@ -470,7 +483,10 @@ impl LoopbackRelayEngine {
         let map = self.sessions.read();
         let mut ids: Vec<String> = map
             .iter()
-            .filter(|(_, s)| s.record_cancel.is_some() || s.tee.is_recording())
+            .filter(|(_, s)| {
+                s.recording_error.lock().is_none()
+                    && (s.record_cancel.is_some() || s.tee.is_recording())
+            })
             .map(|(id, _)| id.clone())
             .collect();
         ids.sort();
@@ -510,7 +526,10 @@ impl LoopbackRelayEngine {
         let failover = Arc::new(Mutex::new(build_failover_pool(&config)));
 
         let active = ActiveSession {
-            config,
+            route_config: Arc::new(RwLock::new(config)),
+            route_epoch: Arc::new(AtomicU64::new(1)),
+            route_notify: Arc::new(Notify::new()),
+            last_hls_epoch: Arc::new(AtomicU64::new(0)),
             tee,
             failover,
             header_provider,
@@ -523,11 +542,58 @@ impl LoopbackRelayEngine {
             failover_count: Arc::new(AtomicU32::new(0)),
             active_line_id: Arc::new(Mutex::new("primary".to_string())),
             last_error: Arc::new(Mutex::new(None)),
+            recording_error: Arc::new(Mutex::new(None)),
             record_cancel: None,
         };
 
         self.sessions.write().insert(session_id, active);
         format!("http://127.0.0.1:{}{}{}", self.port, path, token_suffix)
+    }
+
+    /// Atomically hot-swaps the upstream CDN URL / backup lines / headers for an active relay session
+    /// without dropping the local loopback socket or interrupting an active recording.
+    pub fn switch_upstream_route(
+        &self,
+        session_id: &str,
+        upstream_url: String,
+        backup_urls: Vec<String>,
+        headers: HashMap<String, String>,
+        expires_at_ms: Option<i64>,
+    ) -> bool {
+        if upstream_url.trim().is_empty() {
+            return false;
+        }
+        let switched = {
+            let map = self.sessions.read();
+            let Some(session) = map.get(session_id) else {
+                return false;
+            };
+            let new_pool = {
+                let mut cfg = session.route_config.write();
+                cfg.upstream_url = upstream_url;
+                cfg.backup_urls = backup_urls;
+                if !headers.is_empty() {
+                    cfg.headers = headers;
+                }
+                cfg.expires_at_ms = expires_at_ms;
+                build_failover_pool(&cfg)
+            };
+            *session.failover.lock() = new_pool;
+            *session.current_expires_at_ms.lock() = expires_at_ms;
+            *session.last_error.lock() = None;
+            session.route_epoch.fetch_add(1, Ordering::SeqCst);
+            session.route_notify.notify_waiters();
+            true
+        };
+        if switched {
+            self.emit_event(RelayEvent::Failover {
+                session_id: session_id.to_string(),
+                from_line_id: "active".to_string(),
+                to_line_id: "primary".to_string(),
+                reason: "route_hot_switch".to_string(),
+            });
+        }
+        switched
     }
 
     /// Returns lightweight telemetry for an active relay session.
@@ -539,6 +605,8 @@ impl LoopbackRelayEngine {
             active_line_id: s.active_line_id.lock().clone(),
             failover_count: s.failover_count.load(Ordering::Relaxed),
             last_error: s.last_error.lock().clone(),
+            recording_active: s.tee.is_recording(),
+            recording_error: s.recording_error.lock().clone(),
         };
         Some(stats)
     }
@@ -577,11 +645,12 @@ impl LoopbackRelayEngine {
         let started = {
             let mut map = self.sessions.write();
             if let Some(session) = map.get_mut(session_id) {
-                if session.record_cancel.is_some() {
+                if session.record_cancel.is_some() && session.tee.is_recording() {
                     return false; // Already recording
                 }
                 let cancel = CancellationToken::new();
                 session.record_cancel = Some(cancel.clone());
+                *session.recording_error.lock() = None;
 
                 let config = RecordConfig {
                     output_dir,
@@ -590,19 +659,47 @@ impl LoopbackRelayEngine {
                     max_slice_bytes,
                 };
 
-                if session.config.is_flv {
-                    session.tee.start_recording_preparsed(
+                let sid_owned = session_id.to_string();
+                let sessions_ref = Arc::clone(&self.sessions);
+                let rec_err_slot = Arc::clone(&session.recording_error);
+                let last_err_slot = Arc::clone(&session.last_error);
+                let hook_snapshot = self.event_hook.read().clone();
+                let on_err: crate::stream_tee::RecordErrorHook =
+                    Arc::new(move |err_msg: String| {
+                        *rec_err_slot.lock() = Some(err_msg.clone());
+                        *last_err_slot.lock() = Some(format!("recording error: {err_msg}"));
+                        if let Some(s) = sessions_ref.write().get_mut(&sid_owned) {
+                            s.record_cancel = None;
+                        }
+                        if let Some(ref cb) = hook_snapshot {
+                            cb(RelayEvent::RecordingChanged {
+                                session_id: sid_owned.clone(),
+                                active: false,
+                                message: format!("录制写入异常：{err_msg}"),
+                            });
+                        }
+                    });
+
+                let is_flv = session.route_config.read().is_flv;
+                if is_flv {
+                    session.tee.start_recording_preparsed_with_hook(
                         config,
-                        session.cached_header.lock().clone(),
-                        session.cached_metadata.lock().clone(),
-                        session.cached_video_seq.lock().clone(),
+                        FlvBootstrapHeaders {
+                            header: session.cached_header.lock().clone(),
+                            metadata: session.cached_metadata.lock().clone(),
+                            video_seq: session.cached_video_seq.lock().clone(),
+                        },
                         cancel,
                         &self.rt_handle,
+                        Some(on_err),
                     );
                 } else {
-                    session
-                        .tee
-                        .start_hls_recording(config, cancel, &self.rt_handle);
+                    session.tee.start_hls_recording_with_hook(
+                        config,
+                        cancel,
+                        &self.rt_handle,
+                        Some(on_err),
+                    );
                 }
                 true
             } else {
@@ -675,8 +772,13 @@ impl LoopbackRelayEngine {
     fn lookup_session_ctx(&self, session_id: &str) -> Option<SessionContext> {
         let map = self.sessions.read();
         let s = map.get(session_id)?;
+        let snapshot_cfg = s.route_config.read().clone();
         Some(SessionContext {
-            config: s.config.clone(),
+            config: snapshot_cfg,
+            route_config: s.route_config.clone(),
+            route_epoch: s.route_epoch.clone(),
+            route_notify: s.route_notify.clone(),
+            last_hls_epoch: s.last_hls_epoch.clone(),
             tee: s.tee.clone(),
             failover: s.failover.clone(),
             header_provider: s.header_provider.clone(),
@@ -1001,7 +1103,11 @@ impl LoopbackRelayEngine {
             let _ = stream.write_all(b"0\r\n\r\n").await;
         }
         if let Some(sb) = seg_buf.filter(|b| !b.is_empty()) {
-            ctx.tee.broadcast_hls_segment(sb.freeze(), 2000, false);
+            let cur_ep = ctx.route_epoch.load(Ordering::SeqCst);
+            let prev_ep = ctx.last_hls_epoch.swap(cur_ep, Ordering::SeqCst);
+            let discontinuity = prev_ep != 0 && prev_ep != cur_ep;
+            ctx.tee
+                .broadcast_hls_segment(sb.freeze(), 2000, discontinuity);
         }
         Ok(use_keep_alive)
     }
@@ -1014,36 +1120,44 @@ impl LoopbackRelayEngine {
         close_after: bool,
         range_header: Option<&str>,
     ) -> Result<bool, std::io::Error> {
-        let config = &ctx.config;
+        let mut active_config = ctx.route_config.read().clone();
+        let mut observed_epoch = ctx.route_epoch.load(Ordering::SeqCst);
         let tee = &ctx.tee;
         let failover = &ctx.failover;
-        let mut all_lines = Vec::with_capacity(1 + config.backup_urls.len());
-        all_lines.push(("primary".to_string(), config.upstream_url.clone()));
-        for (idx, url) in config.backup_urls.iter().enumerate() {
-            let trimmed = url.trim();
-            if !trimmed.is_empty() {
-                all_lines.push((format!("backup_{idx}"), trimmed.to_string()));
+        let build_lines = |cfg: &StreamSessionConfig| -> Vec<(String, String)> {
+            let mut lines = Vec::with_capacity(1 + cfg.backup_urls.len());
+            lines.push(("primary".to_string(), cfg.upstream_url.clone()));
+            for (idx, url) in cfg.backup_urls.iter().enumerate() {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    lines.push((format!("backup_{idx}"), trimmed.to_string()));
+                }
             }
-        }
+            lines
+        };
+        let mut all_lines = build_lines(&active_config);
 
         let stall_timeout = Duration::from_millis(
-            config
+            active_config
                 .stall_timeout_ms
                 .unwrap_or(DEFAULT_STALL_TIMEOUT_MS.max(0) as u64)
                 .max(50),
         );
-        let max_attempts = all_lines.len().saturating_add(1);
+        let mut max_attempts = all_lines.len().saturating_add(1);
+        let mut attempt_idx = 0usize;
         let mut tried_lines: HashSet<String> = HashSet::new();
         let mut headers_sent = false;
         let mut last_error_status: Option<(u16, String)> = None;
         let mut prev_failed_line: Option<(String, String)> = None;
-        let mut flv_parser = if config.is_flv {
+        let mut flv_parser = if active_config.is_flv {
             Some(FlvParser::new())
         } else {
             None
         };
 
-        for _attempt in 0..max_attempts {
+        while attempt_idx < max_attempts {
+            attempt_idx += 1;
+            let config = &active_config;
             let now_ms = now_epoch_ms();
             let chosen = {
                 let best = failover
@@ -1227,6 +1341,7 @@ impl LoopbackRelayEngine {
 
             let mut byte_stream = upstream_resp.bytes_stream();
             let mut should_failover = false;
+            let mut route_switched = false;
             let mut shutdown = false;
             let mut window_started = Instant::now();
             let mut window_bytes = 0u64;
@@ -1239,10 +1354,21 @@ impl LoopbackRelayEngine {
             );
 
             loop {
+                if ctx.route_epoch.load(Ordering::SeqCst) != observed_epoch {
+                    route_switched = true;
+                    break;
+                }
                 let next_res = tokio::select! {
                     _ = self.shutdown_token.cancelled() => {
                         shutdown = true;
                         break;
+                    }
+                    _ = ctx.route_notify.notified() => {
+                        if ctx.route_epoch.load(Ordering::SeqCst) != observed_epoch {
+                            route_switched = true;
+                            break;
+                        }
+                        continue;
                     }
                     item = tokio::time::timeout(stall_timeout, byte_stream.next()) => item,
                 };
@@ -1276,7 +1402,8 @@ impl LoopbackRelayEngine {
                         }
 
                         // If FLV, parse ONCE with bounded buffer, cache header/metadata/seq header
-                        // for preparsed recording, and emit normalized monotonic bytes.
+                        // for preparsed recording, split broadcast chunks cleanly at IDR keyframe
+                        // boundaries, and emit normalized monotonic bytes.
                         let out_bytes = if let Some(ref mut parser) = flv_parser {
                             if let Err(msg) = parser.push_checked(&chunk) {
                                 *ctx.last_error.lock() = Some(msg.to_string());
@@ -1284,26 +1411,54 @@ impl LoopbackRelayEngine {
                                 break;
                             }
                             let mut fixed_buf = bytes::BytesMut::new();
+                            let mut seg_buf = bytes::BytesMut::new();
+                            let mut seg_starts_kf = false;
+                            let mut seg_has_video = false;
                             if let Some(hdr) = parser.parse_header() {
                                 *ctx.cached_header.lock() = Some(hdr.clone());
                                 fixed_buf.extend_from_slice(&hdr);
+                                seg_buf.extend_from_slice(&hdr);
                             }
                             while let Some(tag) = parser.next_tag() {
+                                let is_video = tag.header.tag_type == TAG_TYPE_VIDEO;
+                                let is_seq = is_video && tag.is_sequence_header();
+                                let is_kf = is_video && !is_seq && tag.is_keyframe();
                                 let serialized = FlvParser::serialize_tag(&tag);
                                 if tag.header.tag_type == TAG_TYPE_SCRIPT {
                                     *ctx.cached_metadata.lock() = Some(serialized.clone());
-                                } else if tag.header.tag_type == TAG_TYPE_VIDEO
-                                    && tag.is_sequence_header()
-                                {
+                                } else if is_seq {
                                     *ctx.cached_video_seq.lock() = Some(serialized.clone());
                                 }
+                                if is_kf && !seg_buf.is_empty() {
+                                    tee.broadcast_flv_chunk(
+                                        seg_buf.split().freeze(),
+                                        seg_starts_kf,
+                                        seg_has_video,
+                                    );
+                                    seg_starts_kf = true;
+                                    seg_has_video = false;
+                                } else if seg_buf.is_empty() && is_kf {
+                                    seg_starts_kf = true;
+                                }
+                                if is_video && !is_seq {
+                                    seg_has_video = true;
+                                }
                                 fixed_buf.extend_from_slice(&serialized);
+                                seg_buf.extend_from_slice(&serialized);
+                            }
+                            if !seg_buf.is_empty() {
+                                tee.broadcast_flv_chunk(
+                                    seg_buf.freeze(),
+                                    seg_starts_kf,
+                                    seg_has_video,
+                                );
                             }
                             if fixed_buf.is_empty() {
                                 continue;
                             }
                             fixed_buf.freeze()
                         } else {
+                            tee.broadcast(chunk.clone());
                             chunk
                         };
 
@@ -1313,7 +1468,6 @@ impl LoopbackRelayEngine {
 
                         ctx.bytes_transferred
                             .fetch_add(out_bytes.len() as u64, Ordering::Relaxed);
-                        tee.broadcast(out_bytes.clone());
 
                         if write_chunk(stream, &out_bytes).await.is_err() {
                             return Ok(false); // Local client disconnected
@@ -1374,7 +1528,23 @@ impl LoopbackRelayEngine {
                 }
             }
 
-            if shutdown || !should_failover {
+            if shutdown {
+                break;
+            }
+            if route_switched {
+                observed_epoch = ctx.route_epoch.load(Ordering::SeqCst);
+                active_config = ctx.route_config.read().clone();
+                all_lines = build_lines(&active_config);
+                max_attempts = all_lines.len().saturating_add(1);
+                attempt_idx = 0;
+                tried_lines.clear();
+                prev_failed_line = None;
+                if let Some(ref mut parser) = flv_parser {
+                    parser.reset_for_failover();
+                }
+                continue;
+            }
+            if !should_failover {
                 break;
             }
             ctx.failover_count.fetch_add(1, Ordering::Relaxed);
@@ -2157,6 +2327,104 @@ mod tests {
         assert!(bs.ends_with(b"FASTOK"));
         assert_eq!(engine.session_stats("slow").unwrap().failover_count, 1);
 
+        engine.shutdown();
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_switch_upstream_route_hot_swaps_live_route_and_surfaces_record_io_error() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = upstream.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /line_b.m3u8 ") {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 15\r\nConnection: close\r\n\r\n#EXTM3U\n#LINEB\n",
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 15\r\nConnection: close\r\n\r\n#EXTM3U\n#LINEA\n",
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::<RelayEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let engine =
+            LoopbackRelayEngine::start(test_proxy_config(), tokio::runtime::Handle::current())
+                .await
+                .unwrap();
+        engine.set_event_hook(Some(Arc::new(move |ev| {
+            events_cb.lock().push(ev);
+        })));
+
+        engine.register_session(StreamSessionConfig {
+            session_id: "hotswap".to_string(),
+            upstream_url: format!("http://127.0.0.1:{up_port}/line_a.m3u8"),
+            site: "test".to_string(),
+            network_mode: NetworkMode::Direct,
+            headers: HashMap::new(),
+            is_flv: false,
+            auth_token: None,
+            backup_urls: vec![],
+            stall_timeout_ms: None,
+            min_bitrate_bps: None,
+            expires_at_ms: None,
+            lease_lead_ms: None,
+        });
+
+        let (h1, b1) = read_http_response(engine.port(), "/stream/hotswap").await;
+        assert!(h1.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(b1, b"#EXTM3U\n#LINEA\n");
+        assert_eq!(
+            engine.session_stats("hotswap").unwrap().active_line_id,
+            "primary"
+        );
+
+        // Hot-switch route without dropping session!
+        assert!(engine.switch_upstream_route(
+            "hotswap",
+            format!("http://127.0.0.1:{up_port}/line_b.m3u8"),
+            vec![],
+            HashMap::new(),
+            None,
+        ));
+        let (h2, b2) = read_http_response(engine.port(), "/stream/hotswap").await;
+        assert!(h2.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(b2, b"#EXTM3U\n#LINEB\n");
+        assert!(events.lock().iter().any(|ev| matches!(
+            ev,
+            RelayEvent::Failover { session_id, reason, .. }
+                if session_id == "hotswap" && reason == "route_hot_switch"
+        )));
+
+        // Trigger disk blocker recording error and verify RelaySessionStats.recording_error surfaces it
+        let tmp_dir =
+            std::env::temp_dir().join(format!("prism_relay_rec_err_{}", std::process::id()));
+        let blocker = tmp_dir.join("blocker_file");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(&blocker, b"x").unwrap();
+
+        assert!(engine.start_record("hotswap", blocker, "rec_fail".to_string(), 60, 0));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st = engine.session_stats("hotswap").unwrap();
+        assert!(!st.recording_active);
+        assert!(st.recording_error.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(events.lock().iter().any(|ev| matches!(
+            ev,
+            RelayEvent::RecordingChanged { session_id, active: false, .. } if session_id == "hotswap"
+        )));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         engine.shutdown();
         srv.await.unwrap();
     }

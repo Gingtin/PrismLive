@@ -796,19 +796,32 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
     Navigator.of(context)
         .push(
           MaterialPageRoute<void>(
-            builder: (ctx) => ChannelsScreen(
-              client: _client,
-              policy: _policy,
-              isTvMode: _isTvMode,
-              onOpenChannel: (item) {
-                Navigator.of(ctx).pop();
-                _openRoom(item);
-              },
-              onOpenSettings: () {
-                Navigator.of(ctx).pop();
-                _selectTab(2);
-              },
-              onNotify: _showNotice,
+            builder: (ctx) => StatefulBuilder(
+              builder: (ctx, setRouteState) => ChannelsScreen(
+                client: _client,
+                policy: _policy,
+                isTvMode: _isTvMode,
+                favoriteUrls: widget.uiPreferences.favoriteIptvUrls,
+                onToggleFavoriteUrl: (streamUrl) {
+                  final cur = [...widget.uiPreferences.favoriteIptvUrls];
+                  final removed = cur.remove(streamUrl);
+                  if (!removed) cur.insert(0, streamUrl);
+                  widget.onUiPreferencesChanged?.call(
+                    widget.uiPreferences.copyWith(favoriteIptvUrls: cur),
+                  );
+                  setRouteState(() {});
+                  _showNotice(removed ? '已移出常看收藏' : '已加入 ★ 收藏频道');
+                },
+                onOpenChannel: (item) {
+                  Navigator.of(ctx).pop();
+                  _openRoom(item);
+                },
+                onOpenSettings: () {
+                  Navigator.of(ctx).pop();
+                  _selectTab(2);
+                },
+                onNotify: _showNotice,
+              ),
             ),
           ),
         )
@@ -1072,10 +1085,18 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
     _showNotice('画面已收起至灵动声画条');
   }
 
+  final Map<String, int> _followMutationSeq = {};
+
   void _toggleFollow(LiveCardItem target) {
     final key = _cardKey(target);
-    final prevFollowed = target.isFollowed;
+    final currentInFeed = _feed.cast<LiveCardItem?>().firstWhere(
+      (e) => e != null && _cardKey(e) == key,
+      orElse: () => null,
+    );
+    final prevFollowed = currentInFeed?.isFollowed ?? target.isFollowed;
     final nowFollowed = !prevFollowed;
+    final seq = (_followMutationSeq[key] ?? 0) + 1;
+    _followMutationSeq[key] = seq;
 
     void applyState(bool followed) {
       if (!mounted) return;
@@ -1121,10 +1142,12 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
 
     fut
         .then((_) {
+          if (_followMutationSeq[key] != seq) return;
           _bumpVaultRevision();
           _showNotice(nowFollowed ? '已关注 ${target.creatorName}' : '已取消关注');
         })
         .catchError((Object e) {
+          if (_followMutationSeq[key] != seq) return;
           applyState(prevFollowed);
           _showNotice('操作失败已回滚：$e');
         });
@@ -1501,271 +1524,341 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
       child: LayoutBuilder(
         builder: (context, rootConstraints) {
           final useSideRail = rootConstraints.maxWidth >= 600;
-          return Scaffold(
-            backgroundColor: p.canvas,
-            body: Stack(
-              children: [
-                // Main responsive layout
-                Row(
+          bool textInputFocused() {
+            final focus = FocusManager.instance.primaryFocus;
+            final ctx = focus?.context;
+            if (ctx == null) return false;
+            return ctx.widget is EditableText ||
+                ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+          }
+
+          return CallbackShortcuts(
+            bindings: <ShortcutActivator, VoidCallback>{
+              const SingleActivator(LogicalKeyboardKey.digit1): () {
+                if (!_stageOpen && !textInputFocused()) _selectTab(0);
+              },
+              const SingleActivator(LogicalKeyboardKey.digit2): () {
+                if (!_stageOpen && !textInputFocused()) _selectTab(1);
+              },
+              const SingleActivator(LogicalKeyboardKey.digit3): () {
+                if (!_stageOpen && !textInputFocused()) _selectTab(2);
+              },
+              const SingleActivator(LogicalKeyboardKey.slash): () {
+                if (!_stageOpen && !textInputFocused()) _openOmniSearchSheet();
+              },
+            },
+            child: Focus(
+              autofocus: true,
+              child: Scaffold(
+                backgroundColor: p.canvas,
+                body: Stack(
                   children: [
-                    if (useSideRail && !_stageOpen) _buildSideRail(context, p),
-                    Expanded(
-                      child: IndexedStack(
-                        index: _selectedTab,
-                        children: [
-                          _buildHomeView(context, p, isWide: useSideRail),
-                          DiscoverScreen(
-                            client: _client,
-                            includePrivate: _policy.allowNsfw && !_isTvMode,
-                            isTvMode: _isTvMode,
-                            vaultRevision: _vaultRevision,
-                            rooms: _policyAllowedFeed,
-                            followedKeys: _feed
-                                .where((e) => e.isFollowed)
-                                .map(_cardKey)
-                                .toSet(),
-                            animateArtwork: widget.animateArtwork,
-                            onOpenRoom: _openRoom,
-                            onToggleFollow: _toggleFollow,
-                            onSelectDomain: (dom) {
-                              final matches = _policyAllowedFeed
-                                  .where((r) => r.domain == dom)
-                                  .toList();
-                              if (matches.isNotEmpty) {
-                                _openRoom(matches.first);
-                              } else {
-                                _showNotice('当前列表暂无该品类在播房间，可在漫游列表切换站点探索');
-                              }
-                            },
-                            onNotify: _showNotice,
-                            onOpenPassport: (plat) {
-                              _selectTab(2);
-                              _showNotice('请在「片库 → 站点通行证」完成 $plat 登录');
-                            },
-                          ),
-                          SettingsScreen(
-                            client: _client,
-                            coreVersion: widget.coreVersion,
-                            appFilesDir: widget.appFilesDir,
-                            nativeConnected: widget.nativeConnected,
-                            vaultRevision: _vaultRevision,
-                            policy: _policy,
-                            isTvMode: _isTvMode,
-                            themeMode: widget.themeMode,
-                            aesthetic: widget.aesthetic,
-                            uiPreferences: widget.uiPreferences,
-                            onUiPreferencesChanged:
-                                widget.onUiPreferencesChanged,
-                            activeRecordings: _activeRecordings,
-                            onThemeModeChanged: widget.onThemeModeChanged,
-                            onAestheticChanged: widget.onAestheticChanged,
-                            onPolicyChanged: (next) {
-                              setState(() {
-                                _policy = next;
-                                _vaultRevision++;
-                                if (!next.allowNsfw &&
-                                    _selectedSpaceId == 'private') {
-                                  _selectedSpaceId = 'all';
-                                }
-                              });
-                              unawaited(_client.setContentFilterPolicy(next));
-                              unawaited(
-                                _client.loadPluginsFromStore(
-                                  policy: next,
-                                  isTvMode: _isTvMode,
-                                ),
-                              );
-                              if (!_usePreviewSeed) {
-                                unawaited(_hydrateFromBackend(isRefresh: true));
-                              }
-                            },
-                            onTvModePreviewChanged: (v) {
-                              setState(() {
-                                _isTvMode = v;
-                                _vaultRevision++;
-                              });
-                              widget.onUiPreferencesChanged?.call(
-                                widget.uiPreferences.copyWith(isTvMode: v),
-                              );
-                              unawaited(
-                                _client.loadPluginsFromStore(
-                                  policy: _policy,
-                                  isTvMode: v,
-                                ),
-                              );
-                            },
-                            onOpenChannel: _openRoom,
-                            onTriggerBackupImport: () =>
-                                unawaited(_probeFollowedRooms()),
-                            onFollowsChanged: () {
-                              _bumpVaultRevision();
-                              unawaited(_hydrateFromBackend(isRefresh: true));
-                            },
-                            onRecordingsChanged: () {
-                              _bumpVaultRevision();
-                              unawaited(_refreshRecordings());
-                            },
-                            onNotify: _showNotice,
-                            onProxyPresetChanged: (preset, proxyUrl) {
-                              unawaited(_client.setNetworkProxy(proxyUrl));
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-
-                // Top 2px streaming progress hairline
-                if (_probeProgress > 0)
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: SafeArea(
-                      bottom: false,
-                      child: SizedBox(
-                        height: 2,
-                        child: LinearProgressIndicator(
-                          value: _probeProgress,
-                          backgroundColor: Colors.transparent,
-                          valueColor: AlwaysStoppedAnimation(p.liveRed),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                // Soft bottom fade scrim beneath floating dock so scrolled text settles cleanly
-                if (!useSideRail && !_stageOpen)
-                  Positioned(
-                    key: const ValueKey<String>('dock_bottom_scrim'),
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: 158,
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              p.canvas.withValues(alpha: 0.0),
-                              p.canvas.withValues(alpha: 0.72),
-                              p.canvas.withValues(alpha: 0.96),
+                    // Main responsive layout
+                    Row(
+                      children: [
+                        if (useSideRail && !_stageOpen)
+                          _buildSideRail(context, p),
+                        Expanded(
+                          child: IndexedStack(
+                            index: _selectedTab,
+                            children: [
+                              _buildHomeView(context, p, isWide: useSideRail),
+                              DiscoverScreen(
+                                client: _client,
+                                includePrivate: _policy.allowNsfw && !_isTvMode,
+                                isTvMode: _isTvMode,
+                                vaultRevision: _vaultRevision,
+                                rooms: _policyAllowedFeed,
+                                followedKeys: _feed
+                                    .where((e) => e.isFollowed)
+                                    .map(_cardKey)
+                                    .toSet(),
+                                animateArtwork: widget.animateArtwork,
+                                onOpenRoom: _openRoom,
+                                onToggleFollow: _toggleFollow,
+                                onSelectDomain: (dom) {
+                                  final matches = _policyAllowedFeed
+                                      .where((r) => r.domain == dom)
+                                      .toList();
+                                  if (matches.isNotEmpty) {
+                                    _openRoom(matches.first);
+                                  } else {
+                                    _showNotice('当前列表暂无该品类在播房间，可在漫游列表切换站点探索');
+                                  }
+                                },
+                                onNotify: _showNotice,
+                                onOpenPassport: (plat) {
+                                  _selectTab(2);
+                                  _showNotice('请在「片库 → 站点通行证」完成 $plat 登录');
+                                },
+                              ),
+                              SettingsScreen(
+                                client: _client,
+                                coreVersion: widget.coreVersion,
+                                appFilesDir: widget.appFilesDir,
+                                nativeConnected: widget.nativeConnected,
+                                vaultRevision: _vaultRevision,
+                                policy: _policy,
+                                isTvMode: _isTvMode,
+                                themeMode: widget.themeMode,
+                                aesthetic: widget.aesthetic,
+                                uiPreferences: widget.uiPreferences,
+                                onUiPreferencesChanged:
+                                    widget.onUiPreferencesChanged,
+                                activeRecordings: _activeRecordings,
+                                onThemeModeChanged: widget.onThemeModeChanged,
+                                onAestheticChanged: widget.onAestheticChanged,
+                                onPolicyChanged: (next) {
+                                  setState(() {
+                                    _policy = next;
+                                    _vaultRevision++;
+                                    if (!next.allowNsfw &&
+                                        _selectedSpaceId == 'private') {
+                                      _selectedSpaceId = 'all';
+                                    }
+                                  });
+                                  unawaited(
+                                    _client.setContentFilterPolicy(next),
+                                  );
+                                  unawaited(
+                                    _client.loadPluginsFromStore(
+                                      policy: next,
+                                      isTvMode: _isTvMode,
+                                    ),
+                                  );
+                                  if (!_usePreviewSeed) {
+                                    unawaited(
+                                      _hydrateFromBackend(isRefresh: true),
+                                    );
+                                  }
+                                },
+                                onTvModePreviewChanged: (v) {
+                                  final nextPolicy = v
+                                      ? _policy.copyWith(tvSafeLock: true)
+                                      : _policy;
+                                  setState(() {
+                                    _isTvMode = v;
+                                    _policy = nextPolicy;
+                                    _vaultRevision++;
+                                    if (v && _selectedSpaceId == 'private') {
+                                      _selectedSpaceId = 'all';
+                                    }
+                                  });
+                                  widget.onUiPreferencesChanged?.call(
+                                    widget.uiPreferences.copyWith(isTvMode: v),
+                                  );
+                                  unawaited(
+                                    _client.setContentFilterPolicy(nextPolicy),
+                                  );
+                                  unawaited(
+                                    _client.loadPluginsFromStore(
+                                      policy: nextPolicy,
+                                      isTvMode: v,
+                                    ),
+                                  );
+                                  if (!_usePreviewSeed) {
+                                    unawaited(
+                                      _hydrateFromBackend(isRefresh: true),
+                                    );
+                                  }
+                                },
+                                onOpenChannel: _openRoom,
+                                onTriggerBackupImport: () =>
+                                    unawaited(_probeFollowedRooms()),
+                                onFollowsChanged: () {
+                                  _bumpVaultRevision();
+                                  unawaited(
+                                    _hydrateFromBackend(isRefresh: true),
+                                  );
+                                },
+                                onRecordingsChanged: () {
+                                  _bumpVaultRevision();
+                                  unawaited(_refreshRecordings());
+                                },
+                                onNotify: _showNotice,
+                                onProxyPresetChanged: (preset, proxyUrl) {
+                                  unawaited(
+                                    _client
+                                        .setNetworkProxy(proxyUrl)
+                                        .then((_) {
+                                          _showNotice(
+                                            proxyUrl == null
+                                                ? '已切换为直连网络模式'
+                                                : '代理已生效：$proxyUrl',
+                                          );
+                                        })
+                                        .catchError((Object err) {
+                                          final detail = err is AppErrorDto
+                                              ? err.detail
+                                              : '$err';
+                                          _showNotice(
+                                            '代理地址无效（已拒绝静默直连）：$detail',
+                                          );
+                                        }),
+                                  );
+                                },
+                              ),
                             ],
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-
-                // Docked Dynamic-Island Live Capsule + 3+1 Optical Floating Dock (Mobile)
-                if (!useSideRail && !_stageOpen)
-                  Positioned(
-                    key: const ValueKey<String>('dock_floating_shell'),
-                    left: 14,
-                    right: 14,
-                    bottom: MediaQuery.paddingOf(context).bottom + 12,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (_miniVisible && _activeRoom != null) ...[
-                          _buildMiniPlayerWidget(_activeRoom!),
-                          const SizedBox(height: 10),
-                        ],
-                        _buildFloatingDock(p),
                       ],
                     ),
-                  ),
 
-                // Floating Dynamic-Island Live Capsule on Wide Foldable / Desktop layouts
-                if (useSideRail &&
-                    !_stageOpen &&
-                    _miniVisible &&
-                    _activeRoom != null)
-                  Positioned(
-                    right: 20,
-                    bottom: 20,
-                    width: 360,
-                    child: _buildMiniPlayerWidget(_activeRoom!),
-                  ),
-
-                // Immersive 3-Mode Live Stage Overlay (stable key so vertical swipe
-                // channel switching never unmounts PlayerScreen or resets PageView).
-                if (_hasActiveStage && _activeRoom != null)
-                  Positioned.fill(
-                    key: const ValueKey<String>('active_live_stage'),
-                    child: Offstage(
-                      offstage: !_stageOpen,
-                      child: TickerMode(
-                        enabled: _stageOpen,
-                        child: PlayerScreen(
-                          item: _activeRoom!,
-                          client: _client,
-                          appFilesDir: widget.appFilesDir,
-                          initialMode: _stageMode,
-                          queue: _policyAllowedFeed,
-                          multiViewController: _multiView,
-                          includePrivate: _policy.allowNsfw && !_isTvMode,
-                          isTvMode: _isTvMode,
-                          enablePreviewSeed: _usePreviewSeed,
-                          isCollapsed: !_stageOpen,
-                          audioOnly: _miniAudioOnly && !_stageOpen,
-                          autoStartRecording: _pendingAutoRecord,
-                          isBackgroundPaused: _miniPaused,
-                          animateArtwork: widget.animateArtwork,
-                          onCollapseToMiniPlayer: _collapseStage,
-                          onActiveRoomChanged: _handleStageRoomChanged,
-                          onRoomHydrated: _handleRoomHydrated,
-                          onToggleFollow: _toggleFollow,
-                          onRecordingChanged: () {
-                            _bumpVaultRevision();
-                            unawaited(_refreshRecordings());
-                          },
-                          onPlayAudioOnlyCollapse: _startAudioOnlySession,
-                          onNotify: _showNotice,
-                        ),
-                      ),
-                    ),
-                  ),
-
-                // Minimal Dynamic Top Notification Pill
-                if (_notice != null)
-                  Positioned(
-                    top:
-                        MediaQuery.paddingOf(context).top +
-                        (_stageOpen ? 58 : 52),
-                    left: 24,
-                    right: 24,
-                    child: IgnorePointer(
-                      child: Center(
-                        child: PrismOpticalSurface(
-                          color: p.isLight
-                              ? const Color(0xEB09090B)
-                              : const Color(0xEE181822),
-                          radius: PrismTheme.pillRadius,
-                          borderColor: Colors.white.withValues(alpha: 0.16),
-                          elevatedShadow: true,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 8,
-                          ),
-                          child: Text(
-                            _notice!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
+                    // Top 2px streaming progress hairline
+                    if (_probeProgress > 0)
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: SafeArea(
+                          bottom: false,
+                          child: SizedBox(
+                            height: 2,
+                            child: LinearProgressIndicator(
+                              value: _probeProgress,
+                              backgroundColor: Colors.transparent,
+                              valueColor: AlwaysStoppedAnimation(p.liveRed),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-              ],
+
+                    // Soft bottom fade scrim beneath floating dock so scrolled text settles cleanly
+                    if (!useSideRail && !_stageOpen)
+                      Positioned(
+                        key: const ValueKey<String>('dock_bottom_scrim'),
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: 158,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  p.canvas.withValues(alpha: 0.0),
+                                  p.canvas.withValues(alpha: 0.72),
+                                  p.canvas.withValues(alpha: 0.96),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+
+                    // Docked Dynamic-Island Live Capsule + 3+1 Optical Floating Dock (Mobile)
+                    if (!useSideRail && !_stageOpen)
+                      Positioned(
+                        key: const ValueKey<String>('dock_floating_shell'),
+                        left: 14,
+                        right: 14,
+                        bottom: MediaQuery.paddingOf(context).bottom + 12,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_miniVisible && _activeRoom != null) ...[
+                              _buildMiniPlayerWidget(_activeRoom!),
+                              const SizedBox(height: 10),
+                            ],
+                            _buildFloatingDock(p),
+                          ],
+                        ),
+                      ),
+
+                    // Floating Dynamic-Island Live Capsule on Wide Foldable / Desktop layouts
+                    if (useSideRail &&
+                        !_stageOpen &&
+                        _miniVisible &&
+                        _activeRoom != null)
+                      Positioned(
+                        right: 20,
+                        bottom: 20,
+                        width: 360,
+                        child: _buildMiniPlayerWidget(_activeRoom!),
+                      ),
+
+                    // Immersive 3-Mode Live Stage Overlay (stable key so vertical swipe
+                    // channel switching never unmounts PlayerScreen or resets PageView).
+                    if (_hasActiveStage && _activeRoom != null)
+                      Positioned.fill(
+                        key: const ValueKey<String>('active_live_stage'),
+                        child: Offstage(
+                          offstage: !_stageOpen,
+                          child: TickerMode(
+                            enabled: _stageOpen,
+                            child: PlayerScreen(
+                              item: _activeRoom!,
+                              client: _client,
+                              appFilesDir: widget.appFilesDir,
+                              initialMode: _stageMode,
+                              queue: _policyAllowedFeed,
+                              multiViewController: _multiView,
+                              includePrivate: _policy.allowNsfw && !_isTvMode,
+                              isTvMode: _isTvMode,
+                              enablePreviewSeed: _usePreviewSeed,
+                              isCollapsed: !_stageOpen,
+                              audioOnly: _miniAudioOnly && !_stageOpen,
+                              autoStartRecording: _pendingAutoRecord,
+                              isBackgroundPaused: _miniPaused,
+                              uiPreferences: widget.uiPreferences,
+                              onUiPreferencesChanged:
+                                  widget.onUiPreferencesChanged,
+                              animateArtwork: widget.animateArtwork,
+                              onCollapseToMiniPlayer: _collapseStage,
+                              onActiveRoomChanged: _handleStageRoomChanged,
+                              onRoomHydrated: _handleRoomHydrated,
+                              onToggleFollow: _toggleFollow,
+                              onRecordingChanged: () {
+                                _bumpVaultRevision();
+                                unawaited(_refreshRecordings());
+                              },
+                              onPlayAudioOnlyCollapse: _startAudioOnlySession,
+                              onNotify: _showNotice,
+                            ),
+                          ),
+                        ),
+                      ),
+
+                    // Minimal Dynamic Top Notification Pill
+                    if (_notice != null)
+                      Positioned(
+                        top:
+                            MediaQuery.paddingOf(context).top +
+                            (_stageOpen ? 58 : 52),
+                        left: 24,
+                        right: 24,
+                        child: IgnorePointer(
+                          child: Center(
+                            child: PrismOpticalSurface(
+                              color: p.isLight
+                                  ? const Color(0xEB09090B)
+                                  : const Color(0xEE181822),
+                              radius: PrismTheme.pillRadius,
+                              borderColor: Colors.white.withValues(alpha: 0.16),
+                              elevatedShadow: true,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 8,
+                              ),
+                              child: Text(
+                                _notice!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             ),
           );
         },
@@ -2237,8 +2330,10 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                       style: TextStyle(color: p.textMuted, fontSize: 12.5),
                     ),
                     const SizedBox(height: 14),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
                         ExpressivePressable(
                           onTap: () {
@@ -2298,6 +2393,83 @@ class _PrismShellState extends State<PrismShell> with WidgetsBindingObserver {
                             ),
                           ),
                         ),
+                        if (_selectedSpaceId == 'all') ...[
+                          ExpressivePressable(
+                            onTap: _pasteClipboardQuickOpen,
+                            child: Container(
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: p.pillIdleBg,
+                                borderRadius: BorderRadius.circular(
+                                  PrismTheme.pillRadius,
+                                ),
+                                border: Border.all(color: p.specularBorder),
+                              ),
+                              child: Text(
+                                '剪贴板直达',
+                                style: TextStyle(
+                                  color: p.textPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          ExpressivePressable(
+                            onTap: _openIptvChannelsScreen,
+                            child: Container(
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: p.pillIdleBg,
+                                borderRadius: BorderRadius.circular(
+                                  PrismTheme.pillRadius,
+                                ),
+                                border: Border.all(color: p.specularBorder),
+                              ),
+                              child: Text(
+                                '电视 M3U',
+                                style: TextStyle(
+                                  color: p.textPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          ExpressivePressable(
+                            onTap: () => _selectTab(2),
+                            child: Container(
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: p.pillIdleBg,
+                                borderRadius: BorderRadius.circular(
+                                  PrismTheme.pillRadius,
+                                ),
+                                border: Border.all(color: p.specularBorder),
+                              ),
+                              child: Text(
+                                '恢复备份',
+                                style: TextStyle(
+                                  color: p.textPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ],

@@ -188,21 +188,33 @@ impl SeventeenLiveAdapter {
     pub async fn fetch_play_resolution(
         &self,
         room_id: &str,
-        _quality_id: Option<&str>,
+        quality_id: Option<&str>,
         _cookie: Option<&str>,
     ) -> PrismResult<PlayResolution> {
         let (snap, tiers) = self.fetch_live_raw(room_id).await?;
-        let Some((q, lines)) = tiers.into_iter().next() else {
+        if tiers.is_empty() {
             return Err(PrismError::StreamUnavailable(format!(
                 "17live room `{}` is offline or locked",
                 snap.room_id
             )));
-        };
+        }
+        let qualities: Vec<PlayQuality> = tiers.iter().map(|(q, _)| q.clone()).collect();
+        let wanted = quality_id.map(str::trim).filter(|s| !s.is_empty());
+        let selected_idx = wanted
+            .and_then(|qid| {
+                tiers
+                    .iter()
+                    .position(|(q, _)| q.id.eq_ignore_ascii_case(qid))
+            })
+            .unwrap_or(0);
+        let (applied_q, lines) = tiers.into_iter().nth(selected_idx).ok_or_else(|| {
+            PrismError::StreamUnavailable("17live stream tier missing".to_string())
+        })?;
         Ok(PlayResolution {
             platform_id: "seventeenlive".to_string(),
             room_id: snap.room_id,
-            applied_quality_id: q.id.clone(),
-            qualities: vec![q],
+            applied_quality_id: applied_q.id,
+            qualities,
             lines,
         })
     }

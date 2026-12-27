@@ -56,7 +56,7 @@ void main() {
         expect(emptySearch.rooms, isEmpty);
         expect(emptySearch.hasMore, isFalse);
 
-        // 2. Policy + Spaces + Follows (with coverUrl/domain/aspect) + Export + History
+        // 2. Policy + Spaces + Follows + atomic space-delete orphan cleanup + v2 Backup Bundle
         const policy = ContentFilterPolicy(allowNsfw: true, tvSafeLock: true);
         expect((await client.setContentFilterPolicy(policy)).ok, isTrue);
         final loadedPolicy = await client.getContentFilterPolicy();
@@ -104,6 +104,42 @@ void main() {
           ], 'sp_test')).ok,
           isTrue,
         );
+
+        // Export & import lossless v6 backup bundle (including clientPreferences)
+        final bundleJson = await client.exportBackupBundleJson(
+          policy: policy,
+          clientPreferences: const {
+            'aesthetic': 'obsidianCinema',
+            'favoriteIptvUrls': ['https://iptv.example.com/1.m3u8'],
+          },
+        );
+        expect(bundleJson, contains('bundle_version'));
+        expect(bundleJson, contains('sp_test'));
+
+        // Deleting sp_test atomically clears customSpaceId on follows
+        expect((await client.deleteSpace('sp_test')).ok, isTrue);
+        final afterSpaceDel = await client.listFollowsSummaryPage(
+          limit: 20,
+          includePrivate: true,
+        );
+        expect(
+          afterSpaceDel.items
+              .firstWhere((f) => f.roomId == '21452505')
+              .customSpaceId,
+          isNull,
+        );
+
+        final restoredSummary = await client.importBackupBundleJson(
+          bundleJson,
+          policy: policy,
+        );
+        expect(restoredSummary.followsImported, greaterThanOrEqualTo(1));
+        expect(restoredSummary.spacesImported, greaterThanOrEqualTo(1));
+        expect(
+          restoredSummary.clientPreferences?['aesthetic'],
+          'obsidianCinema',
+        );
+
         final exported = await client.exportFollowsJson(policy: policy);
         expect(exported, contains('21452505'));
         expect((await client.removeFollow('bilibili', '21452505')).ok, isTrue);
@@ -150,7 +186,7 @@ void main() {
         expect((await client.deleteHistory('hist_ffi_1')).ok, isTrue);
         expect((await client.clearHistory()).ok, isTrue);
 
-        // 3. IPTV CRUD + M3U/XMLTV parsing + StrictSsrf rejection on M3U & EPG
+        // 3. IPTV CRUD + M3U header EPG extraction + StrictSsrf rejection
         expect(
           (await client.upsertIptvSubscription(
             IptvSubscriptionDto(
@@ -168,10 +204,16 @@ void main() {
         expect(savedSubs.first.epgUrl, 'https://example.com/epg.xml.gz');
         expect((await client.deleteIptvSubscription('iptv_1')).ok, isTrue);
 
-        final parsedChannels = await client.parseM3uFiltered(
-          '#EXTM3U\n#EXTINF:-1 tvg-id="c1" group-title="News",CCTV-1\nhttps://example.com/1.m3u8\n',
+        final parsedPlaylist = await client.parseM3uPlaylistFiltered(
+          '#EXTM3U x-tvg-url="https://epg1.example.com/a.xml.gz,https://epg2.example.com/b.xml"\n'
+          '#EXTINF:-1 tvg-id="c1" group-title="News",CCTV-1\nhttps://example.com/1.m3u8\n',
         );
-        expect(parsedChannels.length, 1);
+        expect(parsedPlaylist.channels.length, 1);
+        expect(parsedPlaylist.epgUrls, [
+          'https://epg1.example.com/a.xml.gz',
+          'https://epg2.example.com/b.xml',
+        ]);
+
         final epg = await client.parseXmltvNowNext(
           '<tv><programme start="20260408120000 +0000" stop="20260408130000 +0000" channel="c1"><title>NowShow</title></programme></tv>',
           'c1',
@@ -199,7 +241,7 @@ void main() {
         expect(sessions.any((s) => s.platformId == 'chzzk'), isTrue);
         expect(await client.deleteAuthSession('chzzk'), isTrue);
 
-        // 5. Loopback relay registration & proxy hot-swap + danmaku sender metadata
+        // 5. Loopback relay registration, hot route switch & fail-closed proxy validation
         final relayUrl = await client.registerRelaySession(
           sessionId: 'dart_ffi_test',
           upstreamUrl: 'https://cdn.example.com/live.flv',
@@ -209,6 +251,18 @@ void main() {
         );
         expect(relayUrl, contains('http://127.0.0.1:'));
         expect(relayUrl, contains('/stream/dart_ffi_test?token=tok-test'));
+        expect(
+          await client.switchRelayRoute(
+            sessionId: 'dart_ffi_test',
+            upstreamUrl: 'https://cdn2.example.com/live.flv',
+            backupUrls: const ['https://cdn3.example.com/live.flv'],
+          ),
+          isTrue,
+        );
+        await expectLater(
+          () => client.setNetworkProxy('ftp://bad-proxy-scheme:8888'),
+          throwsA(isA<AppErrorDto>()),
+        );
         expect((await client.setNetworkProxy(null)).ok, isTrue);
         expect(await client.relayUnregisterSession('dart_ffi_test'), isTrue);
 
@@ -235,7 +289,7 @@ void main() {
         final ev = await eventFuture.timeout(const Duration(seconds: 3));
         expect(ev.progress?.taskId, 'dart_ffi_probe');
       } finally {
-        await client.onAppShutdown();
+        // Exercises 2-phase graceful dispose() (on_app_shutdown + worker ACK drain) directly
         await client.dispose();
         if (tmpDb.existsSync()) {
           try {

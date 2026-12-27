@@ -93,6 +93,25 @@ install(DIRECTORY "${NATIVE_ASSETS_DIR}"
    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
    COMPONENT Runtime)
 
+# Bundle Rust FFI shared library (prism_ffi.dll) when built via cargo or CI.
+set(PRISM_FFI_DLL "" CACHE FILEPATH "Optional explicit path to prism_ffi.dll")
+set(_PRISM_FFI_CANDIDATES
+  "${PRISM_FFI_DLL}"
+  "$ENV{PRISM_FFI_LIB}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release/prism_ffi.dll"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../target/x86_64-pc-windows-msvc/release/prism_ffi.dll"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../target/debug/prism_ffi.dll"
+)
+foreach(_CANDIDATE IN LISTS _PRISM_FFI_CANDIDATES)
+  if(NOT "${_CANDIDATE}" STREQUAL "" AND EXISTS "${_CANDIDATE}")
+    install(FILES "${_CANDIDATE}"
+      DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+      RENAME "prism_ffi.dll"
+      COMPONENT Runtime)
+    break()
+  endif()
+endforeach()
+
 # Fully re-copy the assets directory on each build to avoid having stale files
 # from a previous install.
 set(FLUTTER_ASSET_DIR_NAME "flutter_assets")

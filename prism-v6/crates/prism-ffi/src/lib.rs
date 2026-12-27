@@ -23,7 +23,9 @@ use prism_core_types::{
     ProgressEvent, RoomSnapshot, ScenePreset, SpaceCollection,
 };
 use prism_danmaku::{decode_raw_packet, DanmakuPipeline, LiveDanmakuHandle, PipelineStats};
-use prism_iptv::{filter_channels, parse_m3u, parse_xmltv, EpgProgramme, IptvChannel};
+use prism_iptv::{
+    filter_channels, parse_m3u_playlist, parse_xmltv, EpgProgramme, IptvChannel, ParsedM3uPlaylist,
+};
 use prism_net::ssrf::OutboundPolicy;
 use prism_net::tls_client::{Method, NetworkMode, ProxyConfig, StealthTlsClient};
 use prism_plugin::{
@@ -35,9 +37,10 @@ use prism_record::relay::{
     HeaderProvider, LoopbackRelayEngine, RelayEvent, RelaySessionStats, StreamSessionConfig,
 };
 use prism_store::{
-    import_v5_follows_json as store_import_v5, import_v5_follows_json_with_progress, FollowRecord,
-    FollowSummary, ImportReport, IptvSubscriptionRecord, LruFollowSummaryCache, PluginRecord,
-    PrismStore, SessionManager, WatchHistoryEntry, DEFAULT_PROFILE,
+    import_v5_follows_json as store_import_v5, import_v5_follows_json_with_progress,
+    BackupImportSummary, FollowRecord, FollowSummary, ImportReport, IptvSubscriptionRecord,
+    LruFollowSummaryCache, PluginRecord, PrismStore, SessionManager, WatchHistoryEntry,
+    DEFAULT_PROFILE,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, Semaphore};
@@ -48,6 +51,7 @@ pub mod rpc;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const EVENT_RING_CAPACITY: usize = 512;
+const CRITICAL_EVENT_RING_CAPACITY: usize = 256;
 const FOLLOW_CACHE_MAX_ENTRIES: usize = 64;
 const FOLLOW_CACHE_TTL_SECS: u64 = 30;
 
@@ -66,48 +70,91 @@ pub struct EventPollBatch {
     pub dropped: u64,
 }
 
+fn is_critical_event(event: &AppEvent) -> bool {
+    match event {
+        AppEvent::RecordingStateChanged { .. }
+        | AppEvent::RelayFailover { .. }
+        | AppEvent::RelayError { .. }
+        | AppEvent::KeepAliveDropped { .. }
+        | AppEvent::AuthExpired { .. } => true,
+        AppEvent::TaskProgress(p) => p.done,
+        AppEvent::LiveStatusDelta { .. } => false,
+    }
+}
+
 struct EventRing {
     next_seq: u64,
-    items: VecDeque<SequencedAppEvent>,
+    critical_items: VecDeque<SequencedAppEvent>,
+    telemetry_items: VecDeque<SequencedAppEvent>,
 }
 
 impl EventRing {
     fn new() -> Self {
         Self {
             next_seq: 1,
-            items: VecDeque::with_capacity(EVENT_RING_CAPACITY),
+            critical_items: VecDeque::with_capacity(CRITICAL_EVENT_RING_CAPACITY),
+            telemetry_items: VecDeque::with_capacity(EVENT_RING_CAPACITY),
         }
     }
 
     fn push(&mut self, event: AppEvent) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        if self.items.len() >= EVENT_RING_CAPACITY {
-            self.items.pop_front();
+        if is_critical_event(&event) {
+            if self.critical_items.len() >= CRITICAL_EVENT_RING_CAPACITY {
+                self.critical_items.pop_front();
+            }
+            self.critical_items
+                .push_back(SequencedAppEvent { seq, event });
+        } else {
+            if self.telemetry_items.len() >= EVENT_RING_CAPACITY {
+                self.telemetry_items.pop_front();
+            }
+            self.telemetry_items
+                .push_back(SequencedAppEvent { seq, event });
         }
-        self.items.push_back(SequencedAppEvent { seq, event });
     }
 
     fn poll(&self, since_seq: u64, max_events: usize) -> EventPollBatch {
-        let limit = max_events.clamp(1, EVENT_RING_CAPACITY);
-        let earliest = self.items.front().map_or(self.next_seq, |e| e.seq);
-        let dropped = if since_seq > 0 && since_seq.saturating_add(1) < earliest {
-            earliest.saturating_sub(since_seq.saturating_add(1))
+        let limit = max_events.clamp(1, EVENT_RING_CAPACITY + CRITICAL_EVENT_RING_CAPACITY);
+        let mut merged: Vec<SequencedAppEvent> = self
+            .critical_items
+            .iter()
+            .chain(self.telemetry_items.iter())
+            .filter(|e| e.seq > since_seq)
+            .cloned()
+            .collect();
+        merged.sort_by_key(|e| e.seq);
+
+        let total_expected = self.next_seq.saturating_sub(1).saturating_sub(since_seq);
+        let dropped = if since_seq > 0 {
+            total_expected.saturating_sub(merged.len() as u64)
         } else {
             0
         };
-        let events: Vec<SequencedAppEvent> = self
-            .items
-            .iter()
-            .filter(|e| e.seq > since_seq)
-            .take(limit)
-            .cloned()
-            .collect();
-        let next_seq = events
-            .last()
-            .map_or(since_seq.max(earliest.saturating_sub(1)), |e| e.seq);
+
+        if merged.len() > limit {
+            let mut selected: Vec<SequencedAppEvent> = merged
+                .iter()
+                .filter(|e| is_critical_event(&e.event))
+                .take(limit)
+                .cloned()
+                .collect();
+            for item in &merged {
+                if selected.len() >= limit {
+                    break;
+                }
+                if !is_critical_event(&item.event) {
+                    selected.push(item.clone());
+                }
+            }
+            selected.sort_by_key(|e| e.seq);
+            merged = selected;
+        }
+
+        let next_seq = merged.last().map_or(since_seq, |e| e.seq);
         EventPollBatch {
-            events,
+            events: merged,
             next_seq,
             dropped,
         }
@@ -154,6 +201,8 @@ pub struct IptvFetchResult {
     pub not_modified: bool,
     pub etag: Option<String>,
     pub channels: Vec<IptvChannel>,
+    #[serde(default)]
+    pub epg_urls: Vec<String>,
 }
 
 /// Now/Next XMLTV programme pair for a single channel ID.
@@ -221,6 +270,12 @@ impl Drop for RequestGuard {
     }
 }
 
+#[derive(Default)]
+struct LeaseChildResources {
+    relay_ids: Vec<String>,
+    danmaku_ids: Vec<u64>,
+}
+
 struct CoreLifecycle {
     runtime: Runtime,
     foreground_token: Mutex<CancellationToken>,
@@ -239,6 +294,7 @@ struct CoreLifecycle {
     danmaku_sessions: Mutex<HashMap<u64, DanmakuPipeline>>,
     live_danmaku_sessions: Mutex<HashMap<u64, LiveDanmakuHandle>>,
     keepalive_sessions: Mutex<HashMap<u64, KeepAliveSession>>,
+    lease_bindings: Mutex<HashMap<u64, LeaseChildResources>>,
     failover_pools: Mutex<HashMap<u64, FailoverPool>>,
     next_session_id: AtomicU64,
 }
@@ -281,6 +337,7 @@ fn lifecycle() -> PrismResult<&'static CoreLifecycle> {
             danmaku_sessions: Mutex::new(HashMap::new()),
             live_danmaku_sessions: Mutex::new(HashMap::new()),
             keepalive_sessions: Mutex::new(HashMap::new()),
+            lease_bindings: Mutex::new(HashMap::new()),
             failover_pools: Mutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
         })
@@ -449,10 +506,12 @@ pub async fn set_network_proxy_async(
     *lc.iptv_client.write() = Arc::clone(&new_iptv);
     if let Some(relay_engine) = lc.relay.lock().clone() {
         let relay_proxy = lc.current_proxy.read().clone();
-        let _ = relay_engine.update_proxy(ProxyConfig {
-            default_proxy: relay_proxy,
-            ..ProxyConfig::default()
-        });
+        relay_engine
+            .update_proxy(ProxyConfig {
+                default_proxy: relay_proxy,
+                ..ProxyConfig::default()
+            })
+            .map_err(AppError::Validation)?;
     }
 
     // Rebuild the persistent QuickJS runtime with the new proxy client so plugin requests follow it.
@@ -493,6 +552,7 @@ pub fn on_app_shutdown() -> Result<MutationAck, AppError> {
     let lc = lifecycle().map_err(AppError::from)?;
     let _ = cancel_all_requests()?;
     lc.foreground_token.lock().cancel();
+    lc.lease_bindings.lock().clear();
     let leases: Vec<KeepAliveSession> = lc
         .keepalive_sessions
         .lock()
@@ -528,11 +588,23 @@ pub fn init_core() -> PrismResult<String> {
     Ok(core_version().to_string())
 }
 
-/// Cancels non-essential background tasks when mobile OS suspends the app.
+/// Cancels non-essential background tasks when mobile OS suspends the app and reaps
+/// cancelled live danmaku handles so callers don't poll zombie sessions after resume.
 pub fn on_app_pause() -> PrismResult<()> {
     let lc = lifecycle()?;
-    let guard = lc.foreground_token.lock();
-    guard.cancel();
+    lc.foreground_token.lock().cancel();
+    let drained: Vec<(u64, LiveDanmakuHandle)> = lc.live_danmaku_sessions.lock().drain().collect();
+    for (sid, h) in drained {
+        h.stop();
+        emit_event(
+            lc,
+            AppEvent::KeepAliveDropped {
+                handle_id: sid,
+                platform_id: "danmaku".to_string(),
+                reason: "app_paused".to_string(),
+            },
+        );
+    }
     Ok(())
 }
 
@@ -632,27 +704,39 @@ pub async fn relay_register_with_config_async(
                         }
                         _ => None,
                     });
-            let guard = lc.relay.lock();
-            let engine = guard
-                .as_ref()
-                .ok_or_else(|| PrismError::Network("loopback relay not initialized".to_string()))?;
-            Ok::<_, PrismError>(engine.register_session_with_provider(
-                StreamSessionConfig {
-                    session_id: req.session_id,
-                    upstream_url: req.upstream_url,
-                    site: req.site,
-                    network_mode: req.network_mode,
-                    headers: req.headers,
-                    is_flv: req.is_flv,
-                    auth_token: req.auth_token,
-                    backup_urls: req.backup_urls,
-                    stall_timeout_ms: req.stall_timeout_ms,
-                    min_bitrate_bps: req.min_bitrate_bps,
-                    expires_at_ms: req.expires_at_ms,
-                    lease_lead_ms: req.lease_lead_ms,
-                },
-                provider,
-            ))
+            let bound_lease = req.lease_handle_id;
+            let bound_sid = req.session_id.clone();
+            let url_out = {
+                let guard = lc.relay.lock();
+                let engine = guard.as_ref().ok_or_else(|| {
+                    PrismError::Network("loopback relay not initialized".to_string())
+                })?;
+                engine.register_session_with_provider(
+                    StreamSessionConfig {
+                        session_id: req.session_id,
+                        upstream_url: req.upstream_url,
+                        site: req.site,
+                        network_mode: req.network_mode,
+                        headers: req.headers,
+                        is_flv: req.is_flv,
+                        auth_token: req.auth_token,
+                        backup_urls: req.backup_urls,
+                        stall_timeout_ms: req.stall_timeout_ms,
+                        min_bitrate_bps: req.min_bitrate_bps,
+                        expires_at_ms: req.expires_at_ms,
+                        lease_lead_ms: req.lease_lead_ms,
+                    },
+                    provider,
+                )
+            };
+            if let Some(hid) = bound_lease {
+                let mut bindings = lc.lease_bindings.lock();
+                let entry = bindings.entry(hid).or_default();
+                if !entry.relay_ids.contains(&bound_sid) {
+                    entry.relay_ids.push(bound_sid);
+                }
+            }
+            Ok::<_, PrismError>(url_out)
         })
         .await
         .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
@@ -783,26 +867,60 @@ pub fn relay_register_for_lease(
         }
         _ => None,
     };
+    let bound_sid = session_id.clone();
+    let url_out = {
+        let guard = lc.relay.lock();
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| PrismError::Network("loopback relay not initialized".to_string()))?;
+        engine.register_session_with_provider(
+            StreamSessionConfig {
+                session_id,
+                upstream_url,
+                site,
+                network_mode: NetworkMode::Direct,
+                headers,
+                is_flv,
+                auth_token,
+                backup_urls,
+                stall_timeout_ms,
+                min_bitrate_bps: None,
+                expires_at_ms: None,
+                lease_lead_ms: None,
+            },
+            provider,
+        )
+    };
+    {
+        let mut bindings = lc.lease_bindings.lock();
+        let entry = bindings.entry(lease_handle_id).or_default();
+        if !entry.relay_ids.contains(&bound_sid) {
+            entry.relay_ids.push(bound_sid);
+        }
+    }
+    Ok(url_out)
+}
+
+/// Hot-swaps the upstream CDN URL and backup lines on an active loopback relay session
+/// without dropping the local player socket or stopping an active recording.
+pub fn relay_switch_route(
+    session_id: &str,
+    upstream_url: String,
+    backup_urls: Vec<String>,
+    headers: HashMap<String, String>,
+    expires_at_ms: Option<i64>,
+) -> PrismResult<bool> {
+    let lc = lifecycle()?;
     let guard = lc.relay.lock();
-    let engine = guard
-        .as_ref()
-        .ok_or_else(|| PrismError::Network("loopback relay not initialized".to_string()))?;
-    Ok(engine.register_session_with_provider(
-        StreamSessionConfig {
-            session_id,
-            upstream_url,
-            site,
-            network_mode: NetworkMode::Direct,
-            headers,
-            is_flv,
-            auth_token,
-            backup_urls,
-            stall_timeout_ms,
-            min_bitrate_bps: None,
-            expires_at_ms: None,
-            lease_lead_ms: None,
-        },
-        provider,
+    let Some(ref engine) = *guard else {
+        return Ok(false);
+    };
+    Ok(engine.switch_upstream_route(
+        session_id,
+        upstream_url,
+        backup_urls,
+        headers,
+        expires_at_ms,
     ))
 }
 
@@ -1265,11 +1383,27 @@ pub fn stream_session_last_error(handle_id: u64) -> PrismResult<Option<String>> 
 
 pub fn stream_session_close(handle_id: u64) -> PrismResult<bool> {
     let lc = lifecycle()?;
-    if let Some(mut sess) = lc.keepalive_sessions.lock().remove(&handle_id) {
+    let removed = if let Some(mut sess) = lc.keepalive_sessions.lock().remove(&handle_id) {
         sess.stop();
-        return Ok(true);
+        true
+    } else {
+        false
+    };
+    if let Some(children) = lc.lease_bindings.lock().remove(&handle_id) {
+        let (relay_ids, danmaku_ids) = (children.relay_ids, children.danmaku_ids);
+        if let Some(ref engine) = *lc.relay.lock() {
+            for rid in relay_ids {
+                engine.unregister_session(&rid);
+            }
+        }
+        let mut dm_map = lc.live_danmaku_sessions.lock();
+        for did in danmaku_ids {
+            if let Some(h) = dm_map.remove(&did) {
+                h.stop();
+            }
+        }
     }
-    Ok(false)
+    Ok(removed)
 }
 
 /// Starts live danmaku using an already-open `niconico` seat lease's `messageServer.viewUri`
@@ -1334,6 +1468,13 @@ pub fn stream_session_danmaku_connect(
     )?;
     let id = lc.next_session_id.fetch_add(1, Ordering::Relaxed);
     lc.live_danmaku_sessions.lock().insert(id, handle);
+    {
+        let mut bindings = lc.lease_bindings.lock();
+        let entry = bindings.entry(handle_id).or_default();
+        if !entry.danmaku_ids.contains(&id) {
+            entry.danmaku_ids.push(id);
+        }
+    }
     Ok(id)
 }
 
@@ -2547,6 +2688,7 @@ pub async fn fetch_iptv_m3u_async(
                 not_modified: true,
                 etag: resp.headers.get("etag").cloned(),
                 channels: Vec::new(),
+                epg_urls: Vec::new(),
             });
         }
         if !(200..300).contains(&resp.status) {
@@ -2554,11 +2696,15 @@ pub async fn fetch_iptv_m3u_async(
         }
         let next_etag = resp.headers.get("etag").cloned();
         let body_bytes = resp.body;
-        let channels = lc
+        let (channels, epg_urls) = lc
             .runtime
             .spawn_blocking(move || {
                 let text = String::from_utf8_lossy(&body_bytes);
-                filter_channels(parse_m3u(&text), &policy, is_tv_mode)
+                let parsed = parse_m3u_playlist(&text);
+                (
+                    filter_channels(parsed.channels, &policy, is_tv_mode),
+                    parsed.epg_urls,
+                )
             })
             .await
             .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?;
@@ -2566,6 +2712,7 @@ pub async fn fetch_iptv_m3u_async(
             not_modified: false,
             etag: next_etag,
             channels,
+            epg_urls,
         })
     })
     .await
@@ -2962,7 +3109,55 @@ pub fn parse_m3u_filtered(
     policy: &ContentFilterPolicy,
     is_tv_mode: bool,
 ) -> Vec<IptvChannel> {
-    filter_channels(parse_m3u(content), policy, is_tv_mode)
+    filter_channels(parse_m3u_playlist(content).channels, policy, is_tv_mode)
+}
+
+pub fn parse_m3u_playlist_filtered(
+    content: &str,
+    policy: &ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> ParsedM3uPlaylist {
+    let parsed = parse_m3u_playlist(content);
+    ParsedM3uPlaylist {
+        channels: filter_channels(parsed.channels, policy, is_tv_mode),
+        epg_urls: parsed.epg_urls,
+    }
+}
+
+pub async fn store_export_backup_bundle_async(
+    db_path: Option<String>,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+    client_preferences: Option<serde_json::Value>,
+) -> Result<String, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || {
+            open_store_opt(db_path)?.export_backup_bundle_json(
+                &policy,
+                is_tv_mode,
+                client_preferences,
+            )
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
+}
+
+pub async fn store_import_backup_bundle_async(
+    db_path: Option<String>,
+    raw_json: String,
+    policy: ContentFilterPolicy,
+    is_tv_mode: bool,
+) -> Result<BackupImportSummary, AppError> {
+    let lc = lifecycle().map_err(AppError::from)?;
+    lc.runtime
+        .spawn_blocking(move || {
+            open_store_opt(db_path)?.import_backup_bundle_json(&raw_json, &policy, is_tv_mode)
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("blocking task failed: {e}")))?
+        .map_err(AppError::from)
 }
 
 /// Parses an XMLTV EPG feed and resolves the currently airing (`now`) and upcoming (`next`)
@@ -3093,12 +3288,16 @@ pub fn plugin_probe_json(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use prism_danmaku::protocol::douyu;
 
+    /// Serializes unit tests that mutate the process-global `LIFECYCLE` singleton.
+    pub(crate) static TEST_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn lifecycle_relay_failover_and_danmaku_ffi_succeed() {
+        let _guard = TEST_LIFECYCLE_LOCK.lock();
         assert!(init_core().is_ok());
         assert!(on_app_pause().is_ok());
         assert!(on_app_resume().is_ok());
@@ -3435,6 +3634,7 @@ mod tests {
 
     #[test]
     fn resolve_live_input_matches_loaded_plugin_allowed_hosts() {
+        let _guard = TEST_LIFECYCLE_LOCK.lock();
         assert!(init_core().is_ok());
         let script = b"function getRoomInfo(id) { return { room_id: id, is_live: false }; }";
         let sha = prism_plugin::compute_script_sha256_hex(script);
@@ -3476,5 +3676,165 @@ mod tests {
         assert_eq!(nested.room_id, "room99");
 
         lc.loaded_plugins.write().remove("demo_ext_site");
+    }
+
+    #[test]
+    fn dual_priority_event_ring_preserves_critical_events_under_telemetry_flood() {
+        let mut ring = EventRing::new();
+        ring.push(AppEvent::KeepAliveDropped {
+            handle_id: 42,
+            platform_id: "bilibili".to_string(),
+            reason: "lease expired".to_string(),
+        });
+        ring.push(AppEvent::RecordingStateChanged {
+            session_id: "rec_critical".to_string(),
+            active: false,
+            message: "disk full".to_string(),
+        });
+        // Flood 1,200 non-critical telemetry events (over 2x telemetry capacity 512)
+        for i in 0..1_200 {
+            ring.push(AppEvent::LiveStatusDelta {
+                platform_id: "bilibili".to_string(),
+                room_id: format!("r_{i}"),
+                is_live: true,
+                title: "LIVE".to_string(),
+                creator_name: "Host".to_string(),
+                cover_url: None,
+                viewer_count: 100,
+                checked_at_ms: i as i64,
+            });
+        }
+        let batch = ring.poll(0, 16);
+        assert!(
+            matches!(
+                &batch.events[0].event,
+                AppEvent::KeepAliveDropped { handle_id: 42, .. }
+            ),
+            "critical KeepAliveDropped must never be evicted by telemetry flood"
+        );
+        assert!(
+            matches!(
+                &batch.events[1].event,
+                AppEvent::RecordingStateChanged { session_id, active: false, .. }
+                    if session_id == "rec_critical"
+            ),
+            "critical RecordingStateChanged must drain ahead of telemetry"
+        );
+    }
+
+    #[test]
+    fn rpc_dispatch_covers_hot_route_switch_m3u_epg_headers_and_v2_backup() {
+        let _guard = TEST_LIFECYCLE_LOCK.lock();
+        assert!(init_core().is_ok());
+        let tmp_db = std::env::temp_dir().join(format!(
+            "prism_ffi_rpc_track4_{}.sqlite",
+            std::process::id()
+        ));
+        let db_str = tmp_db.to_string_lossy().to_string();
+        let rpc_call = |method: &str, params: serde_json::Value| -> serde_json::Value {
+            serde_json::from_str(&crate::rpc::dispatch_rpc_json(method, &params.to_string()))
+                .unwrap()
+        };
+
+        // 1. parse_m3u_playlist_filtered extracts header x-tvg-url
+        let m3u_resp = rpc_call(
+            "parse_m3u_playlist_filtered",
+            serde_json::json!({
+                "content": "#EXTM3U x-tvg-url=\"https://epg.example.com/guide.xml.gz\"\n#EXTINF:-1 tvg-id=\"cctv1\",CCTV-1\nhttps://live.example.com/cctv1.m3u8\n",
+                "policy": ContentFilterPolicy::default(),
+                "is_tv_mode": false
+            }),
+        );
+        assert_eq!(m3u_resp["ok"], true);
+        assert_eq!(
+            m3u_resp["data"]["epg_urls"][0],
+            "https://epg.example.com/guide.xml.gz"
+        );
+        assert_eq!(m3u_resp["data"]["channels"].as_array().unwrap().len(), 1);
+
+        // 2. set_network_proxy rejects malformed proxy URL fail-closed
+        let bad_proxy_resp = rpc_call(
+            "set_network_proxy",
+            serde_json::json!({ "proxy_url": "ftp://invalid-proxy-scheme:1080" }),
+        );
+        assert_eq!(bad_proxy_resp["ok"], false);
+        assert!(
+            bad_proxy_resp["error"]["detail"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("proxy"),
+            "unexpected error detail: {bad_proxy_resp}"
+        );
+        let ok_proxy_resp = rpc_call(
+            "set_network_proxy",
+            serde_json::json!({ "proxy_url": null }),
+        );
+        assert_eq!(ok_proxy_resp["ok"], true);
+
+        // 3. relay_switch_route hot-updates registered session
+        let reg_resp = rpc_call(
+            "relay_register_session",
+            serde_json::json!({
+                "session_id": "rpc_hot_1",
+                "upstream_url": "https://cdn1.example.com/live.flv",
+                "site": "bilibili",
+                "is_flv": true,
+                "auth_token": "tok1"
+            }),
+        );
+        assert_eq!(reg_resp["ok"], true);
+
+        let sw_resp = rpc_call(
+            "relay_switch_route",
+            serde_json::json!({
+                "session_id": "rpc_hot_1",
+                "upstream_url": "https://cdn2.example.com/live.flv",
+                "backup_urls": [],
+                "expires_at_ms": null
+            }),
+        );
+        assert_eq!(sw_resp["ok"], true);
+        assert_eq!(sw_resp["data"], true);
+
+        let unreg_resp = rpc_call(
+            "relay_unregister_session",
+            serde_json::json!({ "session_id": "rpc_hot_1" }),
+        );
+        assert_eq!(unreg_resp["ok"], true);
+
+        // 4. export_backup_bundle & import_backup_bundle roundtrip via JSON-RPC
+        let exp_resp = rpc_call(
+            "export_backup_bundle",
+            serde_json::json!({
+                "db_path": db_str,
+                "policy": ContentFilterPolicy::default(),
+                "is_tv_mode": false,
+                "client_preferences": { "aesthetic": "editorialGallery" }
+            }),
+        );
+        assert_eq!(exp_resp["ok"], true);
+        let raw_bundle = exp_resp["data"]["json"].as_str().unwrap().to_string();
+
+        let imp_resp = rpc_call(
+            "import_backup_bundle",
+            serde_json::json!({
+                "db_path": db_str,
+                "raw_json": raw_bundle,
+                "policy": ContentFilterPolicy::default(),
+                "is_tv_mode": false
+            }),
+        );
+        assert_eq!(imp_resp["ok"], true);
+        assert_eq!(
+            imp_resp["data"]["client_preferences"]["aesthetic"],
+            "editorialGallery"
+        );
+
+        let lc = lifecycle().unwrap();
+        lc.store_pool.lock().clear();
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(tmp_db.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(tmp_db.with_extension("sqlite-shm"));
     }
 }

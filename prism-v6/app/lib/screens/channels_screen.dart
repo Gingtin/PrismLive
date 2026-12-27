@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
@@ -47,6 +48,8 @@ class ChannelsScreen extends StatefulWidget {
     required this.onOpenSettings,
     this.client,
     this.onNotify,
+    this.favoriteUrls = const [],
+    this.onToggleFavoriteUrl,
   });
 
   final ContentFilterPolicy policy;
@@ -55,6 +58,8 @@ class ChannelsScreen extends StatefulWidget {
   final VoidCallback onOpenSettings;
   final PrismCoreClient? client;
   final ValueChanged<String>? onNotify;
+  final List<String> favoriteUrls;
+  final ValueChanged<String>? onToggleFavoriteUrl;
 
   @override
   State<ChannelsScreen> createState() => _ChannelsScreenState();
@@ -209,13 +214,34 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
         }
       }
 
+      var effectiveSub = sub;
+      if (effectiveSub.epgUrl.trim().isEmpty && res.epgUrls.isNotEmpty) {
+        final discoveredEpg = res.epgUrls.first.trim();
+        if (discoveredEpg.isNotEmpty) {
+          effectiveSub = IptvSubscriptionDto(
+            id: sub.id,
+            name: sub.name,
+            m3uUrl: sub.m3uUrl,
+            epgUrl: discoveredEpg,
+            contentRating: sub.contentRating,
+            updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+          );
+          _subs = _subs
+              .map((s) => s.id == effectiveSub.id ? effectiveSub : s)
+              .toList();
+          unawaited(c.upsertIptvSubscription(effectiveSub));
+          widget.onNotify?.call('已从 M3U 头部自动识别并绑定 EPG 节目单');
+        }
+      }
+
+      final hasEpg = effectiveSub.epgUrl.trim().isNotEmpty;
       final baseItems = rawChannels
           .map(
             (ch) => ChannelEpgItem(
               id: ch.id,
               name: ch.name,
               group: ch.group.isEmpty ? '默认分组' : ch.group,
-              nowTitle: sub.epgUrl.trim().isNotEmpty ? '正在同步节目单…' : sub.name,
+              nowTitle: hasEpg ? '正在同步节目单…' : effectiveSub.name,
               nextTitle: '点击直连原画流',
               progress: 0.0,
               tvgId: ch.tvgId,
@@ -231,8 +257,8 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
         _loading = false;
       });
 
-      if (sub.epgUrl.trim().isNotEmpty && rawChannels.isNotEmpty) {
-        unawaited(_hydrateXmltvEpg(sub, rawChannels));
+      if (hasEpg && rawChannels.isNotEmpty) {
+        unawaited(_hydrateXmltvEpg(effectiveSub, rawChannels));
       }
     } on AppErrorDto catch (e) {
       if (!mounted || _activeSubId != sub.id) return;
@@ -268,12 +294,33 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
         if (ch.name.trim().isNotEmpty) queryIds.add(ch.name.trim());
         if (ch.id.trim().isNotEmpty) queryIds.add(ch.id.trim());
       }
-      final entries = await c.fetchIptvEpg(
-        sub.epgUrl.trim(),
-        queryIds.take(400).toList(),
-        nowKey,
-        requestId: 'iptv_epg_${sub.id}',
-      );
+      final allKeys = queryIds.toList();
+      final entries = <EpgNowNextEntryDto>[];
+      const batchSize = 500;
+      if (allKeys.isEmpty) {
+        final res = await c.fetchIptvEpg(
+          sub.epgUrl.trim(),
+          const [],
+          nowKey,
+          requestId: 'iptv_epg_${sub.id}',
+        );
+        entries.addAll(res);
+      } else {
+        for (var offset = 0; offset < allKeys.length; offset += batchSize) {
+          final end = (offset + batchSize) < allKeys.length
+              ? (offset + batchSize)
+              : allKeys.length;
+          final chunk = allKeys.sublist(offset, end);
+          final batchRes = await c.fetchIptvEpg(
+            sub.epgUrl.trim(),
+            chunk,
+            nowKey,
+            requestId: 'iptv_epg_${sub.id}_$offset',
+          );
+          entries.addAll(batchRes);
+          if (!mounted || _activeSubId != sub.id) return;
+        }
+      }
       if (!mounted || _activeSubId != sub.id) return;
 
       final byId = <String, EpgNowNextEntryDto>{
@@ -396,8 +443,14 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
     );
   }
 
+  Set<String> get _favoriteSet => widget.favoriteUrls.toSet();
+
   List<String> get _groups {
+    final favs = _favoriteSet;
     final set = <String>{'全部'};
+    if (favs.isNotEmpty || _selectedGroup == '★ 收藏') {
+      set.add('★ 收藏');
+    }
     for (final ch in _channels) {
       set.add(ch.group);
     }
@@ -406,11 +459,14 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
 
   List<ChannelEpgItem> get _visibleChannels {
     final kw = _searchKeyword.trim().toLowerCase();
+    final favs = _favoriteSet;
     return _channels.where((ch) {
       if (!widget.policy.allows(ch.contentRating, isTvMode: widget.isTvMode)) {
         return false;
       }
-      if (_selectedGroup != '全部' && ch.group != _selectedGroup) {
+      if (_selectedGroup == '★ 收藏') {
+        if (!favs.contains(ch.streamUrl)) return false;
+      } else if (_selectedGroup != '全部' && ch.group != _selectedGroup) {
         return false;
       }
       if (kw.isNotEmpty) {
@@ -428,423 +484,456 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
     final channels = _visibleChannels;
     final activeSub = _activeSub;
 
-    return RefreshIndicator(
-      color: p.pillActiveFg,
-      backgroundColor: p.pillActiveBg,
-      onRefresh: () async {
-        if (activeSub != null) {
-          await _fetchM3uAndEpg(activeSub, forceRefresh: true);
-        } else {
-          await _loadSubscriptions();
-        }
-      },
-      child: ListView(
-        key: const PageStorageKey<String>('channels_v3_scroll'),
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 140),
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        '电视频道 · EPG',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.headlineMedium,
-                      ),
-                    ),
-                    if (_epgLoading) ...[
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 1.8,
-                          color: p.textMuted,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              ExpressivePressable(
-                pressedScale: 0.92,
-                onTap: _openAddSubDialog,
-                child: Container(
-                  height: 34,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: p.pillActiveBg,
-                    borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
-                  ),
-                  child: Text(
-                    '添加源',
-                    style: TextStyle(
-                      color: p.pillActiveFg,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (_subs.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final s in _subs) ...[
-                    Builder(
-                      builder: (_) {
-                        final isSelected = s.id == activeSub?.id;
-                        return ExpressivePressable(
-                          onTap: () => _fetchM3uAndEpg(s),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: isSelected ? p.pillActiveBg : p.pillIdleBg,
-                              borderRadius: BorderRadius.circular(
-                                PrismTheme.pillRadius,
-                              ),
-                              border: Border.all(
-                                color: isSelected
-                                    ? p.pillActiveBg
-                                    : p.specularBorder,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  s.name,
-                                  style: TextStyle(
-                                    color: isSelected
-                                        ? p.pillActiveFg
-                                        : p.textPrimary,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                GestureDetector(
-                                  onTap: () async {
-                                    _etagBySubId.remove(s.id);
-                                    _rawChannelsBySubId.remove(s.id);
-                                    await widget.client?.deleteIptvSubscription(
-                                      s.id,
-                                    );
-                                    await _loadSubscriptions();
-                                  },
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    size: 14,
-                                    color: isSelected
-                                        ? p.pillActiveFg
-                                        : p.textMuted,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                ],
-              ),
-            ),
-          ],
-          if (_channels.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            TextField(
-              controller: _searchCtrl,
-              onChanged: (v) => setState(() => _searchKeyword = v),
-              style: TextStyle(color: p.textPrimary, fontSize: 13),
-              decoration: InputDecoration(
-                hintText: '搜索频道名称、分组或正在播出节目…',
-                hintStyle: TextStyle(color: p.textMuted, fontSize: 12.5),
-                prefixIcon: Icon(
-                  Icons.search_rounded,
-                  size: 18,
-                  color: p.textMuted,
-                ),
-                suffixIcon: _searchKeyword.isNotEmpty
-                    ? IconButton(
-                        icon: Icon(
-                          Icons.clear_rounded,
-                          size: 16,
-                          color: p.textMuted,
-                        ),
-                        onPressed: () {
-                          _searchCtrl.clear();
-                          setState(() => _searchKeyword = '');
-                        },
-                      )
-                    : null,
-                isDense: true,
-                filled: true,
-                fillColor: p.pillIdleBg,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide.none,
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final g in _groups) ...[
-                    ExpressivePressable(
-                      pressedScale: 0.94,
-                      onTap: () => setState(() => _selectedGroup = g),
-                      child: Container(
-                        height: 32,
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: g == _selectedGroup
-                              ? p.pillActiveBg
-                              : p.pillIdleBg,
-                          borderRadius: BorderRadius.circular(
-                            PrismTheme.pillRadius,
-                          ),
-                        ),
-                        child: Text(
-                          g,
-                          style: TextStyle(
-                            color: g == _selectedGroup
-                                ? p.pillActiveFg
-                                : p.pillIdleFg,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                ],
-              ),
-            ),
-          ],
-          const SizedBox(height: 16),
-          if (_loading)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 40),
-              child: Center(
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: p.textPrimary,
-                ),
-              ),
-            )
-          else if (_error != null)
-            PrismOpticalSurface(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                children: [
-                  Icon(
-                    _errorCode == 'security_policy'
-                        ? Icons.shield_outlined
-                        : Icons.error_outline_rounded,
-                    size: 28,
-                    color: p.warnAmber,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _errorCode == 'security_policy'
-                        ? '订阅地址被 SSRF 安全策略拦截'
-                        : '订阅拉取失败',
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    _error!,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: p.textMuted, fontSize: 12),
-                  ),
-                  const SizedBox(height: 14),
-                  ExpressivePressable(
-                    onTap: () {
-                      if (activeSub != null) {
-                        unawaited(
-                          _fetchM3uAndEpg(activeSub, forceRefresh: true),
-                        );
-                      } else {
-                        unawaited(_loadSubscriptions());
-                      }
-                    },
-                    child: Container(
-                      height: 36,
-                      padding: const EdgeInsets.symmetric(horizontal: 18),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: p.pillActiveBg,
-                        borderRadius: BorderRadius.circular(
-                          PrismTheme.pillRadius,
-                        ),
-                      ),
-                      child: Text(
-                        '重试',
-                        style: TextStyle(
-                          color: p.pillActiveFg,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            )
-          else if (channels.isEmpty)
-            PrismOpticalSurface(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                children: [
-                  Icon(Icons.live_tv_rounded, size: 34, color: p.textMuted),
-                  const SizedBox(height: 10),
-                  Text(
-                    _subs.isEmpty
-                        ? '尚未配置 IPTV 订阅源'
-                        : (_searchKeyword.isNotEmpty
-                              ? '未找到匹配「$_searchKeyword」的频道'
-                              : (widget.isTvMode
-                                    ? '客厅电视安全锁已隐藏私密订阅'
-                                    : '当前分组暂无可播频道')),
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '点击右上角「添加源」输入公网 HTTPS M3U 与可选 XMLTV EPG 地址，Rust 引擎将自动校验 SSRF 并同步实时节目单。',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: p.textMuted, fontSize: 12.5),
-                  ),
-                ],
-              ),
-            )
-          else
-            for (final ch in channels) ...[
-              ExpressivePressable(
-                onTap: () => widget.onOpenChannel(
-                  LiveCardItem(
-                    platformId: 'iptv',
-                    roomId: ch.id,
-                    title: ch.name,
-                    creatorName: ch.group,
-                    domain: ContentDomainKind.liveTv,
-                    aspect: AspectProfile.landscape16x9,
-                    contentRating: ch.contentRating,
-                    platformLabel: 'IPTV',
-                    coverUrl: ch.logoUrl,
-                    streamUrl: ch.streamUrl,
-                    isFollowed: false,
-                  ),
-                ),
-                child: PrismOpticalSurface(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+    return Material(
+      color: p.canvas,
+      child: RefreshIndicator(
+        color: p.pillActiveFg,
+        backgroundColor: p.pillActiveBg,
+        onRefresh: () async {
+          if (activeSub != null) {
+            await _fetchM3uAndEpg(activeSub, forceRefresh: true);
+          } else {
+            await _loadSubscriptions();
+          }
+        },
+        child: ListView(
+          key: const PageStorageKey<String>('channels_v3_scroll'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 140),
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(
+                  child: Row(
                     children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 44,
-                            height: 44,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: p.pillIdleBg,
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: Icon(
-                              Icons.live_tv_rounded,
-                              size: 20,
-                              color: p.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  ch.name,
-                                  style: TextStyle(
-                                    color: p.textPrimary,
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  '${ch.group} · ${ch.nowTitle}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: p.textMuted,
-                                    fontSize: 12.5,
-                                  ),
-                                ),
-                                if (ch.nextTitle.isNotEmpty) ...[
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    ch.nextTitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: p.textMuted.withValues(
-                                        alpha: 0.76,
-                                      ),
-                                      fontSize: 11.5,
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                          Icon(Icons.play_arrow_rounded, color: p.textPrimary),
-                        ],
+                      Flexible(
+                        child: Text(
+                          '电视频道 · EPG',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.headlineMedium,
+                        ),
                       ),
-                      if (ch.hasLiveEpg) ...[
-                        const SizedBox(height: 10),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(99),
-                          child: LinearProgressIndicator(
-                            minHeight: 3,
-                            value: ch.progress,
-                            backgroundColor: p.pillIdleBg,
-                            valueColor: AlwaysStoppedAnimation(p.pillActiveBg),
+                      if (_epgLoading) ...[
+                        const SizedBox(width: 10),
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.8,
+                            color: p.textMuted,
                           ),
                         ),
                       ],
                     ],
                   ),
                 ),
+                ExpressivePressable(
+                  pressedScale: 0.92,
+                  onTap: _openAddSubDialog,
+                  child: Container(
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.pillActiveBg,
+                      borderRadius: BorderRadius.circular(
+                        PrismTheme.pillRadius,
+                      ),
+                    ),
+                    child: Text(
+                      '添加源',
+                      style: TextStyle(
+                        color: p.pillActiveFg,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (_subs.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final s in _subs) ...[
+                      Builder(
+                        builder: (_) {
+                          final isSelected = s.id == activeSub?.id;
+                          return ExpressivePressable(
+                            onTap: () => _fetchM3uAndEpg(s),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? p.pillActiveBg
+                                    : p.pillIdleBg,
+                                borderRadius: BorderRadius.circular(
+                                  PrismTheme.pillRadius,
+                                ),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? p.pillActiveBg
+                                      : p.specularBorder,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    s.name,
+                                    style: TextStyle(
+                                      color: isSelected
+                                          ? p.pillActiveFg
+                                          : p.textPrimary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  GestureDetector(
+                                    onTap: () async {
+                                      _etagBySubId.remove(s.id);
+                                      _rawChannelsBySubId.remove(s.id);
+                                      await widget.client
+                                          ?.deleteIptvSubscription(s.id);
+                                      await _loadSubscriptions();
+                                    },
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 14,
+                                      color: isSelected
+                                          ? p.pillActiveFg
+                                          : p.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+            if (_channels.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(() => _searchKeyword = v),
+                style: TextStyle(color: p.textPrimary, fontSize: 13),
+                decoration: InputDecoration(
+                  hintText: '搜索频道名称、分组或正在播出节目…',
+                  hintStyle: TextStyle(color: p.textMuted, fontSize: 12.5),
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: 18,
+                    color: p.textMuted,
+                  ),
+                  suffixIcon: _searchKeyword.isNotEmpty
+                      ? IconButton(
+                          icon: Icon(
+                            Icons.clear_rounded,
+                            size: 16,
+                            color: p.textMuted,
+                          ),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _searchKeyword = '');
+                          },
+                        )
+                      : null,
+                  isDense: true,
+                  filled: true,
+                  fillColor: p.pillIdleBg,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
               ),
               const SizedBox(height: 10),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final g in _groups) ...[
+                      ExpressivePressable(
+                        pressedScale: 0.94,
+                        onTap: () => setState(() => _selectedGroup = g),
+                        child: Container(
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: g == _selectedGroup
+                                ? p.pillActiveBg
+                                : p.pillIdleBg,
+                            borderRadius: BorderRadius.circular(
+                              PrismTheme.pillRadius,
+                            ),
+                          ),
+                          child: Text(
+                            g,
+                            style: TextStyle(
+                              color: g == _selectedGroup
+                                  ? p.pillActiveFg
+                                  : p.pillIdleFg,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                  ],
+                ),
+              ),
             ],
-        ],
+            const SizedBox(height: 16),
+            if (_loading)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 40),
+                child: Center(
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: p.textPrimary,
+                  ),
+                ),
+              )
+            else if (_error != null)
+              PrismOpticalSurface(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  children: [
+                    Icon(
+                      _errorCode == 'security_policy'
+                          ? Icons.shield_outlined
+                          : Icons.error_outline_rounded,
+                      size: 28,
+                      color: p.warnAmber,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      _errorCode == 'security_policy'
+                          ? '订阅地址被 SSRF 安全策略拦截'
+                          : '订阅拉取失败',
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: p.textMuted, fontSize: 12),
+                    ),
+                    const SizedBox(height: 14),
+                    ExpressivePressable(
+                      onTap: () {
+                        if (activeSub != null) {
+                          unawaited(
+                            _fetchM3uAndEpg(activeSub, forceRefresh: true),
+                          );
+                        } else {
+                          unawaited(_loadSubscriptions());
+                        }
+                      },
+                      child: Container(
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 18),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: p.pillActiveBg,
+                          borderRadius: BorderRadius.circular(
+                            PrismTheme.pillRadius,
+                          ),
+                        ),
+                        child: Text(
+                          '重试',
+                          style: TextStyle(
+                            color: p.pillActiveFg,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else if (channels.isEmpty)
+              PrismOpticalSurface(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  children: [
+                    Icon(Icons.live_tv_rounded, size: 34, color: p.textMuted),
+                    const SizedBox(height: 10),
+                    Text(
+                      _subs.isEmpty
+                          ? '尚未配置 IPTV 订阅源'
+                          : (_searchKeyword.isNotEmpty
+                                ? '未找到匹配「$_searchKeyword」的频道'
+                                : (widget.isTvMode
+                                      ? '客厅电视安全锁已隐藏私密订阅'
+                                      : '当前分组暂无可播频道')),
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '点击右上角「添加源」输入公网 HTTPS M3U 与可选 XMLTV EPG 地址，Rust 引擎将自动校验 SSRF 并同步实时节目单。',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                    ),
+                  ],
+                ),
+              )
+            else
+              for (final ch in channels) ...[
+                ExpressivePressable(
+                  onTap: () => widget.onOpenChannel(
+                    LiveCardItem(
+                      platformId: 'iptv',
+                      roomId: ch.id,
+                      title: ch.name,
+                      creatorName: ch.group,
+                      domain: ContentDomainKind.liveTv,
+                      aspect: AspectProfile.landscape16x9,
+                      contentRating: ch.contentRating,
+                      platformLabel: 'IPTV',
+                      coverUrl: ch.logoUrl,
+                      streamUrl: ch.streamUrl,
+                      isFollowed: false,
+                    ),
+                  ),
+                  child: PrismOpticalSurface(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              width: 44,
+                              height: 44,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: p.pillIdleBg,
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              child: Icon(
+                                Icons.live_tv_rounded,
+                                size: 20,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    ch.name,
+                                    style: TextStyle(
+                                      color: p.textPrimary,
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '${ch.group} · ${ch.nowTitle}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: p.textMuted,
+                                      fontSize: 12.5,
+                                    ),
+                                  ),
+                                  if (ch.nextTitle.isNotEmpty) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      ch.nextTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: p.textMuted.withValues(
+                                          alpha: 0.76,
+                                        ),
+                                        fontSize: 11.5,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            if (widget.onToggleFavoriteUrl != null &&
+                                (ch.streamUrl ?? '').isNotEmpty) ...[
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: _favoriteSet.contains(ch.streamUrl)
+                                    ? '取消收藏频道'
+                                    : '收藏置顶频道',
+                                onPressed: () {
+                                  HapticFeedback.selectionClick();
+                                  widget.onToggleFavoriteUrl!(ch.streamUrl!);
+                                },
+                                icon: Icon(
+                                  _favoriteSet.contains(ch.streamUrl)
+                                      ? Icons.star_rounded
+                                      : Icons.star_border_rounded,
+                                  size: 20,
+                                  color: _favoriteSet.contains(ch.streamUrl)
+                                      ? const Color(0xFFFFCA28)
+                                      : p.textMuted,
+                                ),
+                              ),
+                            ],
+                            Icon(
+                              Icons.play_arrow_rounded,
+                              color: p.textPrimary,
+                            ),
+                          ],
+                        ),
+                        if (ch.hasLiveEpg) ...[
+                          const SizedBox(height: 10),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(99),
+                            child: LinearProgressIndicator(
+                              minHeight: 3,
+                              value: ch.progress,
+                              backgroundColor: p.pillIdleBg,
+                              valueColor: AlwaysStoppedAnimation(
+                                p.pillActiveBg,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+          ],
+        ),
       ),
     );
   }

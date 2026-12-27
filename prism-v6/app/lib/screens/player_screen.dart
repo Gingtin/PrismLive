@@ -9,6 +9,7 @@ import '../bridge/ffi_prism_core_client.dart';
 import '../bridge/platform_bridge.dart';
 import '../bridge/prism_core_client.dart';
 import '../models/prism_models.dart';
+import '../models/prism_preferences.dart';
 import '../player/decoder_policy.dart';
 import '../player/media_kit_video_engine.dart';
 import '../player/prism_video_engine.dart';
@@ -72,6 +73,8 @@ class PlayerScreen extends StatefulWidget {
     this.audioOnly = false,
     this.autoStartRecording = false,
     this.isBackgroundPaused = false,
+    this.uiPreferences = const PrismUiPreferences(),
+    this.onUiPreferencesChanged,
     this.onCollapseToMiniPlayer,
     this.onActiveRoomChanged,
     this.onRoomHydrated,
@@ -96,6 +99,8 @@ class PlayerScreen extends StatefulWidget {
   final bool audioOnly;
   final bool autoStartRecording;
   final bool isBackgroundPaused;
+  final PrismUiPreferences uiPreferences;
+  final ValueChanged<PrismUiPreferences>? onUiPreferencesChanged;
   final VoidCallback? onCollapseToMiniPlayer;
   final ValueChanged<LiveCardItem>? onActiveRoomChanged;
   final ValueChanged<LiveCardItem>? onRoomHydrated;
@@ -126,7 +131,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _statsTimer;
   Timer? _frameWatchdog;
   final List<DanmakuItem> _pendingDanmaku = <DanmakuItem>[];
-  final List<({String user, String text})> _liveChatFeed = [];
+  final ValueNotifier<List<({String user, String text, bool isPriority})>>
+  _liveChatFeedNotifier =
+      ValueNotifier<List<({String user, String text, bool isPriority})>>(
+        const [],
+      );
+  final ValueNotifier<List<({DanmakuItem item, int expiresAtMs})>>
+  _pinnedSuperChatsNotifier =
+      ValueNotifier<List<({DanmakuItem item, int expiresAtMs})>>(const []);
+  bool _holdingCleanPeek = false;
   int _dmSeq = 1;
   int _selectedLine = 0;
   int _connectEpoch = 0;
@@ -156,6 +169,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   String? _danmakuError;
   String? _relaySessionId;
   RelayStatsDto? _relayStats;
+  int _lineSwitchEpoch = 0;
 
   MediaKitVideoEngine? _boundEngine;
   VoidCallback? _videoSizeListener;
@@ -540,6 +554,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
         .toList();
   }
 
+  void _startStatsWatchdogTimer(PrismCoreClient c, int epoch) {
+    _statsTimer?.cancel();
+    _statsTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      final rid =
+          _relaySessionId ??
+          'relay_${_currentItem.platformId}_${_currentItem.roomId}';
+      if (!mounted || epoch != _connectEpoch) return;
+      try {
+        final s = await c.getRelayStats(rid);
+        if (!mounted || epoch != _connectEpoch || s == null) return;
+        if (_controller.isRecording &&
+            (s.recordingError?.isNotEmpty ?? false)) {
+          _controller.dispatch(PlayerAction.toggleRecording);
+          widget.onRecordingChanged?.call();
+          final errText = '录制写入中断：${s.recordingError}';
+          _controller.showFeedbackToast(errText);
+          widget.onNotify?.call(errText);
+        }
+        setState(() {
+          _relayStats = s;
+          if (!_firstFrameReady &&
+              s.bytesTransferred == 0 &&
+              (s.lastError?.isNotEmpty ?? false)) {
+            _connecting = false;
+            _statusLabel = null;
+            _playbackError = '上游流连接异常：${s.lastError}';
+          }
+        });
+      } on Object {
+        // Transient poll skip.
+      }
+    });
+  }
+
   Future<void> _teardownActiveBackendHandles({
     bool preserveActiveRecording = true,
   }) async {
@@ -653,21 +701,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
 
       if (item.platformId == 'iptv' && item.streamUrl != null) {
-        final isFlv = item.streamUrl!.toLowerCase().contains('.flv');
+        final rawStream = item.streamUrl!.trim();
+        final lowStream = rawStream.toLowerCase();
+        final isFlv = lowStream.contains('.flv');
+        final isHttp =
+            lowStream.startsWith('http://') || lowStream.startsWith('https://');
         _currentIsFlv = isFlv;
-        loopbackUrl = await c.registerRelaySession(
-          sessionId: relayId,
-          upstreamUrl: item.streamUrl!,
-          site: 'iptv',
-          isFlv: isFlv,
-        );
+        if (isHttp) {
+          loopbackUrl = await c.registerRelaySession(
+            sessionId: relayId,
+            upstreamUrl: rawStream,
+            site: 'iptv',
+            isFlv: isFlv,
+          );
+        } else {
+          loopbackUrl = rawStream;
+        }
         _resolvedQualities = const [];
         _appliedQualityId = 'default';
+        final schemeTag =
+            Uri.tryParse(rawStream)?.scheme.toUpperCase() ?? 'DIRECT';
         _resolvedLines = [
           PlayLineDto(
-            lineId: 'iptv_primary',
-            url: item.streamUrl!,
-            format: isFlv ? 'flv' : 'hls',
+            lineId: isHttp ? 'iptv_primary' : 'iptv_${schemeTag.toLowerCase()}',
+            url: rawStream,
+            format: isHttp ? (isFlv ? 'flv' : 'hls') : schemeTag.toLowerCase(),
           ),
         ];
       } else {
@@ -789,27 +847,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // Connect live danmaku (reuse seat lease when available, e.g., niconico)
       await _connectDanmakuForItem(item, epoch);
 
-      _statsTimer?.cancel();
-      _statsTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-        final rid = _relaySessionId;
-        if (!mounted || epoch != _connectEpoch || rid == null) return;
-        try {
-          final s = await c.getRelayStats(rid);
-          if (!mounted || epoch != _connectEpoch || s == null) return;
-          setState(() {
-            _relayStats = s;
-            if (!_firstFrameReady &&
-                s.bytesTransferred == 0 &&
-                (s.lastError?.isNotEmpty ?? false)) {
-              _connecting = false;
-              _statusLabel = null;
-              _playbackError = '上游流连接异常：${s.lastError}';
-            }
-          });
-        } on Object {
-          // Transient poll skip.
-        }
-      });
+      _startStatsWatchdogTimer(c, epoch);
     } on AppErrorDto catch (e) {
       if (!mounted || epoch != _connectEpoch) return;
       setState(() {
@@ -900,7 +938,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (_currentItem.roomKey == nextRoom.roomKey) return;
     _flushHistoryDuration();
     if (_controller.isRecording) {
+      final oldRid =
+          _relaySessionId ??
+          'relay_${_currentItem.platformId}_${_currentItem.roomId}';
       _controller.dispatch(PlayerAction.toggleRecording);
+      if (widget.client != null) {
+        try {
+          await widget.client!.stopZeroCopyRecord(oldRid);
+        } on Object {
+          // Best-effort stop on room transition.
+        }
+      }
+      widget.onRecordingChanged?.call();
+      widget.onNotify?.call('切换直播间，已保存并结束上一场录制');
     }
 
     setState(() {
@@ -909,7 +959,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _resolvedQualities = const [];
       _resolvedLines = const [];
       _appliedQualityId = '';
-      _liveChatFeed.clear();
+      _liveChatFeedNotifier.value = const [];
+      _pinnedSuperChatsNotifier.value = const [];
       _danmakuState = _DanmakuConnState.idle;
       _danmakuError = null;
       _playbackError = null;
@@ -986,6 +1037,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _switchCdnLine(int idx) async {
+    final prevLine = _selectedLine;
+    final prevIsFlv = _currentIsFlv;
+    final switchSeq = ++_lineSwitchEpoch;
     setState(() => _selectedLine = idx);
     if (!_useLiveBackend || _resolvedLines.isEmpty) {
       _controller.showFeedbackToast(
@@ -998,8 +1052,35 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final item = _currentItem;
     final line = _resolvedLines[idx.clamp(0, _resolvedLines.length - 1)];
     final backups = _sameFormatBackups(line);
+    final isFlv = line.format.toLowerCase() == 'flv';
     final relayId =
         _relaySessionId ?? 'relay_${item.platformId}_${item.roomId}';
+
+    // Fast path: hot-swap upstream route inside Rust relay without tearing down
+    // the local loopback socket or interrupting an active zero-copy recording!
+    if (_relaySessionId != null && isFlv == prevIsFlv) {
+      try {
+        final switched = await c.switchRelayRoute(
+          sessionId: relayId,
+          upstreamUrl: line.url,
+          backupUrls: backups,
+          headers: line.headers,
+          expiresAtMs: line.expiresAtMs,
+        );
+        if (!mounted ||
+            epoch != _connectEpoch ||
+            switchSeq != _lineSwitchEpoch) {
+          return;
+        }
+        if (switched) {
+          _controller.showFeedbackToast('已无感热切线路：${line.lineId}');
+          return;
+        }
+      } on Object {
+        // Fall through to full relay re-registration if hot-switch unavailable.
+      }
+    }
+
     try {
       setState(() {
         _connecting = true;
@@ -1007,7 +1088,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _playbackError = null;
         _statusLabel = '正在切换线路…';
       });
-      final isFlv = line.format.toLowerCase() == 'flv';
       _currentIsFlv = isFlv;
       final url = await c.registerRelayWithConfig(
         RelayRegisterRequestDto(
@@ -1021,7 +1101,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
           stallTimeoutMs: 6000,
         ),
       );
-      if (!mounted || epoch != _connectEpoch) return;
+      if (!mounted || epoch != _connectEpoch || switchSeq != _lineSwitchEpoch) {
+        return;
+      }
       _relaySessionId = relayId;
       if (_liveVideoActive) {
         final eng = _boundEngine;
@@ -1034,8 +1116,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       _controller.showFeedbackToast('已切换线路：${line.lineId}');
     } on Object catch (e) {
-      if (!mounted || epoch != _connectEpoch) return;
+      if (!mounted || epoch != _connectEpoch || switchSeq != _lineSwitchEpoch) {
+        return;
+      }
       setState(() {
+        _selectedLine = prevLine;
+        _currentIsFlv = prevIsFlv;
         _connecting = false;
         _statusLabel = null;
         _playbackError = '切线失败：$e';
@@ -1049,6 +1135,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _controller.showFeedbackToast('屏幕已锁定，请先解锁');
       return;
     }
+    final epoch = _connectEpoch;
     final c = widget.client;
     final rid = _relaySessionId;
     if (!_useLiveBackend || c == null || rid == null) {
@@ -1056,14 +1143,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (c != null) {
         if (_controller.isRecording) {
           await c.stopZeroCopyRecord(simId);
+          if (!mounted || epoch != _connectEpoch) return;
+          _controller.dispatch(PlayerAction.toggleRecording);
+          widget.onRecordingChanged?.call();
+          return;
         } else {
           final baseDir = widget.appFilesDir ?? Directory.systemTemp.path;
-          await c.startZeroCopyRecord(
+          final ok = await c.startZeroCopyRecord(
             sessionId: simId,
             outputDir: '$baseDir${Platform.pathSeparator}recordings',
             filePrefix: '${_currentItem.platformId}_${_currentItem.roomId}',
             maxSliceDurationSecs: _controller.recordingSplitMinutes * 60,
           );
+          if (!mounted || epoch != _connectEpoch) {
+            if (ok) unawaited(c.stopZeroCopyRecord(simId));
+            return;
+          }
+          if (!ok) {
+            _controller.showFeedbackToast('当前流尚未就绪，暂无法启动录制');
+            return;
+          }
+          _relaySessionId ??= simId;
+          _controller.dispatch(PlayerAction.toggleRecording);
+          if (_statsTimer == null || !_statsTimer!.isActive) {
+            _startStatsWatchdogTimer(c, epoch);
+          }
+          widget.onRecordingChanged?.call();
+          return;
         }
       }
       _controller.dispatch(PlayerAction.toggleRecording);
@@ -1073,6 +1179,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     if (_controller.isRecording) {
       await c.stopZeroCopyRecord(rid);
+      if (!mounted || epoch != _connectEpoch) return;
       _controller.dispatch(PlayerAction.toggleRecording);
       widget.onRecordingChanged?.call();
       widget.onNotify?.call('已停止零拷贝录制');
@@ -1086,6 +1193,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
           filePrefix: '${_currentItem.platformId}_${_currentItem.roomId}',
           maxSliceDurationSecs: _controller.recordingSplitMinutes * 60,
         );
+        if (!mounted || epoch != _connectEpoch) {
+          if (ok) unawaited(c.stopZeroCopyRecord(rid));
+          return;
+        }
         if (ok) {
           _controller.dispatch(PlayerAction.toggleRecording);
           widget.onRecordingChanged?.call();
@@ -1096,6 +1207,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           widget.onNotify?.call(msg);
         }
       } on Object catch (e) {
+        if (!mounted || epoch != _connectEpoch) return;
         final msg = '启动录制失败：${e is AppErrorDto ? e.detail : e}';
         _controller.showFeedbackToast(msg);
         widget.onNotify?.call(msg);
@@ -1139,11 +1251,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     PlayerSceneMode mode, {
     required bool enabled,
   }) {
-    final active = enabled && mode.danmakuArea > 0;
+    final dmPrefs = widget.uiPreferences.danmaku;
+    final active = enabled && mode.danmakuArea > 0 && !_holdingCleanPeek;
+    final effArea = mode == PlayerSceneMode.cleanStage
+        ? (dmPrefs.areaFraction * 0.6).clamp(0.20, 1.0)
+        : dmPrefs.areaFraction;
     return DanmakuRenderConfig(
       enabled: active,
-      opacity: mode.danmakuOpacity > 0 ? mode.danmakuOpacity : 0.72,
-      areaFraction: mode.danmakuArea > 0 ? mode.danmakuArea : 0.28,
+      fontSize: dmPrefs.fontSize,
+      opacity: dmPrefs.opacity,
+      areaFraction: mode.danmakuArea > 0 ? effArea : 0.25,
+      scrollDurationSeconds: dmPrefs.scrollDurationSeconds,
       priorityOnly: mode.priorityOnly,
     );
   }
@@ -1160,6 +1278,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   Future<void> _setFullscreen(bool enter) async {
     if (_controller.isLocked || _fullscreen == enter) return;
+    if (_controller.isFullscreen != enter) {
+      _controller.dispatch(PlayerAction.toggleFullscreen);
+    }
     setState(() => _fullscreen = enter);
     try {
       if (enter) {
@@ -1180,6 +1301,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   List<DanmakuItem> _drainDanmaku(int maxBatch) {
+    final dmPrefs = widget.uiPreferences.danmaku;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final curPinned = _pinnedSuperChatsNotifier.value;
+    if (curPinned.isNotEmpty &&
+        curPinned.any((entry) => entry.expiresAtMs <= nowMs)) {
+      _pinnedSuperChatsNotifier.value = curPinned
+          .where((entry) => entry.expiresAtMs > nowMs)
+          .toList();
+    }
+
     final dmSid = _danmakuSessionId;
     if (dmSid != null &&
         widget.client != null &&
@@ -1188,20 +1319,41 @@ class _PlayerScreenState extends State<PlayerScreen> {
         dmSid,
         maxBatch: maxBatch,
       );
-      final batch = _filterGiftSpam
-          ? rawBatch.where((b) => !_isGiftSpamText(b.text)).toList()
-          : rawBatch;
+      final batch = rawBatch.where((b) {
+        if (_filterGiftSpam && _isGiftSpamText(b.text)) return false;
+        if (dmPrefs.matchesBlockedKeyword(b.text)) return false;
+        return true;
+      }).toList();
       if (batch.isNotEmpty) {
-        for (final b in batch) {
-          final userLabel = b.sender.trim().isNotEmpty ? b.sender.trim() : '观众';
-          _liveChatFeed.insert(0, (user: userLabel, text: b.displayText));
+        final nextFeed = <({String user, String text, bool isPriority})>[
+          for (final b in batch.reversed)
+            (
+              user: b.sender.trim().isNotEmpty ? b.sender.trim() : '观众',
+              text: b.displayText,
+              isPriority: b.isPriority,
+            ),
+          ..._liveChatFeedNotifier.value,
+        ];
+        if (nextFeed.length > 50) {
+          nextFeed.removeRange(50, nextFeed.length);
         }
-        if (_liveChatFeed.length > 50) {
-          _liveChatFeed.removeRange(50, _liveChatFeed.length);
+        _liveChatFeedNotifier.value = nextFeed;
+
+        if (dmPrefs.showSuperChatBar) {
+          final prios = batch.where((b) => b.isPriority).toList();
+          if (prios.isNotEmpty) {
+            final updatedPinned = <({DanmakuItem item, int expiresAtMs})>[
+              for (final p in prios) (item: p, expiresAtMs: nowMs + 10000),
+              ..._pinnedSuperChatsNotifier.value.where(
+                (e) => e.expiresAtMs > nowMs,
+              ),
+            ];
+            if (updatedPinned.length > 3) {
+              updatedPinned.removeRange(3, updatedPinned.length);
+            }
+            _pinnedSuperChatsNotifier.value = updatedPinned;
+          }
         }
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) setState(() {});
-        });
       }
       return batch;
     }
@@ -1209,7 +1361,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final take = _pendingDanmaku.length < maxBatch
         ? _pendingDanmaku.length
         : maxBatch;
-    final batch = _pendingDanmaku.sublist(0, take);
+    final batch = _pendingDanmaku
+        .sublist(0, take)
+        .where((b) => !dmPrefs.matchesBlockedKeyword(b.text))
+        .toList();
     _pendingDanmaku.removeRange(0, take);
     return batch;
   }
@@ -1264,6 +1419,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
       }
     }
+    if (oldWidget.uiPreferences.danmaku != widget.uiPreferences.danmaku) {
+      _danmakuConfig.value = _configFor(
+        _sceneMode,
+        enabled: _controller.danmakuEnabled,
+      );
+    }
     if (oldWidget.isBackgroundPaused != widget.isBackgroundPaused) {
       final shouldPlay = !widget.isBackgroundPaused;
       if (_controller.isPlaying != shouldPlay) {
@@ -1296,9 +1457,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
         SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
       );
     }
-    unawaited(_teardownActiveBackendHandles(preserveActiveRecording: true));
+    if (_controller.isRecording && widget.client != null) {
+      final rid =
+          _relaySessionId ??
+          'relay_${_currentItem.platformId}_${_currentItem.roomId}';
+      unawaited(widget.client!.stopZeroCopyRecord(rid));
+    }
+    unawaited(_teardownActiveBackendHandles(preserveActiveRecording: false));
     if (_ownsVideoEngine) unawaited(_videoEngine.dispose());
     if (_ownsMultiView) _multiView.dispose();
+    _liveChatFeedNotifier.dispose();
+    _pinnedSuperChatsNotifier.dispose();
     _controller.dispose();
     _danmakuConfig.dispose();
     super.dispose();
@@ -1670,32 +1839,251 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  void _stepQueueChannel(int delta) {
+    if (_controller.isLocked) {
+      _controller.showFeedbackToast('屏幕已锁定');
+      return;
+    }
+    final pool = _verticalPool;
+    if (pool.length <= 1) {
+      _controller.showFeedbackToast('当前播放队列仅 1 个频道');
+      return;
+    }
+    final curIdx = _indexInVerticalPool(_currentItem);
+    final nextIdx = (curIdx + delta) % pool.length;
+    final resolvedIdx = nextIdx < 0 ? nextIdx + pool.length : nextIdx;
+    final nextRoom = pool[resolvedIdx];
+    widget.onActiveRoomChanged?.call(nextRoom);
+    unawaited(_switchToRoomInternal(nextRoom, fromVerticalSwipe: false));
+    _controller.showFeedbackToast('已切台：${nextRoom.title}');
+  }
+
+  Future<void> _openDanmakuSettingsSheet() async {
+    _controller.dispatch(PlayerAction.openSheet);
+    void commitDm(DanmakuPreferences next) {
+      widget.onUiPreferencesChanged?.call(
+        widget.uiPreferences.copyWith(danmaku: next),
+      );
+      _danmakuConfig.value = _configFor(
+        _sceneMode,
+        enabled: _controller.danmakuEnabled,
+      );
+    }
+
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => _DanmakuTuningSheet(
+          initialDanmaku: widget.uiPreferences.danmaku,
+          onChanged: commitDm,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        _controller.dispatch(PlayerAction.closeSheet);
+      }
+    }
+  }
+
+  Widget _buildPinnedSuperChatBar() {
+    return ValueListenableBuilder<List<({DanmakuItem item, int expiresAtMs})>>(
+      valueListenable: _pinnedSuperChatsNotifier,
+      builder: (_, pinned, __) {
+        if (pinned.isEmpty || _holdingCleanPeek) {
+          return const SizedBox.shrink();
+        }
+        return Positioned(
+          left: 12,
+          top: 40,
+          right: 68,
+          child: IgnorePointer(
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final entry in pinned)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xD97C2D12),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: const Color(0xFFFFB74D).withValues(alpha: 0.65),
+                      ),
+                    ),
+                    child: Text(
+                      '★ ${entry.item.sender.isEmpty ? "醒目留言" : entry.item.sender}: ${entry.item.displayText}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildGestureFeedbackPill(GestureFeedbackState fb) {
+    final icon = switch (fb.kind) {
+      GestureFeedbackKind.brightness => Icons.wb_sunny_rounded,
+      GestureFeedbackKind.volume =>
+        (fb.value ?? 1.0) <= 0.01
+            ? Icons.volume_off_rounded
+            : Icons.volume_up_rounded,
+      GestureFeedbackKind.statusToast => Icons.tune_rounded,
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      decoration: BoxDecoration(
+        color: const Color(0xD9121218),
+        borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 15, color: Colors.white),
+          const SizedBox(width: 7),
+          Text(
+            fb.label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              fontFeatures: PrismTheme.tabularFeatures,
+            ),
+          ),
+          if (fb.value != null) ...[
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 56,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(99),
+                child: LinearProgressIndicator(
+                  minHeight: 3.5,
+                  value: fb.value!.clamp(0.0, 1.0),
+                  backgroundColor: Colors.white24,
+                  valueColor: const AlwaysStoppedAnimation<Color>(Colors.white),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildStageGestureLayer(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onDoubleTap: () {
-        if (_controller.isLocked) {
-          _controller.showFeedbackToast('屏幕已锁定');
-          return;
-        }
-        _controller.dispatch(PlayerAction.doubleTapCanvas);
-        unawaited(_videoEngine.setPlaying(_controller.isPlaying));
-      },
-      onVerticalDragUpdate: (details) {
-        if (_controller.isLocked) return;
-        final half = MediaQuery.sizeOf(context).width / 2;
-        final delta = -details.delta.dy / 220;
-        if (details.localPosition.dx < half) {
-          _controller.dispatch(PlayerAction.adjustBrightness, delta: delta);
-          unawaited(
-            PrismPlatformBridge.setScreenBrightness(_controller.brightness),
+    return MouseRegion(
+      onHover: (_) => _controller.dispatch(PlayerAction.pointerHover),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onDoubleTap: () {
+          if (_controller.isLocked) {
+            _controller.showFeedbackToast('屏幕已锁定');
+            return;
+          }
+          _controller.dispatch(PlayerAction.doubleTapCanvas);
+          unawaited(_videoEngine.setPlaying(_controller.isPlaying));
+        },
+        onLongPressStart: (_) {
+          if (_controller.isLocked) return;
+          HapticFeedback.lightImpact();
+          setState(() => _holdingCleanPeek = true);
+          _danmakuConfig.value = _configFor(
+            _sceneMode,
+            enabled: _controller.danmakuEnabled,
           );
-        } else {
-          _controller.dispatch(PlayerAction.adjustVolume, delta: delta);
-          unawaited(_videoEngine.setVolume(_controller.volume));
-        }
+          _controller.showFeedbackToast('长按沉浸净屏中 · 松手恢复');
+        },
+        onLongPressEnd: (_) {
+          if (!_holdingCleanPeek) return;
+          setState(() => _holdingCleanPeek = false);
+          _danmakuConfig.value = _configFor(
+            _sceneMode,
+            enabled: _controller.danmakuEnabled,
+          );
+        },
+        onVerticalDragUpdate: (details) {
+          if (_controller.isLocked) return;
+          final half = MediaQuery.sizeOf(context).width / 2;
+          final delta = -details.delta.dy / 220;
+          if (details.localPosition.dx < half) {
+            _controller.dispatch(PlayerAction.adjustBrightness, delta: delta);
+            unawaited(
+              PrismPlatformBridge.setScreenBrightness(_controller.brightness),
+            );
+          } else {
+            _controller.dispatch(PlayerAction.adjustVolume, delta: delta);
+            unawaited(_videoEngine.setVolume(_controller.volume));
+          }
+        },
+        onTap: () => _controller.dispatch(PlayerAction.tapCanvas),
+      ),
+    );
+  }
+
+  Widget _wrapStageKeyboardShortcuts(Widget child) {
+    if (widget.isCollapsed) return child;
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.space): () {
+          if (_controller.isLocked) {
+            _controller.showFeedbackToast('屏幕已锁定');
+            return;
+          }
+          _controller.dispatch(PlayerAction.togglePlayPause);
+          unawaited(_videoEngine.setPlaying(_controller.isPlaying));
+        },
+        const SingleActivator(LogicalKeyboardKey.keyM): () {
+          if (_controller.isLocked) return;
+          _controller.dispatch(PlayerAction.toggleMute);
+          unawaited(_videoEngine.setMuted(_controller.isMuted));
+        },
+        const SingleActivator(LogicalKeyboardKey.keyF): () {
+          if (_controller.isLocked) return;
+          unawaited(_setFullscreen(!_fullscreen));
+        },
+        const SingleActivator(LogicalKeyboardKey.keyD): () {
+          if (_controller.isLocked) return;
+          _controller.dispatch(PlayerAction.toggleDanmaku);
+          _danmakuConfig.value = _configFor(
+            _sceneMode,
+            enabled: _controller.danmakuEnabled,
+          );
+        },
+        const SingleActivator(LogicalKeyboardKey.keyR): () {
+          unawaited(_toggleRealRecording());
+        },
+        const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+            _stepQueueChannel(-1),
+        const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+            _stepQueueChannel(1),
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_controller.isLocked) {
+            _controller.showFeedbackToast('请先轻点右侧锁图标解锁');
+            return;
+          }
+          if (_fullscreen) {
+            unawaited(_setFullscreen(false));
+          } else {
+            _collapse();
+          }
+        },
       },
-      onTap: () => _controller.dispatch(PlayerAction.tapCanvas),
+      child: Focus(autofocus: !widget.isCollapsed, child: child),
     );
   }
 
@@ -1722,274 +2110,597 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 .format
                 .toUpperCase()
           : item.specBadge;
-      return PopScope(
-        canPop: false,
-        onPopInvokedWithResult: (didPop, _) {
-          if (!didPop) {
-            if (_controller.isLocked) {
-              _controller.showFeedbackToast('请先轻点右侧锁图标解锁');
-            } else {
-              unawaited(_setFullscreen(false));
+      final statsBadge = _relayStats != null
+          ? '$lineFormat · ${_formatBytes(_relayStats!.bytesTransferred)}'
+          : lineFormat;
+      return _wrapStageKeyboardShortcuts(
+        PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) {
+              if (_controller.isLocked) {
+                _controller.showFeedbackToast('请先轻点右侧锁图标解锁');
+              } else {
+                unawaited(_setFullscreen(false));
+              }
             }
-          }
-        },
-        child: Material(
-          color: Colors.black,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              _buildVideoSurfaceLayer(item, lineFormat),
-              _buildStatusOverlay(),
-              DanmakuCanvasOverlay(
-                configListenable: _danmakuConfig,
-                drainFrameBatch: _drainDanmaku,
-              ),
-              _buildStageGestureLayer(context),
-              ListenableBuilder(
-                listenable: _controller,
-                builder: (_, __) {
-                  return Stack(
-                    children: [
-                      if (_controller.overlayState ==
-                          PlayerOverlayState.visible)
-                        Positioned(
-                          top: 16,
-                          left: 16,
-                          child: SafeArea(
-                            child: ExpressivePressable(
-                              pressedScale: 0.92,
-                              onTap: () => unawaited(_setFullscreen(false)),
-                              child: Container(
-                                width: 38,
-                                height: 38,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  color: Colors.black.withValues(alpha: 0.56),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.16),
+          },
+          child: Material(
+            color: Colors.black,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _buildVideoSurfaceLayer(item, lineFormat),
+                _buildStatusOverlay(),
+                DanmakuCanvasOverlay(
+                  configListenable: _danmakuConfig,
+                  drainFrameBatch: _drainDanmaku,
+                ),
+                _buildPinnedSuperChatBar(),
+                _buildStageGestureLayer(context),
+                ListenableBuilder(
+                  listenable: _controller,
+                  builder: (_, __) {
+                    final hudVisible =
+                        !_holdingCleanPeek &&
+                        (_controller.overlayState ==
+                                PlayerOverlayState.visible ||
+                            _controller.overlayState ==
+                                PlayerOverlayState.sheetOpen);
+                    return Stack(
+                      children: [
+                        if (hudVisible)
+                          Positioned(
+                            top: 12,
+                            left: 16,
+                            right: 68,
+                            child: SafeArea(
+                              child: Row(
+                                children: [
+                                  ExpressivePressable(
+                                    pressedScale: 0.92,
+                                    onTap: () =>
+                                        unawaited(_setFullscreen(false)),
+                                    child: Container(
+                                      width: 38,
+                                      height: 38,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(
+                                          alpha: 0.60,
+                                        ),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: Colors.white.withValues(
+                                            alpha: 0.16,
+                                          ),
+                                        ),
+                                      ),
+                                      child: const Icon(
+                                        Icons.fullscreen_exit_rounded,
+                                        size: 20,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          item.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        Text(
+                                          '${item.creatorName} · ${item.displayPlatform} · $statsBadge',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 11.5,
+                                            fontFeatures:
+                                                PrismTheme.tabularFeatures,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  ExpressivePressable(
+                                    pressedScale: 0.93,
+                                    onTap: () =>
+                                        unawaited(_openDanmakuSettingsSheet()),
+                                    child: Container(
+                                      height: 32,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 11,
+                                      ),
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(
+                                          alpha: 0.60,
+                                        ),
+                                        borderRadius: BorderRadius.circular(
+                                          PrismTheme.pillRadius,
+                                        ),
+                                      ),
+                                      child: const Text(
+                                        '弹幕调优',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  ExpressivePressable(
+                                    pressedScale: 0.93,
+                                    onTap: _openLineAndRecordSheet,
+                                    child: Container(
+                                      height: 32,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 11,
+                                      ),
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(
+                                          alpha: 0.60,
+                                        ),
+                                        borderRadius: BorderRadius.circular(
+                                          PrismTheme.pillRadius,
+                                        ),
+                                      ),
+                                      child: const Text(
+                                        '画质/线路',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        if (!_holdingCleanPeek &&
+                            _controller.overlayState !=
+                                PlayerOverlayState.hidden)
+                          Positioned(
+                            right: 16,
+                            top: 12,
+                            child: SafeArea(
+                              child: ExpressivePressable(
+                                pressedScale: 0.92,
+                                onTap: () => _controller.dispatch(
+                                  PlayerAction.toggleLock,
+                                ),
+                                child: Container(
+                                  width: 38,
+                                  height: 38,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: _controller.isLocked
+                                        ? Colors.white
+                                        : Colors.black.withValues(alpha: 0.60),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    _controller.isLocked
+                                        ? Icons.lock_rounded
+                                        : Icons.lock_open_rounded,
+                                    size: 18,
+                                    color: _controller.isLocked
+                                        ? Colors.black
+                                        : Colors.white,
                                   ),
                                 ),
-                                child: const Icon(
-                                  Icons.fullscreen_exit_rounded,
-                                  size: 20,
-                                  color: Colors.white,
-                                ),
                               ),
                             ),
                           ),
-                        ),
-                      if (_controller.overlayState != PlayerOverlayState.hidden)
-                        Positioned(
-                          right: 16,
-                          top: 16,
-                          child: SafeArea(
-                            child: ExpressivePressable(
-                              pressedScale: 0.92,
-                              onTap: () =>
-                                  _controller.dispatch(PlayerAction.toggleLock),
-                              child: Container(
-                                width: 38,
-                                height: 38,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  color: _controller.isLocked
-                                      ? Colors.white
-                                      : Colors.black.withValues(alpha: 0.56),
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Icon(
-                                  _controller.isLocked
-                                      ? Icons.lock_rounded
-                                      : Icons.lock_open_rounded,
-                                  size: 18,
-                                  color: _controller.isLocked
-                                      ? Colors.black
-                                      : Colors.white,
-                                ),
+                        if (hudVisible)
+                          Positioned(
+                            left: 16,
+                            right: 16,
+                            bottom: 14,
+                            child: SafeArea(
+                              top: false,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      ExpressivePressable(
+                                        pressedScale: 0.92,
+                                        onTap: () {
+                                          _controller.dispatch(
+                                            PlayerAction.togglePlayPause,
+                                          );
+                                          unawaited(
+                                            _videoEngine.setPlaying(
+                                              _controller.isPlaying,
+                                            ),
+                                          );
+                                        },
+                                        child: Container(
+                                          width: 36,
+                                          height: 36,
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: Colors.black.withValues(
+                                              alpha: 0.62,
+                                            ),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Icon(
+                                            _controller.isPlaying
+                                                ? Icons.pause_rounded
+                                                : Icons.play_arrow_rounded,
+                                            color: Colors.white,
+                                            size: 19,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      ExpressivePressable(
+                                        pressedScale: 0.92,
+                                        onTap: () {
+                                          _controller.dispatch(
+                                            PlayerAction.toggleMute,
+                                          );
+                                          unawaited(
+                                            _videoEngine.setMuted(
+                                              _controller.isMuted,
+                                            ),
+                                          );
+                                        },
+                                        child: Container(
+                                          width: 36,
+                                          height: 36,
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: Colors.black.withValues(
+                                              alpha: 0.62,
+                                            ),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Icon(
+                                            _controller.isMuted
+                                                ? Icons.volume_off_rounded
+                                                : Icons.volume_up_rounded,
+                                            color: Colors.white,
+                                            size: 18,
+                                          ),
+                                        ),
+                                      ),
+                                      if (_verticalPool.length > 1) ...[
+                                        const SizedBox(width: 8),
+                                        ExpressivePressable(
+                                          pressedScale: 0.92,
+                                          onTap: () => _stepQueueChannel(-1),
+                                          child: Container(
+                                            height: 32,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                            ),
+                                            alignment: Alignment.center,
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withValues(
+                                                alpha: 0.62,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(
+                                                    PrismTheme.pillRadius,
+                                                  ),
+                                            ),
+                                            child: const Text(
+                                              '上一台',
+                                              style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        ExpressivePressable(
+                                          pressedScale: 0.92,
+                                          onTap: () => _stepQueueChannel(1),
+                                          child: Container(
+                                            height: 32,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                            ),
+                                            alignment: Alignment.center,
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withValues(
+                                                alpha: 0.62,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(
+                                                    PrismTheme.pillRadius,
+                                                  ),
+                                            ),
+                                            child: const Text(
+                                              '下一台',
+                                              style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      for (final entry in const [
+                                        (PlayerSceneMode.pureImmersion, '纯享'),
+                                        (PlayerSceneMode.cleanStage, '洁净'),
+                                        (PlayerSceneMode.esportsDanmaku, '弹幕'),
+                                      ]) ...[
+                                        ExpressivePressable(
+                                          pressedScale: 0.94,
+                                          onTap: () {
+                                            final sc = entry.$1;
+                                            setState(() => _sceneMode = sc);
+                                            final enableDm = sc.danmakuArea > 0;
+                                            _controller.syncDanmakuEnabled(
+                                              enableDm,
+                                            );
+                                            _danmakuConfig.value = _configFor(
+                                              sc,
+                                              enabled: enableDm,
+                                            );
+                                          },
+                                          child: Container(
+                                            height: 30,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                            ),
+                                            alignment: Alignment.center,
+                                            decoration: BoxDecoration(
+                                              color: _sceneMode == entry.$1
+                                                  ? Colors.white
+                                                  : Colors.black.withValues(
+                                                      alpha: 0.60,
+                                                    ),
+                                              borderRadius:
+                                                  BorderRadius.circular(
+                                                    PrismTheme.pillRadius,
+                                                  ),
+                                            ),
+                                            child: Text(
+                                              entry.$2,
+                                              style: TextStyle(
+                                                color: _sceneMode == entry.$1
+                                                    ? Colors.black
+                                                    : Colors.white,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                      ],
+                                      ExpressivePressable(
+                                        onTap: _toggleRealRecording,
+                                        child: Container(
+                                          height: 32,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 11,
+                                          ),
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: _controller.isRecording
+                                                ? const Color(0xFFFF2D55)
+                                                : Colors.black.withValues(
+                                                    alpha: 0.62,
+                                                  ),
+                                            borderRadius: BorderRadius.circular(
+                                              PrismTheme.pillRadius,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            _controller.isRecording
+                                                ? '● ${_controller.formattedRecordingElapsed}'
+                                                : '直录',
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w700,
+                                              fontFeatures:
+                                                  PrismTheme.tabularFeatures,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
                               ),
                             ),
                           ),
-                        ),
-                    ],
-                  );
-                },
-              ),
-              ListenableBuilder(
-                listenable: _controller,
-                builder: (_, __) {
-                  final fb = _controller.gestureFeedback;
-                  if (fb == null) return const SizedBox.shrink();
-                  return Positioned(
-                    top: 18,
-                    left: 0,
-                    right: 0,
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xCC121218),
-                          borderRadius: BorderRadius.circular(
-                            PrismTheme.pillRadius,
-                          ),
-                        ),
-                        child: Text(
-                          fb.label,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ],
+                      ],
+                    );
+                  },
+                ),
+                ListenableBuilder(
+                  listenable: _controller,
+                  builder: (_, __) {
+                    final fb = _controller.gestureFeedback;
+                    if (fb == null) return const SizedBox.shrink();
+                    return Positioned(
+                      top: 18,
+                      left: 0,
+                      right: 0,
+                      child: Center(child: _buildGestureFeedbackPill(fb)),
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       );
     }
 
-    return PopScope(
-      canPop: widget.onCollapseToMiniPlayer == null,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _collapse();
-      },
-      child: Material(
-        color: const Color(0xFF050507),
-        child: Column(
-          children: [
-            // Unified Stage Top Chrome
-            Padding(
-              padding: EdgeInsets.fromLTRB(14, topPad + 8, 14, 10),
-              child: Row(
-                children: [
-                  ExpressivePressable(
-                    pressedScale: 0.92,
-                    onTap: _collapse,
-                    child: Container(
-                      height: 34,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
+    return _wrapStageKeyboardShortcuts(
+      PopScope(
+        canPop: widget.onCollapseToMiniPlayer == null,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _collapse();
+        },
+        child: Material(
+          color: const Color(0xFF050507),
+          child: Column(
+            children: [
+              // Unified Stage Top Chrome
+              Padding(
+                padding: EdgeInsets.fromLTRB(14, topPad + 8, 14, 10),
+                child: Row(
+                  children: [
+                    ExpressivePressable(
+                      pressedScale: 0.92,
+                      onTap: _collapse,
+                      child: Container(
+                        height: 34,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(
+                            PrismTheme.pillRadius,
+                          ),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.14),
+                          ),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 18,
+                              color: Colors.white,
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              '灵动小窗',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    Container(
+                      padding: const EdgeInsets.all(3),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.12),
+                        color: Colors.white.withValues(alpha: 0.10),
                         borderRadius: BorderRadius.circular(
                           PrismTheme.pillRadius,
                         ),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.14),
-                        ),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            Icons.keyboard_arrow_down_rounded,
-                            size: 18,
-                            color: Colors.white,
-                          ),
-                          SizedBox(width: 4),
-                          Text(
-                            '灵动小窗',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
+                          for (final m in StageLayoutMode.values)
+                            GestureDetector(
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                final wasDirector = _isDirectorActive;
+                                setState(() {
+                                  _mode = m;
+                                  if (m == StageLayoutMode.vertical) {
+                                    _verticalPageController?.dispose();
+                                    _verticalPageController = PageController(
+                                      initialPage: _indexInVerticalPool(
+                                        _currentItem,
+                                      ),
+                                    );
+                                  }
+                                });
+                                _syncMainEngineForDirector(
+                                  wasDirector: wasDirector,
+                                );
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 180),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: _mode == m
+                                      ? Colors.white
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(
+                                    PrismTheme.pillRadius,
+                                  ),
+                                ),
+                                child: Text(
+                                  m.label,
+                                  style: TextStyle(
+                                    color: _mode == m
+                                        ? Colors.black
+                                        : const Color(0xB8FFFFFF),
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
                         ],
                       ),
                     ),
-                  ),
-                  const Spacer(),
-                  Container(
-                    padding: const EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.10),
-                      borderRadius: BorderRadius.circular(
-                        PrismTheme.pillRadius,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (final m in StageLayoutMode.values)
-                          GestureDetector(
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              final wasDirector = _isDirectorActive;
-                              setState(() {
-                                _mode = m;
-                                if (m == StageLayoutMode.vertical) {
-                                  _verticalPageController?.dispose();
-                                  _verticalPageController = PageController(
-                                    initialPage: _indexInVerticalPool(
-                                      _currentItem,
-                                    ),
-                                  );
-                                }
-                              });
-                              _syncMainEngineForDirector(
-                                wasDirector: wasDirector,
-                              );
-                            },
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 180),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: _mode == m
-                                    ? Colors.white
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(
-                                  PrismTheme.pillRadius,
-                                ),
-                              ),
-                              child: Text(
-                                m.label,
-                                style: TextStyle(
-                                  color: _mode == m
-                                      ? Colors.black
-                                      : const Color(0xB8FFFFFF),
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
 
-            // Body switched by 3 flagship modes
-            Expanded(
-              child: switch (_mode) {
-                StageLayoutMode.cinema => _buildCinemaStage(context),
-                StageLayoutMode.vertical => _buildVerticalStage(context),
-                StageLayoutMode.director =>
-                  (widget.isCollapsed || _inPip)
-                      ? const SizedBox.shrink()
-                      : MultiViewDirectorBody(
-                          controller: _multiView,
-                          client: widget.client,
-                          includePrivate: widget.includePrivate,
-                          isTvMode: widget.isTvMode,
-                          availableRooms: widget.queue,
-                          animateArtwork: widget.animateArtwork,
-                          onPromoteNotify: widget.onNotify,
-                        ),
-              },
-            ),
-          ],
+              // Body switched by 3 flagship modes
+              Expanded(
+                child: switch (_mode) {
+                  StageLayoutMode.cinema => _buildCinemaStage(context),
+                  StageLayoutMode.vertical => _buildVerticalStage(context),
+                  StageLayoutMode.director => MultiViewDirectorBody(
+                    controller: _multiView,
+                    client: widget.client,
+                    includePrivate: widget.includePrivate,
+                    isTvMode: widget.isTvMode,
+                    isSuspended: widget.isCollapsed || _inPip,
+                    availableRooms: widget.queue,
+                    uiPreferences: widget.uiPreferences,
+                    onUiPreferencesChanged: widget.onUiPreferencesChanged,
+                    animateArtwork: widget.animateArtwork,
+                    onPromoteNotify: widget.onNotify,
+                  ),
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2171,269 +2882,274 @@ class _PlayerScreenState extends State<PlayerScreen> {
         ? '$lineFormat · ${_formatBytes(_relayStats!.bytesTransferred)}'
         : lineFormat;
 
+    final maxStageHeight = (MediaQuery.sizeOf(context).height * 0.54).clamp(
+      180.0,
+      720.0,
+    );
     return Column(
       children: [
-        // 16:9 Pure Cinema Frame
-        AspectRatio(
-          aspectRatio: 16 / 9,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              _buildVideoSurfaceLayer(item, lineFormat),
-              _buildStatusOverlay(),
-              DanmakuCanvasOverlay(
-                configListenable: _danmakuConfig,
-                drainFrameBatch: _drainDanmaku,
-              ),
-              _buildStageGestureLayer(context),
-              // Top-center Transient Gesture Feedback Capsule
-              ListenableBuilder(
-                listenable: _controller,
-                builder: (_, __) {
-                  final fb = _controller.gestureFeedback;
-                  if (fb == null) return const SizedBox.shrink();
-                  return Positioned(
-                    top: 12,
-                    left: 0,
-                    right: 0,
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xCC121218),
-                          borderRadius: BorderRadius.circular(
-                            PrismTheme.pillRadius,
-                          ),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.16),
-                          ),
-                        ),
-                        child: Text(
-                          fb.label,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            fontFeatures: PrismTheme.tabularFeatures,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-              // Bottom telemetry & HUD controls
-              Positioned(
-                left: 14,
-                right: 14,
-                bottom: 12,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        // 16:9 Pure Cinema Frame (capped on wide/short viewports to prevent bottom overflow)
+        ColoredBox(
+          color: Colors.black,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxStageHeight),
+            child: Center(
+              child: AspectRatio(
+                aspectRatio: 16 / 9,
+                child: Stack(
+                  fit: StackFit.expand,
                   children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ListenableBuilder(
-                          listenable: _controller,
-                          builder: (_, __) => ExpressivePressable(
-                            pressedScale: 0.90,
-                            onTap: () {
-                              if (_controller.isLocked) {
-                                _controller.showFeedbackToast('屏幕已锁定');
-                                return;
-                              }
-                              _controller.dispatch(
-                                PlayerAction.togglePlayPause,
-                              );
-                              unawaited(
-                                _videoEngine.setPlaying(_controller.isPlaying),
-                              );
-                            },
-                            child: Semantics(
-                              button: true,
-                              label: _controller.isPlaying ? '暂停播放' : '恢复播放',
-                              child: Container(
-                                width: 28,
-                                height: 28,
-                                alignment: Alignment.center,
+                    _buildVideoSurfaceLayer(item, lineFormat),
+                    _buildStatusOverlay(),
+                    DanmakuCanvasOverlay(
+                      configListenable: _danmakuConfig,
+                      drainFrameBatch: _drainDanmaku,
+                    ),
+                    _buildPinnedSuperChatBar(),
+                    _buildStageGestureLayer(context),
+                    // Top-center Transient Gesture Feedback Capsule
+                    ListenableBuilder(
+                      listenable: _controller,
+                      builder: (_, __) {
+                        final fb = _controller.gestureFeedback;
+                        if (fb == null) return const SizedBox.shrink();
+                        return Positioned(
+                          top: 12,
+                          left: 0,
+                          right: 0,
+                          child: Center(child: _buildGestureFeedbackPill(fb)),
+                        );
+                      },
+                    ),
+                    // Bottom telemetry & HUD controls
+                    Positioned(
+                      left: 14,
+                      right: 14,
+                      bottom: 12,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ListenableBuilder(
+                                listenable: _controller,
+                                builder: (_, __) => ExpressivePressable(
+                                  pressedScale: 0.90,
+                                  onTap: () {
+                                    if (_controller.isLocked) {
+                                      _controller.showFeedbackToast('屏幕已锁定');
+                                      return;
+                                    }
+                                    _controller.dispatch(
+                                      PlayerAction.togglePlayPause,
+                                    );
+                                    unawaited(
+                                      _videoEngine.setPlaying(
+                                        _controller.isPlaying,
+                                      ),
+                                    );
+                                  },
+                                  child: Semantics(
+                                    button: true,
+                                    label: _controller.isPlaying
+                                        ? '暂停播放'
+                                        : '恢复播放',
+                                    child: Container(
+                                      width: 28,
+                                      height: 28,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(
+                                          alpha: 0.56,
+                                        ),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Icon(
+                                        _controller.isPlaying
+                                            ? Icons.pause_rounded
+                                            : Icons.play_arrow_rounded,
+                                        size: 16,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
                                 decoration: BoxDecoration(
                                   color: Colors.black.withValues(alpha: 0.56),
-                                  shape: BoxShape.circle,
+                                  borderRadius: BorderRadius.circular(
+                                    PrismTheme.pillRadius,
+                                  ),
                                 ),
-                                child: Icon(
-                                  _controller.isPlaying
-                                      ? Icons.pause_rounded
-                                      : Icons.play_arrow_rounded,
-                                  size: 16,
-                                  color: Colors.white,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.56),
-                            borderRadius: BorderRadius.circular(
-                              PrismTheme.pillRadius,
-                            ),
-                          ),
-                          child: Text(
-                            statsBadge,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: PrismTheme.tabularFeatures,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ListenableBuilder(
-                          listenable: _controller,
-                          builder: (_, __) => ExpressivePressable(
-                            onTap: _toggleRealRecording,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: _controller.isRecording
-                                    ? const Color(0xFFFF2D55)
-                                    : Colors.black.withValues(alpha: 0.56),
-                                borderRadius: BorderRadius.circular(
-                                  PrismTheme.pillRadius,
+                                child: Text(
+                                  statsBadge,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    fontFeatures: PrismTheme.tabularFeatures,
+                                  ),
                                 ),
                               ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 6,
-                                    height: 6,
+                            ],
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ListenableBuilder(
+                                listenable: _controller,
+                                builder: (_, __) => ExpressivePressable(
+                                  onTap: _toggleRealRecording,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
                                     decoration: BoxDecoration(
                                       color: _controller.isRecording
-                                          ? Colors.white
-                                          : const Color(0xFFFF2D55),
-                                      shape: BoxShape.circle,
+                                          ? const Color(0xFFFF2D55)
+                                          : Colors.black.withValues(
+                                              alpha: 0.56,
+                                            ),
+                                      borderRadius: BorderRadius.circular(
+                                        PrismTheme.pillRadius,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Container(
+                                          width: 6,
+                                          height: 6,
+                                          decoration: BoxDecoration(
+                                            color: _controller.isRecording
+                                                ? Colors.white
+                                                : const Color(0xFFFF2D55),
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 5),
+                                        Text(
+                                          _controller.isRecording
+                                              ? 'REC ${_controller.formattedRecordingElapsed}'
+                                              : '直录',
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w700,
+                                            fontFeatures:
+                                                PrismTheme.tabularFeatures,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                  const SizedBox(width: 5),
-                                  Text(
-                                    _controller.isRecording
-                                        ? 'REC ${_controller.formattedRecordingElapsed}'
-                                        : '直录',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w700,
-                                      fontFeatures: PrismTheme.tabularFeatures,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              ListenableBuilder(
+                                listenable: _controller,
+                                builder: (_, __) => ExpressivePressable(
+                                  pressedScale: 0.90,
+                                  onTap: () => _controller.dispatch(
+                                    PlayerAction.toggleLock,
+                                  ),
+                                  child: Semantics(
+                                    button: true,
+                                    label: _controller.isLocked
+                                        ? '解锁屏幕'
+                                        : '锁定屏幕',
+                                    child: Container(
+                                      width: 28,
+                                      height: 28,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: _controller.isLocked
+                                            ? Colors.white
+                                            : Colors.black.withValues(
+                                                alpha: 0.56,
+                                              ),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Icon(
+                                        _controller.isLocked
+                                            ? Icons.lock_rounded
+                                            : Icons.lock_open_rounded,
+                                        size: 14,
+                                        color: _controller.isLocked
+                                            ? Colors.black
+                                            : Colors.white,
+                                      ),
                                     ),
                                   ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        ListenableBuilder(
-                          listenable: _controller,
-                          builder: (_, __) => ExpressivePressable(
-                            pressedScale: 0.90,
-                            onTap: () =>
-                                _controller.dispatch(PlayerAction.toggleLock),
-                            child: Semantics(
-                              button: true,
-                              label: _controller.isLocked ? '解锁屏幕' : '锁定屏幕',
-                              child: Container(
-                                width: 28,
-                                height: 28,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  color: _controller.isLocked
-                                      ? Colors.white
-                                      : Colors.black.withValues(alpha: 0.56),
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Icon(
-                                  _controller.isLocked
-                                      ? Icons.lock_rounded
-                                      : Icons.lock_open_rounded,
-                                  size: 14,
-                                  color: _controller.isLocked
-                                      ? Colors.black
-                                      : Colors.white,
                                 ),
                               ),
-                            ),
+                              const SizedBox(width: 6),
+                              ExpressivePressable(
+                                pressedScale: 0.90,
+                                onTap: () async {
+                                  final sz = _boundEngine?.videoSize.value;
+                                  final ok =
+                                      await PrismPlatformBridge.enterPipMode(
+                                        width: sz?.width ?? 16,
+                                        height: sz?.height ?? 9,
+                                      );
+                                  if (!ok && mounted) {
+                                    _controller.showFeedbackToast(
+                                      '当前设备暂不支持画中画',
+                                    );
+                                  }
+                                },
+                                child: Container(
+                                  width: 28,
+                                  height: 28,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.56),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: const Icon(
+                                    Icons.picture_in_picture_alt_rounded,
+                                    size: 15,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              ExpressivePressable(
+                                pressedScale: 0.90,
+                                onTap: () => unawaited(_setFullscreen(true)),
+                                child: Container(
+                                  width: 28,
+                                  height: 28,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.56),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: const Icon(
+                                    Icons.fullscreen_rounded,
+                                    size: 17,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                        const SizedBox(width: 6),
-                        ExpressivePressable(
-                          pressedScale: 0.90,
-                          onTap: () async {
-                            final sz = _boundEngine?.videoSize.value;
-                            final ok = await PrismPlatformBridge.enterPipMode(
-                              width: sz?.width ?? 16,
-                              height: sz?.height ?? 9,
-                            );
-                            if (!ok && mounted) {
-                              _controller.showFeedbackToast('当前设备暂不支持画中画');
-                            }
-                          },
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.56),
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.picture_in_picture_alt_rounded,
-                              size: 15,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        ExpressivePressable(
-                          pressedScale: 0.90,
-                          onTap: () => unawaited(_setFullscreen(true)),
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.56),
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.fullscreen_rounded,
-                              size: 17,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
 
@@ -2629,6 +3345,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     const SizedBox(width: 8),
                     ExpressivePressable(
                       pressedScale: 0.94,
+                      onTap: () => unawaited(_openDanmakuSettingsSheet()),
+                      child: Container(
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(
+                            PrismTheme.pillRadius,
+                          ),
+                        ),
+                        child: const Text(
+                          '弹幕调优',
+                          style: TextStyle(
+                            color: Color(0xD0FFFFFF),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ExpressivePressable(
+                      pressedScale: 0.94,
                       onTap: _openLineAndRecordSheet,
                       child: Container(
                         height: 30,
@@ -2681,87 +3421,102 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ),
               ),
               const SizedBox(height: 14),
-              if (_liveChatFeed.isNotEmpty)
-                for (final line in _liveChatFeed)
-                  _EditorialChatLine(user: line.user, message: line.text)
-              else if (!widget.enablePreviewSeed)
-                switch (_danmakuState) {
-                  _DanmakuConnState.connecting => const Text(
-                    '正在连接实时弹幕通道…',
-                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
-                  ),
-                  _DanmakuConnState.connected => const Text(
-                    '弹幕通道已连接，等待观众实时发言…',
-                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
-                  ),
-                  _DanmakuConnState.unsupported => const Text(
-                    '当前信号源不支持实时弹幕（IPTV / 本地录制 / 扩展源）',
-                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
-                  ),
-                  _DanmakuConnState.failed => Column(
+              ValueListenableBuilder<
+                List<({String user, String text, bool isPriority})>
+              >(
+                valueListenable: _liveChatFeedNotifier,
+                builder: (_, chatFeed, __) {
+                  if (chatFeed.isNotEmpty) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final line in chatFeed)
+                          _EditorialChatLine(
+                            user: line.isPriority
+                                ? '★ ${line.user}'
+                                : line.user,
+                            message: line.text,
+                          ),
+                      ],
+                    );
+                  }
+                  if (!widget.enablePreviewSeed) {
+                    return _buildEmptyDanmakuState();
+                  }
+                  return const Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        '弹幕连接失败：${_danmakuError ?? '连接异常'}',
-                        style: const TextStyle(
-                          color: Color(0xFFFF8A80),
-                          fontSize: 13,
-                        ),
+                      _EditorialChatLine(
+                        user: '林间风',
+                        message: '去掉廉价彩色角标之后整个直播间高级感直接拉满了。',
                       ),
-                      const SizedBox(height: 10),
-                      ExpressivePressable(
-                        pressedScale: 0.94,
-                        onTap: () => unawaited(_reconnectDanmaku()),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(
-                              PrismTheme.pillRadius,
-                            ),
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.20),
-                            ),
-                          ),
-                          child: const Text(
-                            '重连弹幕',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
+                      _EditorialChatLine(
+                        user: 'K90Pro',
+                        message: '点左上角收起，画面直接吸附到底部悬浮胶囊上面。',
+                      ),
+                      _EditorialChatLine(
+                        user: '夜航者',
+                        message: '1+2 导播同屏在手机竖屏上终于能看清主舞台细节了。',
                       ),
                     ],
-                  ),
-                  _DanmakuConnState.idle => const Text(
-                    '等待实时弹幕通道就绪…',
-                    style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
-                  ),
-                }
-              else ...[
-                const _EditorialChatLine(
-                  user: '林间风',
-                  message: '去掉廉价彩色角标之后整个直播间高级感直接拉满了。',
-                ),
-                const _EditorialChatLine(
-                  user: 'K90Pro',
-                  message: '点左上角收起，画面直接吸附到底部悬浮胶囊上面。',
-                ),
-                const _EditorialChatLine(
-                  user: '夜航者',
-                  message: '1+2 导播同屏在手机竖屏上终于能看清主舞台细节了。',
-                ),
-              ],
+                  );
+                },
+              ),
             ],
           ),
         ),
       ],
     );
+  }
+
+  Widget _buildEmptyDanmakuState() {
+    return switch (_danmakuState) {
+      _DanmakuConnState.connecting => const Text(
+        '正在连接实时弹幕通道…',
+        style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+      ),
+      _DanmakuConnState.connected => const Text(
+        '弹幕通道已连接，等待观众实时发言…',
+        style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+      ),
+      _DanmakuConnState.unsupported => const Text(
+        '当前信号源不支持实时弹幕（IPTV / 本地录制 / 扩展源）',
+        style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+      ),
+      _DanmakuConnState.failed => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '弹幕连接失败：${_danmakuError ?? '连接异常'}',
+            style: const TextStyle(color: Color(0xFFFF8A80), fontSize: 13),
+          ),
+          const SizedBox(height: 10),
+          ExpressivePressable(
+            pressedScale: 0.94,
+            onTap: () => unawaited(_reconnectDanmaku()),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(PrismTheme.pillRadius),
+              ),
+              child: const Text(
+                '重连弹幕',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      _DanmakuConnState.idle => const Text(
+        '等待实时弹幕通道就绪…',
+        style: TextStyle(color: Color(0x88FFFFFF), fontSize: 13),
+      ),
+    };
   }
 
   Widget _buildVerticalStage(BuildContext context) {
@@ -3021,6 +3776,286 @@ class _StageRoundAction extends StatelessWidget {
           border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
         ),
         child: Icon(icon, size: 20, color: color),
+      ),
+    );
+  }
+}
+
+class _DanmakuTuningSheet extends StatefulWidget {
+  const _DanmakuTuningSheet({
+    required this.initialDanmaku,
+    required this.onChanged,
+  });
+
+  final DanmakuPreferences initialDanmaku;
+  final ValueChanged<DanmakuPreferences> onChanged;
+
+  @override
+  State<_DanmakuTuningSheet> createState() => _DanmakuTuningSheetState();
+}
+
+class _DanmakuTuningSheetState extends State<_DanmakuTuningSheet> {
+  final TextEditingController _kwCtrl = TextEditingController();
+  late DanmakuPreferences _localDm;
+
+  @override
+  void initState() {
+    super.initState();
+    _localDm = widget.initialDanmaku;
+  }
+
+  @override
+  void dispose() {
+    _kwCtrl.dispose();
+    super.dispose();
+  }
+
+  void _update(DanmakuPreferences next) {
+    setState(() => _localDm = next);
+    widget.onChanged(next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          10,
+          0,
+          10,
+          MediaQuery.viewInsetsOf(context).bottom + 10,
+        ),
+        child: PrismOpticalSurface(
+          color: const Color(0xF214141C),
+          radius: PrismTheme.sheetRadius,
+          borderColor: Colors.white.withValues(alpha: 0.14),
+          elevatedShadow: true,
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '弹幕渲染与关键词屏蔽',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '字号 ${_localDm.fontSize.toStringAsFixed(0)} pt · 不透明度 ${(_localDm.opacity * 100).round()}% · 滚动 ${_localDm.scrollDurationSeconds.toStringAsFixed(1)}s',
+                    style: const TextStyle(
+                      color: Color(0xB8FFFFFF),
+                      fontSize: 12,
+                      fontFeatures: PrismTheme.tabularFeatures,
+                    ),
+                  ),
+                  Slider(
+                    value: _localDm.fontSize,
+                    min: 11.0,
+                    max: 26.0,
+                    divisions: 15,
+                    activeColor: Colors.white,
+                    onChanged: (v) => _update(_localDm.copyWith(fontSize: v)),
+                  ),
+                  Slider(
+                    value: _localDm.opacity,
+                    min: 0.20,
+                    max: 1.0,
+                    divisions: 16,
+                    activeColor: Colors.white,
+                    onChanged: (v) => _update(_localDm.copyWith(opacity: v)),
+                  ),
+                  Slider(
+                    value: _localDm.scrollDurationSeconds,
+                    min: 4.0,
+                    max: 14.0,
+                    divisions: 20,
+                    activeColor: Colors.white,
+                    onChanged: (v) =>
+                        _update(_localDm.copyWith(scrollDurationSeconds: v)),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '画面显示区域占比',
+                    style: TextStyle(
+                      color: Color(0xB8FFFFFF),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (final area in const [
+                        (0.25, '1/4 屏'),
+                        (0.50, '半屏'),
+                        (0.75, '3/4 屏'),
+                        (1.00, '全屏'),
+                      ]) ...[
+                        Expanded(
+                          child: ExpressivePressable(
+                            pressedScale: 0.95,
+                            onTap: () => _update(
+                              _localDm.copyWith(areaFraction: area.$1),
+                            ),
+                            child: Container(
+                              height: 32,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color:
+                                    (_localDm.areaFraction - area.$1).abs() <
+                                        0.05
+                                    ? Colors.white
+                                    : Colors.white.withValues(alpha: 0.09),
+                                borderRadius: BorderRadius.circular(
+                                  PrismTheme.pillRadius,
+                                ),
+                              ),
+                              child: Text(
+                                area.$2,
+                                style: TextStyle(
+                                  color:
+                                      (_localDm.areaFraction - area.$1).abs() <
+                                          0.05
+                                      ? Colors.black
+                                      : Colors.white,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (area.$1 < 1.0) const SizedBox(width: 8),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    activeThumbColor: Colors.white,
+                    title: const Text(
+                      '顶部醒目留言 (SuperChat) 驻留胶囊',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    value: _localDm.showSuperChatBar,
+                    onChanged: (v) =>
+                        _update(_localDm.copyWith(showSuperChatBar: v)),
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _kwCtrl,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: '添加屏蔽关键词（如：剧透、刷屏词）',
+                            hintStyle: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 12,
+                            ),
+                            filled: true,
+                            fillColor: Colors.white.withValues(alpha: 0.08),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ExpressivePressable(
+                        onTap: () {
+                          final kw = _kwCtrl.text.trim();
+                          if (kw.isEmpty) return;
+                          _kwCtrl.clear();
+                          if (!_localDm.blockedKeywords.contains(kw)) {
+                            _update(
+                              _localDm.copyWith(
+                                blockedKeywords: [
+                                  ..._localDm.blockedKeywords,
+                                  kw,
+                                ],
+                              ),
+                            );
+                          }
+                        },
+                        child: Container(
+                          height: 40,
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: const Text(
+                            '屏蔽',
+                            style: TextStyle(
+                              color: Colors.black,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_localDm.blockedKeywords.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final kw in _localDm.blockedKeywords)
+                          GestureDetector(
+                            onTap: () => _update(
+                              _localDm.copyWith(
+                                blockedKeywords: _localDm.blockedKeywords
+                                    .where((x) => x != kw)
+                                    .toList(),
+                              ),
+                            ),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Text(
+                                '$kw ×',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

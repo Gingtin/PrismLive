@@ -170,6 +170,40 @@ pub struct PluginRecord {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreBackupBundle {
+    #[serde(default = "default_bundle_version")]
+    pub bundle_version: u32,
+    #[serde(default)]
+    pub schema_version: i64,
+    #[serde(default)]
+    pub exported_at_ms: i64,
+    #[serde(default)]
+    pub spaces: Vec<SpaceCollection>,
+    #[serde(default)]
+    pub follows: Vec<FollowRecord>,
+    #[serde(default)]
+    pub iptv_subscriptions: Vec<IptvSubscriptionRecord>,
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+    #[serde(default)]
+    pub client_preferences: Option<serde_json::Value>,
+}
+
+fn default_bundle_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupImportSummary {
+    pub spaces_imported: usize,
+    pub follows_imported: usize,
+    pub iptv_imported: usize,
+    pub settings_imported: usize,
+    #[serde(default)]
+    pub client_preferences: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IptvSubscriptionRecord {
     pub id: String,
@@ -492,9 +526,30 @@ impl PrismStore {
 
     pub fn delete_space_ack(&self, id: &str) -> PrismResult<MutationAck> {
         let conn = self.conn.lock();
-        let affected = conn
-            .execute("DELETE FROM spaces WHERE id = ?1", params![id])
+        conn.execute_batch("SAVEPOINT sp_delete_space")
             .map_err(db_err)?;
+        let res = (|| -> PrismResult<usize> {
+            conn.execute(
+                "UPDATE follows SET custom_space_id = NULL WHERE custom_space_id = ?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+            conn.execute("DELETE FROM spaces WHERE id = ?1", params![id])
+                .map_err(db_err)
+        })();
+        let affected = match res {
+            Ok(n) => {
+                conn.execute_batch("RELEASE SAVEPOINT sp_delete_space")
+                    .map_err(db_err)?;
+                n
+            }
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT sp_delete_space; RELEASE SAVEPOINT sp_delete_space;",
+                );
+                return Err(e);
+            }
+        };
         self.summary_cache.invalidate_all();
         Ok(MutationAck {
             id: id.to_string(),
@@ -702,6 +757,163 @@ impl PrismStore {
             "follows": follows,
         }))
         .map_err(json_err)
+    }
+
+    /// Exports a lossless v2 backup bundle containing custom Spaces, Follows, IPTV subscriptions,
+    /// non-secret store settings, and optional client UI preferences.
+    pub fn export_backup_bundle_json(
+        &self,
+        policy: &ContentFilterPolicy,
+        is_tv_mode: bool,
+        client_preferences: Option<serde_json::Value>,
+    ) -> PrismResult<String> {
+        let spaces = self.list_spaces(policy, is_tv_mode)?;
+        let follows = self.list_follows(policy, is_tv_mode)?;
+        let iptv_subscriptions = self.list_iptv_subscriptions(policy, is_tv_mode)?;
+        let settings = {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT key, value_json FROM settings ORDER BY key ASC")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            let mut map = BTreeMap::new();
+            for r in rows {
+                let (k, v) = r.map_err(db_err)?;
+                map.insert(k, v);
+            }
+            map
+        };
+        let bundle = StoreBackupBundle {
+            bundle_version: 2,
+            schema_version: SCHEMA_VERSION,
+            exported_at_ms: now_epoch_ms(),
+            spaces,
+            follows,
+            iptv_subscriptions,
+            settings,
+            client_preferences,
+        };
+        serde_json::to_string_pretty(&bundle).map_err(json_err)
+    }
+
+    /// Imports a v2 lossless backup bundle, a v1 `follows`-only export, or a PureLive v5 JSON backup
+    /// cleanly without clobbering unrelated records.
+    pub fn import_backup_bundle_json(
+        &self,
+        raw_json: &str,
+        policy: &ContentFilterPolicy,
+        is_tv_mode: bool,
+    ) -> PrismResult<BackupImportSummary> {
+        let trimmed = raw_json.trim();
+        if trimmed.is_empty() {
+            return Err(PrismError::InvalidArgument(
+                "backup JSON cannot be empty".to_string(),
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(json_err)?;
+        if parsed.is_array() {
+            let rep = crate::import_v5::import_v5_follows_json(self, trimmed)?;
+            return Ok(BackupImportSummary {
+                spaces_imported: 0,
+                follows_imported: rep.imported,
+                iptv_imported: 0,
+                settings_imported: 0,
+                client_preferences: None,
+            });
+        }
+
+        let looks_like_v5 = parsed.get("favorite").is_some()
+            || parsed
+                .get("follows")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .is_some_and(|first| {
+                    first.get("siteId").is_some() && first.get("platform_id").is_none()
+                });
+        if looks_like_v5 {
+            let rep = crate::import_v5::import_v5_follows_json(self, trimmed)?;
+            return Ok(BackupImportSummary {
+                spaces_imported: 0,
+                follows_imported: rep.imported,
+                iptv_imported: 0,
+                settings_imported: 0,
+                client_preferences: None,
+            });
+        }
+
+        let bundle: StoreBackupBundle = serde_json::from_value(parsed).map_err(json_err)?;
+        let mut spaces_imported = 0usize;
+        let mut follows_imported = 0usize;
+        let mut iptv_imported = 0usize;
+        let mut settings_imported = 0usize;
+
+        for (idx, space) in bundle.spaces.iter().enumerate() {
+            if space.requires_nsfw_opt_in && (!policy.allow_nsfw || is_tv_mode) {
+                continue;
+            }
+            self.upsert_space(space, (100 + idx) as i64)?;
+            spaces_imported += 1;
+        }
+        for follow in &bundle.follows {
+            if !policy.allows(follow.content_rating, is_tv_mode) {
+                continue;
+            }
+            self.upsert_follow(follow)?;
+            follows_imported += 1;
+        }
+        for sub in &bundle.iptv_subscriptions {
+            if !policy.allows(sub.content_rating, is_tv_mode) {
+                continue;
+            }
+            self.upsert_iptv_subscription(sub)?;
+            iptv_imported += 1;
+        }
+        {
+            let conn = self.conn.lock();
+            for (k, v) in &bundle.settings {
+                if k == KEY_CONTENT_FILTER_POLICY {
+                    if let Ok(imported_pol) = serde_json::from_str::<ContentFilterPolicy>(v) {
+                        let safe_pol = if is_tv_mode {
+                            ContentFilterPolicy {
+                                allow_nsfw: false,
+                                ..imported_pol
+                            }
+                        } else {
+                            imported_pol
+                        };
+                        let safe_json = serde_json::to_string(&safe_pol).map_err(json_err)?;
+                        conn.execute(
+                            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+                             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                            params![k, safe_json],
+                        )
+                        .map_err(db_err)?;
+                        settings_imported += 1;
+                    }
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                    params![k, v],
+                )
+                .map_err(db_err)?;
+                settings_imported += 1;
+            }
+        }
+        self.summary_cache.invalidate_all();
+
+        Ok(BackupImportSummary {
+            spaces_imported,
+            follows_imported,
+            iptv_imported,
+            settings_imported,
+            client_preferences: bundle.client_preferences,
+        })
     }
 
     /// Fetches a single follow record with full `metadata` (detail endpoint separated from lists).
@@ -2044,5 +2256,139 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert!(cache.get_page("k1").is_some());
         assert!(cache.get_page("k2").is_none());
+    }
+
+    #[test]
+    fn delete_space_clears_dangling_custom_space_id_atomically() {
+        let store = PrismStore::open_in_memory().unwrap();
+        let policy = ContentFilterPolicy::default();
+        store
+            .upsert_space_ack(
+                &SpaceCollection {
+                    id: "esports_custom".to_string(),
+                    name: "赛事空间".to_string(),
+                    icon: "trophy".to_string(),
+                    domains: vec![],
+                    pinned_room_keys: vec![],
+                    requires_nsfw_opt_in: false,
+                },
+                10,
+            )
+            .unwrap();
+        store
+            .upsert_follow_ack(&FollowRecord {
+                platform_id: "bilibili".to_string(),
+                room_id: "778899".to_string(),
+                creator_name: "赛事主舞台".to_string(),
+                title: "总决赛".to_string(),
+                domain: ContentDomain::MusicPerformance,
+                aspect: AspectProfile::Landscape16x9,
+                language: None,
+                content_rating: ContentRating::General,
+                custom_space_id: Some("esports_custom".to_string()),
+                metadata: BTreeMap::new(),
+                followed_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        assert!(store.delete_space_ack("esports_custom").unwrap().ok);
+        let page = store
+            .list_follows_summary_page(&policy, false, None, None, 10)
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].custom_space_id, None,
+            "deleting a custom space must atomically reset custom_space_id to NULL"
+        );
+    }
+
+    #[test]
+    fn backup_bundle_v2_roundtrips_spaces_follows_iptv_prefs_and_imports_v5_legacy() {
+        let src = PrismStore::open_in_memory().unwrap();
+        let full_policy = ContentFilterPolicy {
+            allow_nsfw: true,
+            ..ContentFilterPolicy::default()
+        };
+        src.set_content_filter_policy_ack(&full_policy).unwrap();
+        src.upsert_space_ack(
+            &SpaceCollection {
+                id: "sp_music".to_string(),
+                name: "深夜听歌".to_string(),
+                icon: "music".to_string(),
+                domains: vec![],
+                pinned_room_keys: vec![],
+                requires_nsfw_opt_in: false,
+            },
+            5,
+        )
+        .unwrap();
+        src.upsert_follow_ack(&FollowRecord {
+            platform_id: "douyu".to_string(),
+            room_id: "12345".to_string(),
+            creator_name: "夜航电台".to_string(),
+            title: "无损民谣".to_string(),
+            domain: ContentDomain::MusicPerformance,
+            aspect: AspectProfile::Landscape16x9,
+            language: Some("zh".to_string()),
+            content_rating: ContentRating::General,
+            custom_space_id: Some("sp_music".to_string()),
+            metadata: BTreeMap::new(),
+            followed_at_ms: 1_700_000_100_000,
+        })
+        .unwrap();
+        src.upsert_iptv_subscription_ack(&IptvSubscriptionRecord {
+            id: "iptv_main".to_string(),
+            name: "家庭宽带 IPTV".to_string(),
+            m3u_url: "https://iptv.example.org/channels.m3u".to_string(),
+            epg_url: "https://iptv.example.org/epg.xml.gz".to_string(),
+            content_rating: ContentRating::General,
+            updated_at_ms: 1_700_000_200_000,
+        })
+        .unwrap();
+
+        let prefs_val = serde_json::json!({
+            "aesthetic": "obsidianCinema",
+            "favoriteIptvUrls": ["https://iptv.example.org/cctv1.m3u8"],
+            "danmaku": { "fontSize": 18.0, "blockedKeywords": ["剧透"] }
+        });
+        let bundle_json = src
+            .export_backup_bundle_json(&full_policy, false, Some(prefs_val.clone()))
+            .unwrap();
+
+        let dst = PrismStore::open_in_memory().unwrap();
+        let summary = dst
+            .import_backup_bundle_json(&bundle_json, &ContentFilterPolicy::default(), false)
+            .unwrap();
+        assert_eq!(summary.follows_imported, 1);
+        assert!(summary.spaces_imported >= 1);
+        assert_eq!(summary.iptv_imported, 1);
+        assert_eq!(summary.client_preferences, Some(prefs_val));
+        assert_eq!(
+            dst.list_follows_summary_page(
+                &ContentFilterPolicy::default(),
+                false,
+                Some("sp_music"),
+                None,
+                10
+            )
+            .unwrap()
+            .items
+            .len(),
+            1
+        );
+        assert_eq!(
+            dst.list_iptv_subscriptions(&ContentFilterPolicy::default(), false)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Legacy v5 array JSON also imports cleanly via import_backup_bundle_json
+        let legacy_v5 =
+            r#"[{"platform":"huya","room_id":"88001","name":"老兵直播","title":"怀旧"}]"#;
+        let legacy_sum = dst
+            .import_backup_bundle_json(legacy_v5, &ContentFilterPolicy::default(), false)
+            .unwrap();
+        assert_eq!(legacy_sum.follows_imported, 1);
     }
 }

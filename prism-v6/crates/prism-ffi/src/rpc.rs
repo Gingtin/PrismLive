@@ -29,23 +29,25 @@ use crate::{
     fetch_room_detail_async, import_v5_follows_channel_async, import_v5_follows_json, init_core,
     install_plugin_bundle_async, lifecycle, list_default_spaces, list_tier1_platforms,
     load_plugins_from_store_async, on_app_pause, on_app_resume, on_app_shutdown,
-    parse_m3u_filtered, parse_xmltv_now_next, plugin_probe_async, poll_events,
-    relay_active_recordings, relay_is_recording, relay_register_for_lease, relay_register_session,
-    relay_register_session_with_failover, relay_register_with_config_async, relay_session_stats,
-    relay_shutdown, relay_start_record, relay_stop_record, relay_unregister_session,
-    resolve_live_input, resolve_scene_preset_json, search_all_platforms_async, search_rooms_async,
-    set_network_proxy_async, store_clear_history_async, store_delete_history_async,
-    store_delete_iptv_subscription_async, store_delete_plugin_async, store_delete_space_async,
+    parse_m3u_filtered, parse_m3u_playlist_filtered, parse_xmltv_now_next, plugin_probe_async,
+    poll_events, relay_active_recordings, relay_is_recording, relay_register_for_lease,
+    relay_register_session, relay_register_session_with_failover, relay_register_with_config_async,
+    relay_session_stats, relay_shutdown, relay_start_record, relay_stop_record, relay_switch_route,
+    relay_unregister_session, resolve_live_input, resolve_scene_preset_json,
+    search_all_platforms_async, search_rooms_async, set_network_proxy_async,
+    store_clear_history_async, store_delete_history_async, store_delete_iptv_subscription_async,
+    store_delete_plugin_async, store_delete_space_async, store_export_backup_bundle_async,
     store_export_follows_json_async, store_get_content_filter_policy_async,
-    store_get_follow_detail_async, store_list_follows_summary_page_async,
-    store_list_history_page_async, store_list_iptv_subscriptions,
-    store_list_iptv_subscriptions_page_async, store_list_plugins_async, store_list_spaces_async,
-    store_move_follows_to_space_async, store_record_history_async, store_remove_follow_async,
-    store_set_content_filter_policy_async, store_set_plugin_enabled_async,
-    store_upsert_follow_async, store_upsert_iptv_subscription_async, store_upsert_plugin_async,
-    store_upsert_space_async, stream_session_close, stream_session_danmaku_connect,
-    stream_session_is_alive, stream_session_last_error, stream_session_open_async,
-    verify_plugin_manifest_json, RelayRegisterRequest,
+    store_get_follow_detail_async, store_import_backup_bundle_async,
+    store_list_follows_summary_page_async, store_list_history_page_async,
+    store_list_iptv_subscriptions, store_list_iptv_subscriptions_page_async,
+    store_list_plugins_async, store_list_spaces_async, store_move_follows_to_space_async,
+    store_record_history_async, store_remove_follow_async, store_set_content_filter_policy_async,
+    store_set_plugin_enabled_async, store_upsert_follow_async,
+    store_upsert_iptv_subscription_async, store_upsert_plugin_async, store_upsert_space_async,
+    stream_session_close, stream_session_danmaku_connect, stream_session_is_alive,
+    stream_session_last_error, stream_session_open_async, verify_plugin_manifest_json,
+    RelayRegisterRequest,
 };
 
 fn ok_json<T: Serialize>(data: &T) -> String {
@@ -187,10 +189,9 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
         "on_app_shutdown" => pack(on_app_shutdown()?),
         "cancel_request" => pack(cancel_request(&req_str(params, "request_id")?)?),
         "cancel_all_requests" => pack(cancel_all_requests()?),
-        "set_network_proxy" => pack(block_on(set_network_proxy_async(opt_str(
-            params,
-            "default_proxy",
-        )))?),
+        "set_network_proxy" => pack(block_on(set_network_proxy_async(
+            opt_str(params, "default_proxy").or_else(|| opt_str(params, "proxy_url")),
+        ))?),
         "poll_events" => pack(
             poll_events(
                 opt_u64(params, "since_seq", 0),
@@ -401,6 +402,27 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
             let is_tv_mode = opt_bool(params, "is_tv_mode", false);
             pack(parse_m3u_filtered(&content, &policy, is_tv_mode))
         }
+        "parse_m3u_playlist_filtered" => {
+            let content = req_str(params, "content")?;
+            let policy = opt_policy(params)?;
+            let is_tv_mode = opt_bool(params, "is_tv_mode", false);
+            pack(parse_m3u_playlist_filtered(&content, &policy, is_tv_mode))
+        }
+        "export_backup_bundle" => {
+            let raw = block_on(store_export_backup_bundle_async(
+                opt_str(params, "db_path"),
+                opt_policy(params)?,
+                opt_bool(params, "is_tv_mode", false),
+                params.get("client_preferences").cloned(),
+            ))?;
+            Ok(json!({ "json": raw }))
+        }
+        "import_backup_bundle" => pack(block_on(store_import_backup_bundle_async(
+            opt_str(params, "db_path"),
+            req_str(params, "raw_json")?,
+            opt_policy(params)?,
+            opt_bool(params, "is_tv_mode", false),
+        ))?),
         "parse_xmltv_now_next" => {
             let xml = req_str(params, "xml")?;
             let channel_id = req_str(params, "channel_id")?;
@@ -603,6 +625,22 @@ fn dispatch_inner(method: &str, params: &Value) -> Result<Value, AppError> {
         "relay_is_recording" => {
             pack(relay_is_recording(&req_str(params, "session_id")?).map_err(AppError::from)?)
         }
+        "relay_switch_route" => {
+            let headers: HashMap<String, String> =
+                opt_typed(params, "headers")?.unwrap_or_default();
+            let backups: Vec<String> = opt_typed(params, "backup_urls")?.unwrap_or_default();
+            let expires_at_ms = params.get("expires_at_ms").and_then(Value::as_i64);
+            pack(
+                relay_switch_route(
+                    &req_str(params, "session_id")?,
+                    req_str(params, "upstream_url")?,
+                    backups,
+                    headers,
+                    expires_at_ms,
+                )
+                .map_err(AppError::from)?,
+            )
+        }
         "relay_active_recordings" => pack(relay_active_recordings()?),
         "relay_shutdown" => pack(relay_shutdown()?),
 
@@ -771,6 +809,7 @@ mod tests {
 
     #[test]
     fn rpc_exposes_platforms_resolve_store_epg_danmaku_and_events() {
+        let _guard = crate::tests::TEST_LIFECYCLE_LOCK.lock();
         let init = call("init_core", json!({}));
         assert_eq!(init["ok"], true);
 
@@ -824,6 +863,7 @@ mod tests {
 
     #[test]
     fn rpc_install_plugin_enforces_private_policy_routes_and_exposes_auth_spec() {
+        let _guard = crate::tests::TEST_LIFECYCLE_LOCK.lock();
         let _ = call("init_core", json!({}));
         let script = br#"
             globalThis.getRoomInfo = (id) => ({ room_id: id, title: "Demo Room", creator_name: "Host", is_live: true, content_rating: "nsfw" });
@@ -931,6 +971,7 @@ mod tests {
 
     #[test]
     fn rpc_in_memory_pool_persists_cover_url_progress_ring_and_epg_ssrf() {
+        let _guard = crate::tests::TEST_LIFECYCLE_LOCK.lock();
         let _ = call("init_core", json!({}));
 
         // 1. Pooled in-memory store persists across RPC calls when db_path is omitted,

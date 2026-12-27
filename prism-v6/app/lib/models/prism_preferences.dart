@@ -3,19 +3,195 @@ import 'dart:io';
 
 import '../theme/prism_theme.dart';
 
-/// Persisted UI and network preferences stored locally in `$appFilesDir/prism_ui_prefs.json`.
+/// Persisted danmaku rendering, speed, area, keyword filter, and SuperChat bar preferences.
+class DanmakuPreferences {
+  const DanmakuPreferences({
+    this.fontSize = 15.0,
+    this.opacity = 0.86,
+    this.areaFraction = 0.5,
+    this.scrollDurationSeconds = 8.2,
+    this.blockedKeywords = const [],
+    this.showSuperChatBar = true,
+  });
+
+  final double fontSize;
+  final double opacity;
+  final double areaFraction;
+  final double scrollDurationSeconds;
+  final List<String> blockedKeywords;
+  final bool showSuperChatBar;
+
+  DanmakuPreferences copyWith({
+    double? fontSize,
+    double? opacity,
+    double? areaFraction,
+    double? scrollDurationSeconds,
+    List<String>? blockedKeywords,
+    bool? showSuperChatBar,
+  }) {
+    return DanmakuPreferences(
+      fontSize: (fontSize ?? this.fontSize).clamp(11.0, 26.0),
+      opacity: (opacity ?? this.opacity).clamp(0.15, 1.0),
+      areaFraction: (areaFraction ?? this.areaFraction).clamp(0.25, 1.0),
+      scrollDurationSeconds:
+          (scrollDurationSeconds ?? this.scrollDurationSeconds).clamp(
+            4.0,
+            15.0,
+          ),
+      blockedKeywords: blockedKeywords ?? this.blockedKeywords,
+      showSuperChatBar: showSuperChatBar ?? this.showSuperChatBar,
+    );
+  }
+
+  bool matchesBlockedKeyword(String text) {
+    if (blockedKeywords.isEmpty) return false;
+    final low = text.toLowerCase();
+    for (final kw in blockedKeywords) {
+      final t = kw.trim().toLowerCase();
+      if (t.isNotEmpty && low.contains(t)) return true;
+    }
+    return false;
+  }
+
+  Map<String, Object?> toJson() => {
+    'fontSize': fontSize,
+    'opacity': opacity,
+    'areaFraction': areaFraction,
+    'scrollDurationSeconds': scrollDurationSeconds,
+    'blockedKeywords': blockedKeywords,
+    'showSuperChatBar': showSuperChatBar,
+  };
+
+  factory DanmakuPreferences.fromJson(Map<String, Object?> json) {
+    final rawBlocked = json['blockedKeywords'];
+    final blocked = rawBlocked is List
+        ? rawBlocked
+              .map((e) => e?.toString().trim() ?? '')
+              .where((s) => s.isNotEmpty)
+              .toList()
+        : const <String>[];
+    return DanmakuPreferences(
+      fontSize: ((json['fontSize'] as num?)?.toDouble() ?? 15.0).clamp(
+        11.0,
+        26.0,
+      ),
+      opacity: ((json['opacity'] as num?)?.toDouble() ?? 0.86).clamp(0.15, 1.0),
+      areaFraction: ((json['areaFraction'] as num?)?.toDouble() ?? 0.5).clamp(
+        0.25,
+        1.0,
+      ),
+      scrollDurationSeconds:
+          ((json['scrollDurationSeconds'] as num?)?.toDouble() ?? 8.2).clamp(
+            4.0,
+            15.0,
+          ),
+      blockedKeywords: blocked,
+      showSuperChatBar: json['showSuperChatBar'] != false,
+    );
+  }
+}
+
+/// Lightweight persisted slot entry inside a saved MultiView director preset.
+class MultiViewSlotPreset {
+  const MultiViewSlotPreset({
+    required this.platformId,
+    required this.roomId,
+    required this.title,
+    required this.creatorName,
+    this.coverUrl,
+    this.streamUrl,
+  });
+
+  final String platformId;
+  final String roomId;
+  final String title;
+  final String creatorName;
+  final String? coverUrl;
+  final String? streamUrl;
+
+  Map<String, Object?> toJson() => {
+    'platformId': platformId,
+    'roomId': roomId,
+    'title': title,
+    'creatorName': creatorName,
+    if (coverUrl != null) 'coverUrl': coverUrl,
+    if (streamUrl != null) 'streamUrl': streamUrl,
+  };
+
+  factory MultiViewSlotPreset.fromJson(Map<String, Object?> json) {
+    return MultiViewSlotPreset(
+      platformId: json['platformId']?.toString() ?? 'bilibili',
+      roomId: json['roomId']?.toString() ?? '',
+      title: json['title']?.toString() ?? '',
+      creatorName: json['creatorName']?.toString() ?? '',
+      coverUrl: json['coverUrl']?.toString(),
+      streamUrl: json['streamUrl']?.toString(),
+    );
+  }
+}
+
+/// Named MultiView director preset persisted in `prism_ui_prefs.json`.
+class MultiViewPreset {
+  const MultiViewPreset({
+    required this.name,
+    required this.slots,
+    this.quadGrid = false,
+  });
+
+  final String name;
+  final List<MultiViewSlotPreset> slots;
+  final bool quadGrid;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'quadGrid': quadGrid,
+    'slots': slots.map((s) => s.toJson()).toList(),
+  };
+
+  factory MultiViewPreset.fromJson(Map<String, Object?> json) {
+    final rawSlots = json['slots'];
+    final slots = rawSlots is List
+        ? rawSlots
+              .whereType<Map>()
+              .map(
+                (m) => MultiViewSlotPreset.fromJson(
+                  m.map((k, v) => MapEntry(k.toString(), v)),
+                ),
+              )
+              .where((s) => s.roomId.isNotEmpty)
+              .toList()
+        : const <MultiViewSlotPreset>[];
+    return MultiViewPreset(
+      name: json['name']?.toString() ?? '默认导播台',
+      quadGrid: json['quadGrid'] == true,
+      slots: slots,
+    );
+  }
+}
+
+/// Persisted UI, playback, danmaku, IPTV favorites, and MultiView presets stored locally.
 class PrismUiPreferences {
   const PrismUiPreferences({
     this.aesthetic = PrismAesthetic.obsidianCinema,
     this.proxyPreset = 'transparent',
     this.customProxyUrl = '',
     this.isTvMode = false,
+    this.preferHardwareDecode = true,
+    this.defaultBufferProfile = 'balanced',
+    this.danmaku = const DanmakuPreferences(),
+    this.favoriteIptvUrls = const [],
+    this.multiViewPresets = const [],
   });
 
   final PrismAesthetic aesthetic;
   final String proxyPreset;
   final String customProxyUrl;
   final bool isTvMode;
+  final bool preferHardwareDecode;
+  final String defaultBufferProfile;
+  final DanmakuPreferences danmaku;
+  final List<String> favoriteIptvUrls;
+  final List<MultiViewPreset> multiViewPresets;
 
   static const String _fileName = 'prism_ui_prefs.json';
 
@@ -24,12 +200,22 @@ class PrismUiPreferences {
     String? proxyPreset,
     String? customProxyUrl,
     bool? isTvMode,
+    bool? preferHardwareDecode,
+    String? defaultBufferProfile,
+    DanmakuPreferences? danmaku,
+    List<String>? favoriteIptvUrls,
+    List<MultiViewPreset>? multiViewPresets,
   }) {
     return PrismUiPreferences(
       aesthetic: aesthetic ?? this.aesthetic,
       proxyPreset: proxyPreset ?? this.proxyPreset,
       customProxyUrl: customProxyUrl ?? this.customProxyUrl,
       isTvMode: isTvMode ?? this.isTvMode,
+      preferHardwareDecode: preferHardwareDecode ?? this.preferHardwareDecode,
+      defaultBufferProfile: defaultBufferProfile ?? this.defaultBufferProfile,
+      danmaku: danmaku ?? this.danmaku,
+      favoriteIptvUrls: favoriteIptvUrls ?? this.favoriteIptvUrls,
+      multiViewPresets: multiViewPresets ?? this.multiViewPresets,
     );
   }
 
@@ -65,6 +251,11 @@ class PrismUiPreferences {
     'proxyPreset': proxyPreset,
     'customProxyUrl': customProxyUrl,
     'isTvMode': isTvMode,
+    'preferHardwareDecode': preferHardwareDecode,
+    'defaultBufferProfile': defaultBufferProfile,
+    'danmaku': danmaku.toJson(),
+    'favoriteIptvUrls': favoriteIptvUrls,
+    'multiViewPresets': multiViewPresets.map((p) => p.toJson()).toList(),
   };
 
   factory PrismUiPreferences.fromJson(Map<String, Object?> json) {
@@ -80,11 +271,52 @@ class PrismUiPreferences {
         : 'transparent';
     final customProxyUrl = json['customProxyUrl']?.toString() ?? '';
     final isTvMode = json['isTvMode'] == true;
+    final preferHw = json['preferHardwareDecode'] != false;
+    final rawBuf = json['defaultBufferProfile']?.toString() ?? 'balanced';
+    final bufProfile =
+        const {
+          'ultraLow',
+          'lowLatency',
+          'balanced',
+          'antiStall',
+        }.contains(rawBuf)
+        ? rawBuf
+        : 'balanced';
+    final rawDanmaku = json['danmaku'];
+    final danmaku = rawDanmaku is Map
+        ? DanmakuPreferences.fromJson(
+            rawDanmaku.map((k, v) => MapEntry(k.toString(), v)),
+          )
+        : const DanmakuPreferences();
+    final rawFavs = json['favoriteIptvUrls'];
+    final favs = rawFavs is List
+        ? rawFavs
+              .map((e) => e?.toString().trim() ?? '')
+              .where((s) => s.isNotEmpty)
+              .toSet()
+              .toList()
+        : const <String>[];
+    final rawPresets = json['multiViewPresets'];
+    final presets = rawPresets is List
+        ? rawPresets
+              .whereType<Map>()
+              .map(
+                (m) => MultiViewPreset.fromJson(
+                  m.map((k, v) => MapEntry(k.toString(), v)),
+                ),
+              )
+              .toList()
+        : const <MultiViewPreset>[];
     return PrismUiPreferences(
       aesthetic: aesthetic,
       proxyPreset: proxyPreset,
       customProxyUrl: customProxyUrl,
       isTvMode: isTvMode,
+      preferHardwareDecode: preferHw,
+      defaultBufferProfile: bufProfile,
+      danmaku: danmaku,
+      favoriteIptvUrls: favs,
+      multiViewPresets: presets,
     );
   }
 

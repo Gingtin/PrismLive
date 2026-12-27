@@ -133,12 +133,29 @@ class _PrismLiveAppState extends State<PrismLiveApp>
         }
       }
       final prefs = await PrismUiPreferences.load(filesDir);
+      try {
+        final savedPolicy = await ffiClient.getContentFilterPolicy();
+        final syncedPolicy = (prefs.isTvMode && !savedPolicy.tvSafeLock)
+            ? savedPolicy.copyWith(tvSafeLock: true)
+            : savedPolicy;
+        if (syncedPolicy.tvSafeLock != savedPolicy.tvSafeLock) {
+          await ffiClient.setContentFilterPolicy(syncedPolicy);
+        }
+        await ffiClient.loadPluginsFromStore(
+          policy: syncedPolicy,
+          isTvMode: prefs.isTvMode,
+        );
+      } on Object catch (polErr) {
+        debugPrint('Failed to sync saved policy on boot: $polErr');
+      }
       final proxy = prefs.effectiveProxyUrl();
       if (proxy != null) {
         try {
           await ffiClient.setNetworkProxy(proxy);
         } on Object catch (proxyErr) {
-          debugPrint('Failed to restore saved proxy on boot: $proxyErr');
+          vaultWarning = vaultWarning == null
+              ? '已保存代理配置无效，暂未启用代理：$proxyErr'
+              : '$vaultWarning；代理配置无效：$proxyErr';
         }
       }
       if (!mounted) {

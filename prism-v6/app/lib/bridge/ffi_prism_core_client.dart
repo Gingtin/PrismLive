@@ -68,7 +68,8 @@ class _WorkerFlushEvents {
 }
 
 class _WorkerShutdown {
-  const _WorkerShutdown();
+  const _WorkerShutdown([this.ackPort]);
+  final SendPort? ackPort;
 }
 
 class _WorkerSlot {
@@ -193,6 +194,7 @@ void _ffiWorkerEntry(_TaggedWorkerInit tagged) {
       if (msg is _WorkerShutdown) {
         closed = true;
         pollTimer?.cancel();
+        msg.ackPort?.send(workerIndex);
         inbox.close();
         return;
       }
@@ -261,6 +263,7 @@ class FfiPrismCoreClient implements PrismCoreClient {
     'core_version',
     'on_app_pause',
     'on_app_resume',
+    'on_app_shutdown',
     'cancel_request',
     'cancel_all_requests',
     'poll_events',
@@ -270,6 +273,7 @@ class FfiPrismCoreClient implements PrismCoreClient {
     'danmaku_session_stats',
     'danmaku_session_last_error',
     'danmaku_session_close',
+    'relay_switch_route',
     'relay_session_stats',
     'relay_is_recording',
     'relay_active_recordings',
@@ -360,6 +364,8 @@ class FfiPrismCoreClient implements PrismCoreClient {
       StreamController<AppEventDto>.broadcast();
   final Map<int, Completer<Object?>> _pending = {};
   final Map<int, List<DanmakuItem>> _danmakuBuffers = {};
+  final Map<int, List<DanmakuItem>> _danmakuPriorityBuffers = {};
+  final Map<int, int> _danmakuConsecutiveErrors = {};
   final Map<int, Timer> _danmakuTimers = {};
   final Map<int, bool> _danmakuDraining = {};
 
@@ -689,28 +695,45 @@ class FfiPrismCoreClient implements PrismCoreClient {
 
   void _startDanmakuPump(int sessionId) {
     _danmakuBuffers.putIfAbsent(sessionId, () => <DanmakuItem>[]);
+    _danmakuPriorityBuffers.putIfAbsent(sessionId, () => <DanmakuItem>[]);
+    _danmakuConsecutiveErrors[sessionId] = 0;
     _danmakuTimers[sessionId]?.cancel();
     _danmakuTimers[sessionId] = Timer.periodic(
       const Duration(milliseconds: 50),
       (_) async {
         if (_disposed || _danmakuDraining[sessionId] == true) return;
         final buf = _danmakuBuffers[sessionId];
-        if (buf == null) return;
+        final prioBuf = _danmakuPriorityBuffers[sessionId];
+        if (buf == null || prioBuf == null) return;
         _danmakuDraining[sessionId] = true;
         try {
           final raw = await _call('danmaku_session_drain_frame', {
             'session_id': sessionId,
             'max_batch': 24,
           });
+          _danmakuConsecutiveErrors[sessionId] = 0;
           final items = _parseDanmakuList(raw);
           if (items.isNotEmpty) {
-            buf.addAll(items);
-            if (buf.length > 240) {
-              buf.removeRange(0, buf.length - 240);
+            for (final item in items) {
+              if (item.isPriority) {
+                prioBuf.add(item);
+              } else {
+                buf.add(item);
+              }
+            }
+            if (prioBuf.length > 64) {
+              prioBuf.removeRange(0, prioBuf.length - 64);
+            }
+            if (buf.length > 220) {
+              buf.removeRange(0, buf.length - 220);
             }
           }
         } on Object {
-          // Session closed or transient error; stop handled on close.
+          final errs = (_danmakuConsecutiveErrors[sessionId] ?? 0) + 1;
+          _danmakuConsecutiveErrors[sessionId] = errs;
+          if (errs >= 4) {
+            _danmakuTimers.remove(sessionId)?.cancel();
+          }
         } finally {
           _danmakuDraining[sessionId] = false;
         }
@@ -1160,6 +1183,50 @@ class FfiPrismCoreClient implements PrismCoreClient {
   })).toString();
 
   @override
+  Future<String> exportBackupBundleJson({
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+    Map<String, Object?>? clientPreferences,
+  }) async {
+    final raw =
+        await _call('export_backup_bundle', {
+              'db_path': _dbPath,
+              'policy': _policyJson(policy),
+              'is_tv_mode': isTvMode,
+              if (clientPreferences != null)
+                'client_preferences': clientPreferences,
+            })
+            as Map<String, Object?>;
+    return raw['json']?.toString() ?? '{}';
+  }
+
+  @override
+  Future<BackupImportSummaryDto> importBackupBundleJson(
+    String rawJson, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('import_backup_bundle', {
+              'db_path': _dbPath,
+              'raw_json': rawJson,
+              'policy': _policyJson(policy),
+              'is_tv_mode': isTvMode,
+            })
+            as Map<String, Object?>;
+    final rawPrefs = raw['client_preferences'];
+    return BackupImportSummaryDto(
+      spacesImported: (raw['spaces_imported'] as num?)?.toInt() ?? 0,
+      followsImported: (raw['follows_imported'] as num?)?.toInt() ?? 0,
+      iptvImported: (raw['iptv_imported'] as num?)?.toInt() ?? 0,
+      settingsImported: (raw['settings_imported'] as num?)?.toInt() ?? 0,
+      clientPreferences: rawPrefs is Map
+          ? rawPrefs.map((k, v) => MapEntry(k.toString(), v))
+          : null,
+    );
+  }
+
+  @override
   Future<({int imported, int skipped})> importV5FollowsJson(
     String jsonPayload, {
     String? dbPath,
@@ -1279,10 +1346,15 @@ class FfiPrismCoreClient implements PrismCoreClient {
         .whereType<Map<String, Object?>>()
         .map(_parseIptvChannel)
         .toList();
+    final epgUrls = (raw['epg_urls'] as List<Object?>? ?? const [])
+        .map((e) => e?.toString().trim() ?? '')
+        .where((s) => s.isNotEmpty)
+        .toList();
     return IptvFetchResultDto(
       notModified: raw['not_modified'] as bool? ?? false,
       etag: raw['etag']?.toString(),
       channels: channels,
+      epgUrls: epgUrls,
     );
   }
 
@@ -1332,6 +1404,31 @@ class FfiPrismCoreClient implements PrismCoreClient {
         .whereType<Map<String, Object?>>()
         .map(_parseIptvChannel)
         .toList();
+  }
+
+  @override
+  Future<({List<IptvChannelDto> channels, List<String> epgUrls})>
+  parseM3uPlaylistFiltered(
+    String content, {
+    ContentFilterPolicy? policy,
+    bool isTvMode = false,
+  }) async {
+    final raw =
+        await _call('parse_m3u_playlist_filtered', {
+              'content': content,
+              'policy': _policyJson(policy),
+              'is_tv_mode': isTvMode,
+            })
+            as Map<String, Object?>;
+    final channels = (raw['channels'] as List<Object?>? ?? const [])
+        .whereType<Map<String, Object?>>()
+        .map(_parseIptvChannel)
+        .toList();
+    final epgUrls = (raw['epg_urls'] as List<Object?>? ?? const [])
+        .map((e) => e?.toString().trim() ?? '')
+        .where((s) => s.isNotEmpty)
+        .toList();
+    return (channels: channels, epgUrls: epgUrls);
   }
 
   @override
@@ -1686,6 +1783,24 @@ class FfiPrismCoreClient implements PrismCoreClient {
   })).toString();
 
   @override
+  Future<bool> switchRelayRoute({
+    required String sessionId,
+    required String upstreamUrl,
+    List<String> backupUrls = const [],
+    Map<String, String> headers = const {},
+    int? expiresAtMs,
+  }) async =>
+      (await _call('relay_switch_route', {
+            'session_id': sessionId,
+            'upstream_url': upstreamUrl,
+            'backup_urls': backupUrls,
+            'headers': headers,
+            if (expiresAtMs != null) 'expires_at_ms': expiresAtMs,
+          }))
+          as bool? ??
+      false;
+
+  @override
   Future<bool> relayUnregisterSession(String sessionId) async =>
       (await _call('relay_unregister_session', {'session_id': sessionId}))
           as bool? ??
@@ -1707,6 +1822,8 @@ class FfiPrismCoreClient implements PrismCoreClient {
       activeLineId: raw['active_line_id']?.toString() ?? 'primary',
       failoverCount: (raw['failover_count'] as num?)?.toInt() ?? 0,
       lastError: raw['last_error']?.toString(),
+      recordingActive: raw['recording_active'] == true,
+      recordingError: raw['recording_error']?.toString(),
     );
   }
 
@@ -1766,6 +1883,8 @@ class FfiPrismCoreClient implements PrismCoreClient {
   Future<bool> closeDanmakuSession(int sessionId) async {
     _danmakuTimers.remove(sessionId)?.cancel();
     _danmakuBuffers.remove(sessionId);
+    _danmakuPriorityBuffers.remove(sessionId);
+    _danmakuConsecutiveErrors.remove(sessionId);
     _danmakuDraining.remove(sessionId);
     return (await _call('danmaku_session_close', {'session_id': sessionId}))
             as bool? ??
@@ -1780,12 +1899,21 @@ class FfiPrismCoreClient implements PrismCoreClient {
 
   @override
   List<DanmakuItem> drainDanmakuFrame(int sessionId, {int maxBatch = 6}) {
+    final prioBuf = _danmakuPriorityBuffers[sessionId];
     final buf = _danmakuBuffers[sessionId];
-    if (buf == null || buf.isEmpty) return const <DanmakuItem>[];
-    final take = buf.length < maxBatch ? buf.length : maxBatch;
-    final batch = buf.sublist(0, take);
-    buf.removeRange(0, take);
-    return batch;
+    final out = <DanmakuItem>[];
+    if (prioBuf != null && prioBuf.isNotEmpty) {
+      final takePrio = prioBuf.length < maxBatch ? prioBuf.length : maxBatch;
+      out.addAll(prioBuf.sublist(0, takePrio));
+      prioBuf.removeRange(0, takePrio);
+    }
+    final rem = maxBatch - out.length;
+    if (rem > 0 && buf != null && buf.isNotEmpty) {
+      final takeNorm = buf.length < rem ? buf.length : rem;
+      out.addAll(buf.sublist(0, takeNorm));
+      buf.removeRange(0, takeNorm);
+    }
+    return out;
   }
 
   @override
@@ -1925,12 +2053,22 @@ class FfiPrismCoreClient implements PrismCoreClient {
   @override
   Future<void> dispose() async {
     if (_disposed) return;
-    _disposed = true;
     for (final t in _danmakuTimers.values) {
       t.cancel();
     }
     _danmakuTimers.clear();
     _danmakuBuffers.clear();
+    _danmakuPriorityBuffers.clear();
+    _danmakuConsecutiveErrors.clear();
+
+    // Phase 1: Ask Rust lifecycle to stop active leases, danmaku sockets, and loopback relay.
+    try {
+      await _call('on_app_shutdown').timeout(const Duration(milliseconds: 600));
+    } on Object {
+      // Proceed to isolate teardown even if shutdown RPC timed out.
+    }
+
+    _disposed = true;
     for (final c in _pending.values) {
       if (!c.isCompleted) {
         c.completeError(
@@ -1939,10 +2077,31 @@ class FfiPrismCoreClient implements PrismCoreClient {
       }
     }
     _pending.clear();
-    _controlWorker.sendPort.send(const _WorkerShutdown());
+
+    // Phase 2: Request cooperative worker drain & ACK before terminating isolates.
+    final ackPort = ReceivePort();
+    final totalWorkers = 1 + _ioWorkers.length;
+    var ackCount = 0;
+    final allAcked = Completer<void>();
+    final ackSub = ackPort.listen((_) {
+      ackCount++;
+      if (ackCount >= totalWorkers && !allAcked.isCompleted) {
+        allAcked.complete();
+      }
+    });
+    _controlWorker.sendPort.send(_WorkerShutdown(ackPort.sendPort));
     for (final slot in _ioWorkers) {
-      slot.sendPort.send(const _WorkerShutdown());
+      slot.sendPort.send(_WorkerShutdown(ackPort.sendPort));
     }
+    try {
+      await allAcked.future.timeout(const Duration(milliseconds: 400));
+    } on Object {
+      // Straggler workers will be terminated below.
+    } finally {
+      await ackSub.cancel();
+      ackPort.close();
+    }
+
     await _mainSub.cancel();
     _mainPort.close();
     await _eventController.close();

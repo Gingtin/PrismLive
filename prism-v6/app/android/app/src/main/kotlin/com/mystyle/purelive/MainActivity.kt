@@ -58,8 +58,22 @@ class MainActivity : FlutterActivity() {
                     "getOrCreateVaultMasterKeyHex" -> {
                         try {
                             result.success(getOrCreateVaultMasterKeyHex())
+                        } catch (e: VaultKeyDecryptException) {
+                            result.error(
+                                "KEYSTORE_DECRYPT_FAILED",
+                                e.message ?: "existing vault key decrypt failed",
+                                null,
+                            )
                         } catch (t: Throwable) {
                             result.error("KEYSTORE_ERROR", t.message ?: "keystore failure", null)
+                        }
+                    }
+
+                    "resetVaultMasterKeyHex" -> {
+                        try {
+                            result.success(forceResetVaultMasterKeyHex())
+                        } catch (t: Throwable) {
+                            result.error("KEYSTORE_ERROR", t.message ?: "keystore reset failure", null)
                         }
                     }
 
@@ -179,13 +193,32 @@ class MainActivity : FlutterActivity() {
                 val ct = Base64.decode(ctB64, Base64.NO_WRAP)
                 cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(128, iv))
                 cipher.doFinal(ct)
-            } catch (_: Throwable) {
-                generateAndPersistMasterKey(wrapKey, prefs)
+            } catch (t: Throwable) {
+                throw VaultKeyDecryptException(
+                    "AndroidKeyStore failed to unwrap existing Vault master key; refusing silent overwrite",
+                    t,
+                )
             }
         } else {
             generateAndPersistMasterKey(wrapKey, prefs)
         }
 
+        val sb = StringBuilder(rawBytes.size * 2)
+        for (b in rawBytes) {
+            sb.append(String.format("%02x", b))
+        }
+        return sb.toString()
+    }
+
+    private class VaultKeyDecryptException(
+        message: String,
+        cause: Throwable,
+    ) : Exception(message, cause)
+
+    private fun forceResetVaultMasterKeyHex(): String {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val wrapKey = getOrCreateWrappingKey()
+        val rawBytes = generateAndPersistMasterKey(wrapKey, prefs)
         val sb = StringBuilder(rawBytes.size * 2)
         for (b in rawBytes) {
             sb.append(String.format("%02x", b))

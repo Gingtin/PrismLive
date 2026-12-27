@@ -3,6 +3,13 @@ use std::collections::{BTreeMap, HashSet};
 use prism_core_types::{ContentFilterPolicy, ContentRating};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedM3uPlaylist {
+    pub channels: Vec<IptvChannel>,
+    #[serde(default)]
+    pub epg_urls: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IptvChannel {
     pub id: String,
@@ -113,9 +120,11 @@ fn infer_channel_rating(
     }
 }
 
-/// Parses an M3U / M3U8 playlist into deduplicated `IptvChannel` records.
-pub fn parse_m3u(input: &str) -> Vec<IptvChannel> {
+/// Parses an M3U / M3U8 playlist into deduplicated `IptvChannel` records and header EPG URLs.
+pub fn parse_m3u_playlist(input: &str) -> ParsedM3uPlaylist {
     let mut channels = Vec::new();
+    let mut epg_urls = Vec::new();
+    let mut seen_epg_urls: HashSet<String> = HashSet::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
 
     let mut pending_meta: Option<(String, BTreeMap<String, String>)> = None;
@@ -123,7 +132,24 @@ pub fn parse_m3u(input: &str) -> Vec<IptvChannel> {
 
     for raw_line in input.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
-        if line.is_empty() || line.starts_with("#EXTM3U") {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTM3U") {
+            let hdr_attrs = parse_extinf_attrs(rest);
+            for key in ["x-tvg-url", "url-tvg", "tvg-url"] {
+                if let Some(raw_epg) = hdr_attrs.get(key) {
+                    for part in raw_epg.split(',') {
+                        let candidate = part.trim();
+                        let low = candidate.to_ascii_lowercase();
+                        if (low.starts_with("http://") || low.starts_with("https://"))
+                            && seen_epg_urls.insert(candidate.to_string())
+                        {
+                            epg_urls.push(candidate.to_string());
+                        }
+                    }
+                }
+            }
             continue;
         }
 
@@ -190,7 +216,12 @@ pub fn parse_m3u(input: &str) -> Vec<IptvChannel> {
         });
     }
 
-    channels
+    ParsedM3uPlaylist { channels, epg_urls }
+}
+
+/// Parses an M3U / M3U8 playlist into deduplicated `IptvChannel` records.
+pub fn parse_m3u(input: &str) -> Vec<IptvChannel> {
+    parse_m3u_playlist(input).channels
 }
 
 /// Filters parsed channels using the active `ContentFilterPolicy` and TV-mode flag.
@@ -262,5 +293,23 @@ https://cdn.example/nocomma.m3u8\r\n";
 
         assert_eq!(channels[2].group, "Broken, No Comma");
         assert_eq!(channels[2].name, "Channel 3");
+    }
+
+    #[test]
+    fn extracts_extm3u_header_x_tvg_url_and_url_tvg() {
+        let sample = r#"#EXTM3U x-tvg-url="https://epg.example.com/guide.xml.gz, https://backup.example.com/epg.xml" url-tvg='https://epg.example.com/guide.xml.gz,https://third.example.com/tv.xml'
+#EXTINF:-1 tvg-id="cctv5" group-title="体育",CCTV-5 体育
+https://live.example.com/cctv5.m3u8
+"#;
+        let parsed = parse_m3u_playlist(sample);
+        assert_eq!(parsed.channels.len(), 1);
+        assert_eq!(
+            parsed.epg_urls,
+            vec![
+                "https://epg.example.com/guide.xml.gz".to_string(),
+                "https://backup.example.com/epg.xml".to_string(),
+                "https://third.example.com/tv.xml".to_string(),
+            ]
+        );
     }
 }
